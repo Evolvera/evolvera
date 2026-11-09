@@ -52,11 +52,21 @@ try {
   delete process.env.OPENAI_BASE_URL;
   delete process.env.OPENAI_IMAGE_MODEL;
 
-  const { extensions, errors } = await loadExtensions([path.join(repoRoot, "extensions", "openai-image.ts")], temp);
-  assert.deepEqual(errors, [], "the extension loads without error");
-  const tool = extensions[0]?.tools.get("generate_image_openai")?.definition;
-  assert.ok(tool, "generate_image_openai is registered");
+  const loadOnce = async () => {
+    const loaded = await loadExtensions([path.join(repoRoot, "extensions", "openai-image.ts")], temp);
+    assert.deepEqual(loaded.errors, [], "the extension loads without error");
+    return loaded.extensions[0];
+  };
+
+  // 0. Without a key the extension registers nothing: a ChatGPT login cannot reach the Images API.
+  const inert = await loadOnce();
+  assert.equal(inert.tools.has("generate_image_openai"), false, "no tool is registered without OPENAI_API_KEY");
+
+  process.env.OPENAI_API_KEY = "sk-synthetic";
+  const tool = (await loadOnce()).tools.get("generate_image_openai")?.definition;
+  assert.ok(tool, "generate_image_openai is registered once a key is configured");
   assert.match(tool.description, /OpenAI API key/, "the description states the credential requirement");
+  assert.deepEqual(tool.parameters.required, ["prompt"], "only the prompt is mandatory");
 
   const ctxFor = (apiKey) => ({ cwd: temp, modelRegistry: { getApiKeyForProvider: async () => apiKey } });
   const run = (params, ctx) => tool.execute("call-1", params, undefined, undefined, ctx);
@@ -104,11 +114,7 @@ try {
   await assert.rejects(() => run({ prompt: "escape", path: "../escape.png" }, ctxFor("sk-synthetic")), /outside the project/);
   await assert.rejects(() => run({ prompt: "escape", path: "/etc/escape.png" }, ctxFor("sk-synthetic")), /outside the project/);
 
-  // 5. Missing credential and API errors explain themselves.
-  delete process.env.OPENAI_API_KEY;
-  delete process.env.OPENAI_BASE_URL;
-  delete process.env.OPENAI_IMAGE_MODEL;
-  await assert.rejects(() => run({ prompt: "no key" }, ctxFor(undefined)), /No OpenAI credentials[\s\S]*OPENAI_API_KEY/);
+  // 5. API errors explain themselves.
   failure = { status: 401, message: "Incorrect API key provided" };
   await assert.rejects(() => run({ prompt: "rejected" }, ctxFor("sk-bad")), /HTTP 401[\s\S]*Incorrect API key/);
 

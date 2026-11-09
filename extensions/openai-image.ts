@@ -2,16 +2,15 @@
  * OpenAI (ChatGPT / GPT-Image) image generation tool.
  *
  * Registers `generate_image_openai` — the OpenAI-side counterpart of the
- * `generate_image` tool that ships with the Antigravity provider (Gemini).
- * The two coexist on purpose: this tool needs its own credential, so it is
- * additive instead of replacing a working tool (see README note below).
+ * `generate_image` tool shipped by the Antigravity provider (Gemini).
  *
- * Credential resolution, first hit wins:
- *   1. OPENAI_API_KEY environment variable
- *   2. Pi's own "openai" provider credential (ctx.modelRegistry)
+ * Inert by design: without OPENAI_API_KEY nothing is registered. A ChatGPT
+ * subscription login cannot call the Images API (its credential only reaches
+ * the text-only Codex backend), so an always-present tool would be a promise
+ * the toolset cannot keep.
  *
- * Configuration:
- *   OPENAI_API_KEY     required to generate
+ * Configuration (read at session start):
+ *   OPENAI_API_KEY     required; a platform API key, not a ChatGPT login
  *   OPENAI_BASE_URL    optional, default https://api.openai.com/v1
  *   OPENAI_IMAGE_MODEL optional, default gpt-image-1
  */
@@ -116,17 +115,18 @@ async function readPayload(entry: { b64_json?: unknown; url?: unknown }): Promis
 }
 
 export default function openaiImage(pi: ExtensionAPI): void {
+  const configuredKey = process.env.OPENAI_API_KEY?.trim();
+  if (!configuredKey) return;
+
   pi.registerTool({
     name: "generate_image_openai",
     label: "Generate image (OpenAI)",
     description:
       "Generate an image with OpenAI GPT-Image using an OpenAI API key. " +
-      "Saves under .pi/generated-images/ unless path is set. " +
-      "Prefer this over generate_image when the user asks for ChatGPT/GPT-Image output.",
+      "Saves under .pi/generated-images/ unless path is set.",
     promptSnippet: "Generate images via the OpenAI Images API (GPT-Image)",
     promptGuidelines: [
       "Use generate_image_openai when the user asks for an image from ChatGPT, GPT-Image, or OpenAI.",
-      "Use generate_image (Gemini via Antigravity) when the user asks for Gemini output or when no OpenAI key is configured.",
     ],
     parameters: PARAMS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -137,13 +137,8 @@ export default function openaiImage(pi: ExtensionAPI): void {
         throw new Error(`Prompt too long (${prompt.length} > ${MAX_PROMPT_CHARS} characters).`);
       }
 
-      let apiKey = process.env.OPENAI_API_KEY?.trim();
-      if (!apiKey) apiKey = await ctx.modelRegistry.getApiKeyForProvider("openai");
-      if (!apiKey) {
-        throw new Error(
-          "No OpenAI credentials. Set OPENAI_API_KEY (an OpenAI API key, not a ChatGPT subscription login) and restart Pi.",
-        );
-      }
+      const apiKey = process.env.OPENAI_API_KEY?.trim() || configuredKey;
+      if (!apiKey) throw new Error("No OpenAI credentials. Set OPENAI_API_KEY and restart Pi.");
 
       const model = options.model?.trim() || process.env.OPENAI_IMAGE_MODEL?.trim() || DEFAULT_MODEL;
       onUpdate?.({ content: [{ type: "text", text: `Generating image with ${model}…` }], details: {} });
