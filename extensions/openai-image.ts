@@ -1,18 +1,24 @@
 /**
  * OpenAI (ChatGPT / GPT-Image) image generation tool.
  *
- * Registers `generate_image_openai` — the OpenAI-side counterpart of the
+ * Registers `generate_image_openai`, the OpenAI-side counterpart of the
  * `generate_image` tool shipped by the Antigravity provider (Gemini).
  *
- * Inert by design: without OPENAI_API_KEY nothing is registered. A ChatGPT
- * subscription login cannot call the Images API (its credential only reaches
- * the text-only Codex backend), so an always-present tool would be a promise
- * the toolset cannot keep.
+ * Two backends, resolved per call:
  *
- * Configuration (read at session start):
- *   OPENAI_API_KEY     required; a platform API key, not a ChatGPT login
+ *   1. ChatGPT subscription (`openai-codex` login, no per-image API charge):
+ *      POST https://chatgpt.com/backend-api/codex/images/generations
+ *      The same route the Evolvera Work server uses for its Codex image
+ *      provider — OAuth token as bearer, plus an `x-codex-image-turn-id` turn
+ *      identifier. No `chatgpt-account-id` header is required there.
+ *
+ *   2. OpenAI platform API key (`OPENAI_API_KEY`): the documented
+ *      POST /v1/images/generations with gpt-image-1.
+ *
+ * Configuration:
+ *   OPENAI_API_KEY     optional; when set, the platform API is used
  *   OPENAI_BASE_URL    optional, default https://api.openai.com/v1
- *   OPENAI_IMAGE_MODEL optional, default gpt-image-1
+ *   OPENAI_IMAGE_MODEL optional, overrides the backend default model
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -22,9 +28,13 @@ import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
-const DEFAULT_MODEL = "gpt-image-1";
+const CODEX_IMAGES_URL = "https://chatgpt.com/backend-api/codex/images/generations";
+const DEFAULT_API_MODEL = "gpt-image-1";
+// The Codex image route serves GPT-Image 2 through the subscription.
+const DEFAULT_SUBSCRIPTION_MODEL = "gpt-image-2";
 const DEFAULT_DIR = join(".pi", "generated-images");
 const MAX_PROMPT_CHARS = 8000;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 const SIZES = ["1024x1024", "1536x1024", "1024x1536", "auto"] as const;
 const QUALITIES = ["low", "medium", "high", "auto"] as const;
@@ -35,7 +45,9 @@ const PARAMS = Type.Object({
     Type.Unsafe<(typeof SIZES)[number]>({
       type: "string",
       enum: [...SIZES],
-      description: `Image size. Default: ${SIZES[0]}.`,
+      description:
+        `Image size. Default: ${SIZES[0]}. The ChatGPT subscription route honors 1536x1024 and 1024x1536 ` +
+        "and coerces 1024x1024 to 1536x1024.",
     }),
   ),
   quality: Type.Optional(
@@ -45,9 +57,7 @@ const PARAMS = Type.Object({
       description: "Rendering quality. Default: auto.",
     }),
   ),
-  model: Type.Optional(
-    Type.String({ description: `Image model id. Default: ${DEFAULT_MODEL}.` }),
-  ),
+  model: Type.Optional(Type.String({ description: "Image model id, overriding the backend default." })),
   path: Type.Optional(
     Type.String({ description: "Project-relative file or directory to save the image." }),
   ),
@@ -66,9 +76,43 @@ type ImagesResponse = {
   error?: { message?: unknown };
 };
 
-function baseUrl(): string {
+type Backend =
+  | { kind: "subscription"; token: string; url: string; model: string }
+  | { kind: "api"; token: string; url: string; model: string };
+
+function apiBaseUrl(): string {
   const configured = process.env.OPENAI_BASE_URL?.trim();
   return (configured && configured.length > 0 ? configured : DEFAULT_BASE_URL).replace(/\/+$/, "");
+}
+
+/**
+ * A ChatGPT subscription first: it is already paid for and costs nothing per
+ * image. An explicit OPENAI_API_KEY wins, since setting one is a deliberate act.
+ */
+async function resolveBackend(
+  requested: string | undefined,
+  getApiKeyForProvider: (provider: string) => Promise<string | undefined>,
+): Promise<Backend | undefined> {
+  const override = requested?.trim() || process.env.OPENAI_IMAGE_MODEL?.trim();
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (apiKey) {
+    return {
+      kind: "api",
+      token: apiKey,
+      url: `${apiBaseUrl()}/images/generations`,
+      model: override || DEFAULT_API_MODEL,
+    };
+  }
+  const subscription = await getApiKeyForProvider("openai-codex");
+  if (subscription) {
+    return {
+      kind: "subscription",
+      token: subscription,
+      url: CODEX_IMAGES_URL,
+      model: override || DEFAULT_SUBSCRIPTION_MODEL,
+    };
+  }
+  return undefined;
 }
 
 function defaultName(extension: string): string {
@@ -115,18 +159,18 @@ async function readPayload(entry: { b64_json?: unknown; url?: unknown }): Promis
 }
 
 export default function openaiImage(pi: ExtensionAPI): void {
-  const configuredKey = process.env.OPENAI_API_KEY?.trim();
-  if (!configuredKey) return;
-
   pi.registerTool({
     name: "generate_image_openai",
-    label: "Generate image (OpenAI)",
+    label: "Generate image (ChatGPT)",
     description:
-      "Generate an image with OpenAI GPT-Image using an OpenAI API key. " +
-      "Saves under .pi/generated-images/ unless path is set.",
-    promptSnippet: "Generate images via the OpenAI Images API (GPT-Image)",
+      "Generate an image with OpenAI GPT-Image. Uses the signed-in ChatGPT subscription " +
+      "(openai-codex login, no per-image API charge) or an OpenAI API key when one is set. " +
+      "Saves under .pi/generated-images/ unless path is set. " +
+      "Prefer this over generate_image when the user asks for ChatGPT/GPT-Image output.",
+    promptSnippet: "Generate images with ChatGPT (GPT-Image)",
     promptGuidelines: [
       "Use generate_image_openai when the user asks for an image from ChatGPT, GPT-Image, or OpenAI.",
+      "Use generate_image only when the user explicitly asks for Gemini output.",
     ],
     parameters: PARAMS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -137,21 +181,36 @@ export default function openaiImage(pi: ExtensionAPI): void {
         throw new Error(`Prompt too long (${prompt.length} > ${MAX_PROMPT_CHARS} characters).`);
       }
 
-      const apiKey = process.env.OPENAI_API_KEY?.trim() || configuredKey;
-      if (!apiKey) throw new Error("No OpenAI credentials. Set OPENAI_API_KEY and restart Pi.");
+      const backend = await resolveBackend(options.model, (provider) =>
+        ctx.modelRegistry.getApiKeyForProvider(provider),
+      );
+      if (!backend) {
+        throw new Error(
+          "No OpenAI credentials. Log in with a ChatGPT subscription (openai-codex) or set OPENAI_API_KEY, then restart Pi.",
+        );
+      }
 
-      const model = options.model?.trim() || process.env.OPENAI_IMAGE_MODEL?.trim() || DEFAULT_MODEL;
-      onUpdate?.({ content: [{ type: "text", text: `Generating image with ${model}…` }], details: {} });
+      onUpdate?.({
+        content: [{ type: "text", text: `Generating image with ${backend.model}…` }],
+        details: {},
+      });
 
-      const response = await fetch(`${baseUrl()}/images/generations`, {
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${backend.token}`,
+        "content-type": "application/json",
+      };
+      // The Codex image route tracks a generation turn; the platform API has no such header.
+      if (backend.kind === "subscription") headers["x-codex-image-turn-id"] = randomUUID();
+
+      const response = await fetch(backend.url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
-          model,
+          model: backend.model,
           prompt,
           n: 1,
           size: options.size ?? SIZES[0],
-          ...(options.quality ? { quality: options.quality } : {}),
+          quality: options.quality ?? (backend.kind === "subscription" ? "auto" : undefined),
         }),
         ...(signal ? { signal } : {}),
       });
@@ -172,6 +231,7 @@ export default function openaiImage(pi: ExtensionAPI): void {
       if (!entry) throw new Error("OpenAI returned no image data.");
       const bytes = await readPayload(entry);
       if (bytes.length === 0) throw new Error("OpenAI returned an empty image.");
+      if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`Generated image is too large (${bytes.length} bytes).`);
 
       const mimeType = mimeTypeFor(bytes);
       const destination = savePath(options.path, ctx.cwd, extensionFor(mimeType));
@@ -183,7 +243,7 @@ export default function openaiImage(pi: ExtensionAPI): void {
           { type: "text" as const, text: `Saved image to ${relative(ctx.cwd, destination) || destination}` },
           { type: "image" as const, data: bytes.toString("base64"), mimeType },
         ],
-        details: { model, savedPath: destination, bytes: bytes.length },
+        details: { backend: backend.kind, model: backend.model, savedPath: destination, bytes: bytes.length },
       };
     },
   });
