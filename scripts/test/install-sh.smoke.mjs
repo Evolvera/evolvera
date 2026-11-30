@@ -271,7 +271,7 @@ for (const [label, text] of [['shell', shellText], ['PowerShell', powershellText
   }
   assert.doesNotMatch(text, /patch-pi-083-/, `${label}: obsolete 0.83 patchers must not run`);
 }
-const antigravityPackage = 'npm:pi-antigravity@0.14.0';
+const antigravityPackage = 'npm:pi-antigravity@0.16.0';
 const settingsPackages = JSON.parse(fs.readFileSync(path.join(root, 'config/settings.json'), 'utf8')).packages;
 const antigravityEntries = settingsPackages.filter((entry) => (typeof entry === 'string' ? entry : entry?.source) === antigravityPackage);
 assert.equal(antigravityEntries.length, 1, 'config/settings.json must include pi-antigravity exactly once');
