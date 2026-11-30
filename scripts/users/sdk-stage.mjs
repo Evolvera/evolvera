@@ -47,6 +47,13 @@ const SDK_PINS = {
     "dist/core/model-runtime.js": "44d8017928eff6721d5a56b4e71f98bcafb124f5aa6e7d3f016491e11fcf6461",
     "dist/core/model-config.js": "f03200776dbefa9171da850724e2e2eb20d865768feb0cb3f5b9e5f3260d13fe",
   },
+  "1.7.0": {
+    "package.json": "032cb167937cb453b3d3d8565ce1e4d91cc05ccbaa01169a4794988373477583",
+    "dist/main.js": "4351b7e992e1b55f41c8bfcdb155d7436b3e12db9cad4d0f5e3f8d022f220c43",
+    "dist/migrations.js": "8514d2573b028baeba60635498a1c5f129a602abd203ea5c37a63df2eea3fb6b",
+    "dist/core/model-runtime.js": "0f05531e14ed5309b109a63256e9c9a9a4068d6921cb372b7c8375a93414be58",
+    "dist/core/model-config.js": "f03200776dbefa9171da850724e2e2eb20d865768feb0cb3f5b9e5f3260d13fe",
+  },
 };
 const BUILTINS = new Set(["node:readline", "node:path", "node:fs/promises", "fs", "path"]);
 const PACKAGE_PINS = {
@@ -73,6 +80,10 @@ const PACKAGE_PINS = {
   "1.5.0": {
     "@earendil-works/pi-ai": { version: "1.5.0", hash: "9bac9281776095c8cb1597b706e6cc43c1e082d77189c666b02d068d3c6b9aca" },
     "@earendil-works/pi-tui": { version: "1.5.0", hash: "396da9b4632e2f43a5cf17299298cbb7618c891c5c693a049df952ee9ccf03d7" },
+  },
+  "1.7.0": {
+    "@earendil-works/pi-ai": { version: "1.7.0", hash: "5586cb6758e1e9165c92da0c66ac9b7248dd309cfc6e2314620b56b98f8d4448" },
+    "@earendil-works/pi-tui": { version: "1.7.0", hash: "e8841fb636c2b2a772dace355f73063b1a2d2e1612cfe3308254c2d521eb8a85" },
   },
 };
 const COMMON_PACKAGES = {
