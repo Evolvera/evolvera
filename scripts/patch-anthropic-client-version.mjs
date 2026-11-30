@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const PI_PACKAGE_NAME = '@earendil-works/pi-coding-agent';
 const PI_PACKAGE_VERSION = '1.3.0';
-const PI_SUPPORTED_VERSIONS = ['1.3.0', '1.4.0', '1.5.0'];
+const PI_SUPPORTED_VERSIONS = ['1.3.0', '1.4.0', '1.5.0', '1.7.0'];
 const AUTH_PACKAGE_NAME = '@gotgenes/pi-anthropic-auth';
 const AUTH_PACKAGE_VERSION = '2.0.6';
 // Preserve the installed adapted 2.0.1 instead of reinstalling its OAuth path.
@@ -25,6 +25,12 @@ const PI_140_NATIVE_SHA256 = '360298eff89e8c517c213880088db33c93b56ba737c91e885b
 const PI_140_PATCHED_SHA256 = '7c621aec1de0548d6d6ac150863aa678102a829f218e5a6ba980403bdf077742';
 const AUTH_UNPATCHED_SHA256 = 'e327b67cd75d719f06910db06468f9b39fd03e657b5fb593555ca6e4cbe349f8';
 const AUTH_PATCHED_SHA256 = '91d7d1b07f7a22af8ccc4d0e9c3c268c9b291658ea9eb89bca9101e80d4fce53';
+const PI_NEWER_NATIVE_ANCHORS = Object.freeze({
+  '1.7.0': Object.freeze({
+    anchor: 'const claudeCodeVersion = "2.1.322";',
+    sha256: '11469ca023cc462e427228e2c88297eb3cde277519ac0051456751af551c45d8',
+  }),
+});
 /**
  * Client versions this patcher previously wrote. An install already carrying
  * one of them is migrated to the current target with the same fail-closed
@@ -150,7 +156,7 @@ async function readPackage(packageRoot, expectedName, expectedVersion) {
 
 async function prepareTarget({
   packageRoot, relativePath, piVersion, unpatchedAnchor, patchedAnchor, unpatchedSha256, patchedSha256,
-  supersededAnchors = [],
+  supersededAnchors = [], newerNativeAnchor,
 }) {
   const targetPath = path.join(packageRoot, relativePath);
   let original;
@@ -191,12 +197,27 @@ async function prepareTarget({
   // pristine install, one this patcher wrote earlier, or the current target.
   const sourceAnchors = [{ anchor: unpatchedAnchor, sha256: unpatchedSha256 }, ...supersededAnchors];
   const patchedCount = countOccurrences(source, patchedAnchor);
+  const newerNativeCount = newerNativeAnchor ? countOccurrences(source, newerNativeAnchor.anchor) : 0;
   const present = sourceAnchors
     .map((candidate) => ({ ...candidate, count: countOccurrences(source, candidate.anchor) }))
     .filter((candidate) => candidate.count > 0);
-  const total = patchedCount + present.reduce((sum, candidate) => sum + candidate.count, 0);
+  const total = patchedCount + newerNativeCount + present.reduce((sum, candidate) => sum + candidate.count, 0);
   if (total !== 1) {
     throw new Error(`anchor cardinality mismatch: ${relativePath}`);
+  }
+  if (newerNativeCount === 1) {
+    if (sha256(newerNativeAnchor.anchor) !== newerNativeAnchor.sha256) {
+      throw new Error(`newer native anchor digest mismatch: ${relativePath}`);
+    }
+    return {
+      targetPath,
+      original,
+      mode: targetStat.mode & 0o7777,
+      output: original,
+      changed: false,
+      unpatchedAnchor,
+      patchedAnchor,
+    };
   }
   if (patchedCount === 1) {
     if (sha256(patchedAnchor) !== patchedSha256) {
@@ -291,6 +312,7 @@ async function patchPackageRoots(piPackageRoot, authPackageRoot, { renameFile = 
       unpatchedSha256: PI_UNPATCHED_SHA256,
       patchedSha256: PI_PATCHED_SHA256,
       supersededAnchors: PI_SUPERSEDED_ANCHORS,
+      newerNativeAnchor: PI_NEWER_NATIVE_ANCHORS[piVersion],
     }),
     prepareTarget({
       packageRoot: authPackageRoot,
@@ -389,6 +411,7 @@ export {
   AUTH_UNPATCHED_SHA256,
   AUTH_PATCHED_SHA256,
   PI_SUPERSEDED_ANCHORS,
+  PI_NEWER_NATIVE_ANCHORS,
   AUTH_SUPERSEDED_ANCHORS,
   npmInvocation,
   npmGlobalNodeModulesRoot,
