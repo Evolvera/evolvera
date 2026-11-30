@@ -67,7 +67,7 @@ const PACKAGE_PINS = {
     "@earendil-works/pi-tui": { version: "1.3.0", hash: "a6a82af81ed5b6069267eabfdcf047d0af8013695b0e64d72f3c9f44f8e8124e" },
   },
   "1.4.0": {
-    "@earendil-works/pi-ai": { version: "1.4.0", hash: "36df91142c18a5912eafab0f2783bb4d88cdd101c5e7fd9173d4387cc5cced" },
+    "@earendil-works/pi-ai": { version: "1.4.0", hash: "36df91142c18a5912eafab0f2783bb4d88cdd101c5c5e7fd9173d4387cc5cced" },
     "@earendil-works/pi-tui": { version: "1.4.0", hash: "49362a3815b3f69728c68243609d63355aa54b4c374414c5b037560b41ca6038" },
   },
   "1.5.0": {
