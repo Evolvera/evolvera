@@ -268,7 +268,7 @@ for (const file of [SKILL, REFERENCE]) {
   lacks(file, /gpt-6\.1-sol` (?:com|with) `high`|gpt-6\.1-sol --thinking high/, "child PI defaults must not retain Sol/high");
 }
 for (const file of [SYSTEM, SYSTEM_MIRROR]) {
-  has(file, /Child PI sessions default to `[a-z-]+\/[\w.-]+`[^`]{0,60}with `(?:low|medium|high|xhigh)` thinking/, "direct child PI handoffs must default to Sol/medium");
+  has(file, /Child PI sessions default to (?:the physical )?`[a-z-]+\/[\w.-]+`[^`]{0,60}with `(?:low|medium|high|xhigh)` thinking/, "direct child PI handoffs must default to Sol/medium");
   has(file, /PI_REPORT_RUN=<run-id> pi --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)/, "direct child PI launch must pin Sol/medium explicitly");
   has(file, /Internal planner\/builder\/QA model routing remains unchanged/, "outer child PI defaults must not override specialists");
 }
@@ -367,7 +367,7 @@ has(REFERENCE, /reuse it only after exact ownership proof[^\n]*never duplicate i
 has(SKILL, /\*\*Coordinator action priority:\*\* \(1\) handle pending questions\/results[^\n]*\(2\) first finish an open PI that is still unassigned[^\n]*\(3\) dispatch safe independent candidates[^\n]*\(4\) only then do limited, punctual observation/, "action priorities must be explicit and ordered");
 has(SKILL, /No fixed polling timer or new mechanism/, "priorities must not add a polling timer");
 // Model: skip restart when the fresh UI already proves it; restart only for an uninjected owned PI.
-has(REFERENCE, /If that fresh UI proves the selection is `fallback\/conductor` with `high`[\s\S]{0,180}skip `\/quit` and the restart/, "an already-correct virtual selection and effort must skip the restart");
+has(REFERENCE, /If that fresh UI proves the selection is `[a-z-]+\/[\w.-]+` with `(?:low|medium|high|xhigh)`[\s\S]{0,180}skip `\/quit` and the restart/, "an already-correct selection and effort must skip the restart");
 has(REFERENCE, /one bounded fresh verification read is allowed; never infer the model from command echo, stale output, global settings, or exit 0/, "missing indication allows only a fresh verification read");
 has(REFERENCE, /only when this is a newly created or settled owned PI with \*\*no task injected\*\*/, "restart must be limited to an uninjected owned PI");
 // Mode pin is mandatory even when the model restart was skipped.
@@ -465,8 +465,11 @@ for (const path of [SYSTEM, SYSTEM_MIRROR]) {
 // Report-back: full handoffs launch PI workers bound to the coordinator's Run.
 for (const path of [SYSTEM, SYSTEM_MIRROR]) {
   has(path, /prefix the launch with that id, e\.g\. `PI_REPORT_RUN=<run-id> pi --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)`/, "worker launch must pin the configured child model and effort");
-  has(path, /types one line `\[child <worktree>\] goal finished\|blocked/, "worker report is typed into the coordinator terminal");
+  has(path, /`AVISO DE FILHOS \(evento automático\): \[child <worktree>\] <kind>: …`[^\n]*types the one-line `\[child <worktree>\] goal finished\|blocked/, "child events and the direct goal report reach the coordinator terminal");
 }
+// Child-event notices: one more wake; every notice closes out workers and refills slots within RAM, without new authority.
+has(SKILL, /\*\*Child-event notices[^\n]*AVISO DE FILHOS[^\n]*pauses any own `\/goal` and leaves it paused[^\n]*explicitly check both the slot count and the free RAM, re-read the live board \(6\.6\), and open a worker per 7\.0 for every grant-covered ready issue that has none, up to the twelve-slot ceiling and the memory limit[^\n]*never `Done`, release, merge authorization, or a free slot/, "skill: notices refill slots within RAM and never settle");
+has(REFERENCE, /`AVISO DE FILHOS[^\n]*additional wake[^\n]*check both slot count and free RAM, re-read the live board[^\n]*report evidence only, never settlement, release, `Done`, or a free slot/, "reference: notices refill slots and never settle");
 // Proportion: reuse proven head evidence, ask gates up front, don't repair Orca bookkeeping.
 for (const path of [SYSTEM, SYSTEM_MIRROR]) {
   has(path, /never a re-run of its suites or a new QA or review of the same head/, "integration reuses proven head evidence");

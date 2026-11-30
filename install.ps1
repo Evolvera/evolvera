@@ -147,6 +147,12 @@ foreach ($dir in $dirs) {
 $sameRoot = [StringComparer]::OrdinalIgnoreCase.Equals(
     [IO.Path]::GetFullPath($SCRIPT_DIR).TrimEnd([IO.Path]::DirectorySeparatorChar),
     [IO.Path]::GetFullPath($PI_DIR).TrimEnd([IO.Path]::DirectorySeparatorChar))
+if (-not $sameRoot) {
+    foreach ($tool in @("child-events-relay.py", "notify-conductor")) {
+        Copy-Item (Join-Path $SCRIPT_DIR "bin\$tool") (Join-Path $PI_DIR "bin\$tool") -Force
+        Info "bin\$tool"
+    }
+}
 Info ($dirs.Count.ToString() + " diretorios")
 
 # -- Configs ----------------------------------------------
@@ -319,7 +325,7 @@ if ($piCmd) {
     Info "Compatibilidade de reasoning effort do Cursor verificada"
 
     Info "pi-antigravity..."
-    Invoke-PiInstall npm:pi-antigravity@0.10.0
+    Invoke-PiInstall npm:pi-antigravity@0.14.0
     if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar pi-antigravity." }
 
     & node (Join-Path $SCRIPT_DIR "scripts\patch-openai-error-body.mjs")

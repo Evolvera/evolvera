@@ -100,6 +100,11 @@ step "Preparando diretórios"
 mkdir -p "$PI_DIR"/{agents,skills,extensions,sessions,research,helpers,bin,themes}
 if [ "$SCRIPT_DIR" -ef "$PI_DIR" ]; then
     same_root=true
+else
+    for tool in child-events-relay.py notify-conductor; do
+        install -m 0755 "$SCRIPT_DIR/bin/$tool" "$PI_DIR/bin/$tool"
+        info "bin/$tool"
+    done
 fi
 
 # ── Configs ───────────────────────────────────
@@ -227,7 +232,7 @@ if command -v pi &>/dev/null; then
     else
         echo "[!] Pulando patch de reasoning effort: pacote pi-cursor não instalado." >&2
     fi
-    if install_pi_package "npm:pi-antigravity@0.10.0" "pi-antigravity"; then :; fi
+    if install_pi_package "npm:pi-antigravity@0.14.0" "pi-antigravity"; then :; fi
     node "$SCRIPT_DIR/scripts/patch-openai-error-body.mjs"
     info "Normalização dos corpos de erro dos provedores verificada"
 fi
