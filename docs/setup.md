@@ -24,7 +24,7 @@ User
 - credentials for at least one AI provider;
 - for the Blender MCP server only: `uv` on `PATH`, Blender 3.0 or newer, and the addon installed and enabled (see [MCP Servers](#mcp-servers)).
 
-The default baseline installed by the scripts is `@earendil-works/pi-coding-agent@1.5.0`. Version-specific patches remain guarded by their own verified content pins; override-selected versions without proven compatibility fail closed.
+The default baseline installed by the scripts is `@earendil-works/pi-coding-agent@1.7.0`. Version-specific patches remain guarded by their own verified content pins; override-selected versions without proven compatibility fail closed.
 
 ### Node with fnm (Linux and macOS)
 
@@ -238,14 +238,14 @@ This means changing `config/mcp.json` does not automatically replace the MCP con
 
 ### Platform Differences
 
-Windows also installs `pi-provider-kimi-code`. The scripts use `@earendil-works/pi-coding-agent@1.5.0` by default; the baseline can be explicitly overridden for controlled tests:
+Windows also installs `pi-provider-kimi-code`. The scripts use `@earendil-works/pi-coding-agent@1.7.0` by default; the baseline can be explicitly overridden for controlled tests:
 
 ```bash
-PI_CODING_AGENT_VERSION=1.5.0 ./install.sh
+PI_CODING_AGENT_VERSION=1.7.0 ./install.sh
 ```
 
 ```powershell
-$env:PI_CODING_AGENT_VERSION = "1.5.0"
+$env:PI_CODING_AGENT_VERSION = "1.7.0"
 .\install.ps1
 ```
 
