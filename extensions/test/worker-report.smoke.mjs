@@ -311,6 +311,32 @@ assert.equal(recoveryAttempts, 2, "positive retry acknowledgment marks the goal/
   assert.equal(active.notices.length, 0, "active goal is not reported");
 }
 
+{
+  // WSL: the CLI is `orca-ide` and the coordinator terminal is named directly, without a Run lookup.
+  process.env.PI_REPORT_TERMINAL = "term_direct-1";
+  process.env.ORCA_CLI_COMMAND = "orca-ide";
+  const direct = [];
+  const wsl = setup(undefined, async (file, args) => { direct.push({ file, args }); return { stdout: file === "git" ? "" : '{"ok":true}' }; });
+  wsl.handlers.get("tool_call")({ toolCallId: "d1", toolName: "goal_complete", input: { goal_id: "goal-direct", summary: "Done." } });
+  await wsl.finishGoal({ toolCallId: "d1", toolName: "goal_complete", isError: false }, "complete");
+  const sends = direct.filter(({ file }) => file !== "git");
+  assert.equal(sends.length, 1, "one direct send");
+  assert.equal(sends[0].file, "orca-ide", "uses ORCA_CLI_COMMAND");
+  assert.deepEqual(sends[0].args.slice(0, 4), ["terminal", "send", "--terminal", "term_direct-1"], "no run-show; direct terminal");
+  const childEvents = path.join(process.env.PI_CODING_AGENT_DIR, "child-events");
+  const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+  const startTime = stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
+  writeFileSync(path.join(childEvents, "relay.pid.json"), JSON.stringify({ pid: process.pid, startTime }));
+  const bothCalls = [];
+  const both = setup("run_direct", async (file, args) => { bothCalls.push({ file, args }); return { stdout: file === "git" ? "" : '{"ok":true}' }; });
+  both.handlers.get("tool_call")({ toolCallId: "d2", toolName: "goal_complete", input: { goal_id: "goal-both", summary: "Done." } });
+  await both.finishGoal({ toolCallId: "d2", toolName: "goal_complete", isError: false }, "complete");
+  assert.deepEqual(bothCalls.filter(({ file }) => file !== "git").map(({ file, args }) => [file, ...args.slice(0, 4)]), [["orca-ide", "terminal", "send", "--terminal", "term_direct-1"]], "explicit terminal takes precedence over Run and running relay");
+  unlinkSync(path.join(childEvents, "relay.pid.json"));
+  delete process.env.PI_REPORT_TERMINAL;
+  delete process.env.ORCA_CLI_COMMAND;
+}
+
 delete process.env.PI_REPORT_RUN;
 rmSync(sandbox, { recursive: true, force: true });
 console.log("worker-report smoke: PASS");

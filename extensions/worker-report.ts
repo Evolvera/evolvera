@@ -104,8 +104,10 @@ function recordAcceptedNativeDone(event: { result?: { content?: unknown } | null
 
 export function createWorkerReportExtension(run: Runner = execFile) {
   return function workerReport(pi: ExtensionAPI) {
-    const runId = process.env.PI_REPORT_RUN;
-    if (!runId || !RUN_ID_PATTERN.test(runId)) return;
+    const runId = RUN_ID_PATTERN.test(process.env.PI_REPORT_RUN ?? "") ? process.env.PI_REPORT_RUN as string : undefined;
+    const directTerminal = TERMINAL_HANDLE_PATTERN.test(process.env.PI_REPORT_TERMINAL ?? "") ? process.env.PI_REPORT_TERMINAL as string : undefined;
+    if (!runId && !directTerminal) return;
+    const orcaCli = process.env.ORCA_CLI_COMMAND?.trim() || "orca";
 
     const pending = new Map<string, { toolName: string; args: GoalArgs; statesBeforeCall: number }>();
     const pendingBash = new Map<string, string | undefined>();
@@ -121,26 +123,28 @@ export function createWorkerReportExtension(run: Runner = execFile) {
       } catch {}
       const line = [`[child ${path.basename(report.cwd)}] goal ${report.outcome}`, `goal_id=${report.goalId}`, ...(branch ? [`branch=${branch}`] : []), report.body]
         .join(" | ").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 1500);
-      let handle = readReportRoute(runId);
-      try {
-        const shown: unknown = JSON.parse((await run("orca", ["orchestration", "run-show", "--id", runId, "--json"], { timeout: 10_000, encoding: "utf8" })).stdout);
-        const resolved = (shown as { result?: { run?: { coordinator_handle?: unknown } } })?.result?.run?.coordinator_handle;
-        if (typeof resolved === "string" && TERMINAL_HANDLE_PATTERN.test(resolved)) {
-          handle = resolved;
-          writeReportRoute(runId, resolved);
-        }
-      } catch {}
+      let handle = directTerminal ?? (runId ? readReportRoute(runId) : undefined);
+      if (!directTerminal && runId) {
+        try {
+          const shown: unknown = JSON.parse((await run(orcaCli, ["orchestration", "run-show", "--id", runId, "--json"], { timeout: 10_000, encoding: "utf8" })).stdout);
+          const resolved = (shown as { result?: { run?: { coordinator_handle?: unknown } } })?.result?.run?.coordinator_handle;
+          if (typeof resolved === "string" && TERMINAL_HANDLE_PATTERN.test(resolved)) {
+            handle = resolved;
+            writeReportRoute(runId, resolved);
+          }
+        } catch {}
+      }
 
-      const event = { runId, kind: `goal_${report.outcome}`, cwd: report.cwd, text: line };
-      if (isChildEventRelayRunning()) return spoolChildEvent(event);
+      const event = runId ? { runId, kind: `goal_${report.outcome}`, cwd: report.cwd, text: line } : undefined;
+      if (!directTerminal && event && isChildEventRelayRunning()) return spoolChildEvent(event);
       if (handle) {
         try {
-          const result = await run("orca", ["terminal", "send", "--terminal", handle, "--text", line, "--enter", "--json"], { timeout: 10_000, encoding: "utf8" });
+          const result = await run(orcaCli, ["terminal", "send", "--terminal", handle, "--text", line, "--enter", "--json"], { timeout: 10_000, encoding: "utf8" });
           const receipt: unknown = JSON.parse(result.stdout);
           if (receipt && typeof receipt === "object" && !Array.isArray(receipt) && (receipt as { ok?: unknown }).ok === true) return true;
         } catch {}
       }
-      return process.platform === "linux" ? spoolChildEvent(event) : false;
+      return !directTerminal && event && process.platform === "linux" ? spoolChildEvent(event) : false;
     };
 
     const warn = (ctx: { ui?: { notify?: (message: string, type: string) => void } }, key: string, goalId: string) => {
