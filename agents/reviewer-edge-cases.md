@@ -3,7 +3,7 @@ description: "Independent edge-case lens reviewer for a supplied local diff and 
 display_name: "Edge-Case Reviewer · GPT-6.2 Sol · low"
 name: reviewer-edge-cases
 tools: read, grep, find
-model: openai/gpt-6.2-sol
+model: fallback/sol
 thinking: low
 max_turns: 12
 lifecycle: lazy

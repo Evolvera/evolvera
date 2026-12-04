@@ -3,7 +3,7 @@ description: "Independent defensive security lens reviewer for a supplied local 
 display_name: "Security Reviewer · GPT-6.2 Sol · low"
 name: reviewer-security
 tools: read, grep, find
-model: openai/gpt-6.2-sol
+model: fallback/sol
 thinking: low
 max_turns: 12
 lifecycle: lazy

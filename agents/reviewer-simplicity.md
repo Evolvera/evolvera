@@ -3,7 +3,7 @@ description: "Independent simplicity lens reviewer for a supplied local diff and
 display_name: "Simplicity Reviewer · GPT-6.1 Terra · low"
 name: reviewer-simplicity
 tools: read, grep, find
-model: openai/gpt-6.1-terra
+model: fallback/terra
 thinking: low
 max_turns: 12
 lifecycle: lazy
