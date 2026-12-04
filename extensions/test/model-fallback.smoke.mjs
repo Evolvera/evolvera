@@ -274,7 +274,14 @@ try {
   const lunaRequest = { ...baseRequest, model: { provider: "fallback", id: "luna" }, thinkingLevel: "high", reason: "user" };
   const route = (chainId, request, providers = everyone) =>
     virtualModels.get(`fallback/${chainId}`).route({ ...request, model: { provider: "fallback", id: chainId } }, { modelRegistry: fastRegistry(providers) });
-  const setDeepFast = (on) => fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify(on ? { deepFastMode: true } : {}));
+  // deepFastEnabled caches by mtime; bump it explicitly so back-to-back writes are never served stale.
+  let settingsTick = Date.now() / 1000;
+  const setDeepFast = (on) => {
+    const file = path.join(agentDir, "settings.json");
+    fs.writeFileSync(file, JSON.stringify(on ? { deepFastMode: true } : {}));
+    settingsTick += 10;
+    fs.utimesSync(file, settingsTick, settingsTick);
+  };
 
   setDeepFast(false);
   assert.equal(route("luna", lunaRequest).model.provider, "openai-codex", "off keeps the configured primary");
