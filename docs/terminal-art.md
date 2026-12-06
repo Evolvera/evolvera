@@ -12,9 +12,9 @@ The introduction combines an enlarged sunset landscape, an animated layered reve
 - The **ship + Evolvera flag** appear only when the account's **display name** is a string whose `trim().toLowerCase()` is `evolvera`. There is no fallback to ID, provider, system username, or names such as `Evolvera Labs`.
 - Other users see the animated landscape without the ship or branding. In the selector, the highlighted account determines the composition; “Create new account” does not get the ship.
 
-The reference is Kevin's private **Acid Shellscape**, commit
+The reference is Kevin's public [**Acid Shellscape**](https://github.com/k3v1nn/acid-shellscape), commit
 `9075be47288d4b85a9eadb59234cbc769a02e130`: README, tokens, and sunset-theme image.
-The implementation is a native translation into terminal cells, not an embedded Canvas. The private source remains © Kevin; its complete code and screenshots are not vendored and this translation grants no new license.
+The implementation is a native translation into terminal cells, not an embedded Canvas. The source remains © Kevin under the MIT license of its own repository; its code and screenshots are not vendored here, and this translation is a separate implementation.
 The brand geometry comes from <https://evolvera.com.br/logo.svg>.
 No remote image, font, or asset is downloaded at runtime.
 
