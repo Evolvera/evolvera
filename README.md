@@ -102,9 +102,9 @@ Optional Orca integrations remain part of the harness. **The publication scope i
 
 ## A distinctive identity
 
-The opening landscape translates Kevin's **Acid Shellscape** into native terminal pixel art: a purple and coral sky, layered mountains, reflections, and the Evolvera ship.
+The opening landscape translates Kevin's [**Acid Shellscape**](https://github.com/k3v1nn/acid-shellscape) into native terminal pixel art: a purple and coral sky, layered mountains, reflections, and the Evolvera ship.
 
-The banner above was rendered from this repository's implementation. Kevin's private reference retains its own rights; its code and screenshots are not redistributed here. [Composition, credits, and usage limits →](docs/terminal-art.md)
+The banner above was rendered from this repository's implementation. Acid Shellscape is Kevin's separate public project under its own license; its code and screenshots are not redistributed here. [Composition, credits, and usage limits →](docs/terminal-art.md)
 
 Want to see the artwork without accessing accounts or starting a work session?
 
