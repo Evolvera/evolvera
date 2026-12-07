@@ -7,10 +7,10 @@ import { fileURLToPath } from 'node:url';
 
 const PI_PACKAGE_NAME = '@earendil-works/pi-coding-agent';
 const PI_PACKAGE_VERSION = '1.3.0';
-const PI_SUPPORTED_VERSIONS = ['1.3.0', '1.4.0', '1.5.0'];
+const PI_SUPPORTED_VERSIONS = ['1.3.0', '1.4.0', '1.5.0', '1.7.0'];
 const AI_PACKAGE_NAME = '@earendil-works/pi-ai';
 const AI_PACKAGE_VERSION = '1.3.0';
-const AI_SUPPORTED_VERSIONS = ['1.3.0', '1.4.0', '1.5.0'];
+const AI_SUPPORTED_VERSIONS = ['1.3.0', '1.4.0', '1.5.0', '1.7.0'];
 const TARGET_RELATIVE_PATH = 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js';
 const CREATE_CLIENT_ANCHOR = 'function createClient(';
 const UNPATCHED_ANCHOR = `    return new OpenAI({
@@ -68,6 +68,10 @@ const VERSIONED_HASHES = {
   '1.5.0': {
     unpatched: 'df81627c173163d0b918692f4a3b87e22cbdb5883b809e4d70d6152d1e68d948',
     patched: '15c33eac1a07378f009d30f3f6b09b4d87c8e0663d3c3a902b03eeba95941059',
+  },
+  '1.7.0': {
+    unpatched: '345425e239d136010a8fa5fdc21060bebd2f04378c2f714973dde46083e3bb81',
+    patched: 'a0ebadeff1cbd2cca1de266c44290b20f5ecc7f6b1a7e6133839dad3834b49be',
   },
 };
 

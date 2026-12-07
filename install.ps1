@@ -26,7 +26,7 @@ $GREEN = "Green"
 $CYAN = "Cyan"
 
 $PI_CODING_AGENT_VERSION = $env:PI_CODING_AGENT_VERSION
-if (-not $PI_CODING_AGENT_VERSION) { $PI_CODING_AGENT_VERSION = "1.5.0" }
+if (-not $PI_CODING_AGENT_VERSION) { $PI_CODING_AGENT_VERSION = "1.7.0" }
 $MIN_NODE_VERSION = [version]"22.19.0"
 
 function Info($message) { Write-Host "[OK] $message" -ForegroundColor $GREEN }
@@ -325,7 +325,7 @@ if ($piCmd) {
     Info "Compatibilidade de reasoning effort do Cursor verificada"
 
     Info "pi-antigravity..."
-    Invoke-PiInstall npm:pi-antigravity@0.14.0
+    Invoke-PiInstall npm:pi-antigravity@0.16.0
     if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar pi-antigravity." }
 
     & node (Join-Path $SCRIPT_DIR "scripts\patch-openai-error-body.mjs")

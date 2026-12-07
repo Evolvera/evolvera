@@ -17,8 +17,8 @@ const packageJson = path.join(sdkRoot, 'package.json');
 const metadata = JSON.parse(fs.readFileSync(packageJson, 'utf8'));
 assert.equal(metadata.name, '@earendil-works/pi-coding-agent');
 // Version gate: the pinned anchors and SHA-256 values exist only for these SDK versions.
-assert.ok(['1.3.0', '1.4.0'].includes(metadata.version),
-  `SDK at ${sdkRoot} is ${metadata.version}; threshold-cancel anchors are pinned to 1.3.0 and 1.4.0 only`);
+assert.ok(['1.3.0', '1.4.0', '1.5.0', '1.7.0'].includes(metadata.version),
+  `SDK at ${sdkRoot} is ${metadata.version}; threshold-cancel anchors are pinned to 1.3.0, 1.4.0, 1.5.0 and 1.7.0 only`);
 const patcherApi = await import(pathToFileURL(patcher));
 const {
   UNPATCHED_ANCHOR, PATCHED_ANCHOR, UNPATCHED_SHA256, PATCHED_SHA256,
@@ -65,7 +65,7 @@ function evaluateCatch({ cancelledByExtension, reason, aborted, queued }) {
 
 try {
   assert.equal(PACKAGE_VERSION, '1.3.0');
-  assert.deepEqual(SUPPORTED_PACKAGE_VERSIONS, ['1.3.0', '1.4.0', '1.5.0']);
+  assert.deepEqual(SUPPORTED_PACKAGE_VERSIONS, ['1.3.0', '1.4.0', '1.5.0', '1.7.0']);
   assert.equal(createHash('sha256').update(UNPATCHED_ANCHOR).digest('hex'), UNPATCHED_SHA256);
   assert.equal(createHash('sha256').update(PATCHED_ANCHOR).digest('hex'), PATCHED_SHA256);
   assert.equal(packageRootFromArgs(['--package-root', fixtureRoot]), fixtureRoot);
@@ -84,6 +84,28 @@ try {
   const second = runPatcher();
   assert.equal(second.status, 0, second.stderr);
   assert.deepEqual(fs.readFileSync(target), patched, 'second patch changed bytes');
+
+  function versionFixture(version) {
+    const versionRoot = path.join(disposableRoot, `version-${version}`);
+    const versionTarget = path.join(versionRoot, 'dist/core/agent-session.js');
+    fs.mkdirSync(path.dirname(versionTarget), { recursive: true });
+    fs.writeFileSync(path.join(versionRoot, 'package.json'), `${JSON.stringify({ name: '@earendil-works/pi-coding-agent', version })}\n`);
+    fs.writeFileSync(versionTarget, source);
+    return { versionRoot, versionTarget };
+  }
+  for (const version of SUPPORTED_PACKAGE_VERSIONS) {
+    const { versionRoot, versionTarget } = versionFixture(version);
+    const run = spawnSync(process.execPath, [patcher, '--package-root', versionRoot], { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH ?? '' } });
+    assert.equal(run.status, 0, `${version}: ${run.stderr}`);
+    assert.deepEqual(fs.readFileSync(versionTarget), patched, `${version}: patched bytes differ`);
+  }
+  for (const version of ['1.6.0', '1.7.1']) {
+    const { versionRoot, versionTarget } = versionFixture(version);
+    const refused = spawnSync(process.execPath, [patcher, '--package-root', versionRoot], { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH ?? '' } });
+    assert.notEqual(refused.status, 0, `${version}: unsupported version was patched`);
+    assert.match(refused.stderr, /package identity mismatch/);
+    assert.deepEqual(fs.readFileSync(versionTarget), source, `${version}: refused fixture changed`);
+  }
 
   assert.equal(evaluateCatch({ cancelledByExtension: true, reason: 'threshold', aborted: false, queued: true }), true);
   assert.equal(evaluateCatch({ cancelledByExtension: true, reason: 'threshold', aborted: false, queued: false }), false);
