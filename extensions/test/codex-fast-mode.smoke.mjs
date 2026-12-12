@@ -25,6 +25,7 @@ try {
   const gpt56 = { provider: "openai", id: "gpt-5.6-sol" };
   const gpt54 = { provider: "openai", id: "gpt-5.4" };
   const astra = { provider: "openai", id: "gpt-6.2-astra" };
+  const astra63 = { provider: "openai", id: "gpt-6.3-astra" };
   const gpt6Sol = { provider: "openai", id: "gpt-6-sol" };
   const gpt6Luna = { provider: "openai", id: "gpt-6-luna" };
   assert.equal(mod.isFastEligibleModel(gpt6Sol), true);
@@ -36,6 +37,7 @@ try {
   assert.equal(mod.isFastEligibleModel(gpt56), true);
   assert.equal(mod.isFastEligibleModel(gpt54), true);
   assert.equal(mod.isFastEligibleModel(astra), true);
+  assert.equal(mod.isFastEligibleModel(astra63), true, "GPT-6.3 Astra advertises Fast mode");
   assert.equal(mod.isFastEligibleModel(spark), false);
   assert.equal(mod.isFastEligibleModel(claude), false);
   assert.equal(mod.creditMultiplierFor(gpt56), "2,5×");
@@ -459,6 +461,7 @@ try {
 
   // Ultrafast: only Astra is ever sent the ultrafast tier; other eligible models fall back to priority.
   assert.equal(mod.isUltrafastEligibleModel(astra), true);
+  assert.equal(mod.isUltrafastEligibleModel(astra63), false, "GPT-6.3 Astra has no ultrafast tier");
   assert.equal(mod.isUltrafastEligibleModel({ provider: "openai", id: "gpt-6.2-sol" }), true);
   assert.equal(mod.isUltrafastEligibleModel({ provider: "openai", id: "gpt-6-sol" }), false);
   assert.equal(mod.serviceTierFor("ultra", { provider: "openai", id: "gpt-6.2-sol" }), "ultrafast");

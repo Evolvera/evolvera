@@ -75,7 +75,7 @@ for (const unchanged of [
 
 // Eligibility for high: GPT >= 6 and Claude >= 5 on first-party providers only.
 const eligible = [
-  ["openai", "gpt-6.2-sol"], ["openai", "gpt-6.2-astra"], ["openai", "gpt-6-sol"], ["openai", "gpt-6-luna"],
+  ["openai", "gpt-6.2-sol"], ["openai", "gpt-6.2-astra"], ["openai", "gpt-6.3-astra"], ["openai", "gpt-6-sol"], ["openai", "gpt-6-luna"],
   ["openai", "gpt-6.2-sol"], ["anthropic", "claude-opus-5-5"], ["anthropic", "claude-sonnet-5-5"], ["anthropic", "claude-fable-5-1"],
   ["anthropic", "claude-opus-5"], ["anthropic", "claude-haiku-5-5"],
 ];
@@ -293,7 +293,7 @@ assert.deepEqual(
 for (const configFile of ["models.json", "config/models.json"]) {
   const declared = JSON.parse(read(configFile)).providers;
   assert.deepEqual(declared.openai?.models, modelsConfig.providers.openai.models, `${configFile} must match the packaged OpenAI entries`);
-  assert.deepEqual(declared.openai.models.map(({ id }) => id).sort(), ["gpt-6.2-astra", "gpt-6.2-sol"], `${configFile} must leave other OpenAI models to the native catalog`);
+  assert.deepEqual(declared.openai.models.map(({ id }) => id).sort(), ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"], `${configFile} must leave other OpenAI models to the native catalog`);
   assert.equal(declared["openai-codex"], undefined, `${configFile} must not declare the retired openai-codex provider`);
 }
 

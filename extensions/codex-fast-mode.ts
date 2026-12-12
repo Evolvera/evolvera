@@ -149,12 +149,13 @@ interface ProviderPayload {
 export function isFastEligibleModel(model: ModelIdentity | undefined): boolean {
   if (model?.provider !== "openai" || typeof model.id !== "string") return false;
 
-  // The configured GPT-5.6 Sol/Terra/Luna IDs, GPT-6.2 Astra/Sol/Luna, and GPT-6.2 Sol support Fast mode.
+  // Fast mode is offered by the configured GPT-5.6 IDs and the GPT-6 Astra/Sol/Luna entries.
   return model.id.startsWith("gpt-5.6-")
     || model.id === "gpt-5.6"
     || model.id === "gpt-5.5"
     || model.id === "gpt-5.4"
     || model.id === "gpt-6.2-astra"
+    || model.id === "gpt-6.3-astra"
     || model.id === "gpt-6-sol"
     || model.id === "gpt-6.2-sol"
     || model.id === "gpt-6-luna";

@@ -20,14 +20,33 @@
           "id": "deepseek-v4.1-flash-abliterated",
           "name": "DeepSeek V4.1 Flash 1017 Abliterated",
           "contextWindow": 1048576,
-          "maxTokens": 130000
+          "maxTokens": 130000,
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "max",
+            "max": "max"
+          }
         },
         {
           "id": "deepseek-v4.1-flash-fast",
           "name": "DeepSeek V4.1 Flash 1017",
           "reasoning": true,
           "contextWindow": 1048576,
-          "maxTokens": 262144
+          "maxTokens": 262144,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "max",
+            "max": "max"
+          }
         },
         {
           "id": "minimax-m3.1-flash",
@@ -35,7 +54,15 @@
           "contextWindow": 1048576,
           "maxTokens": 512000
         }
-      ]
+      ],
+      "modelOverrides": {
+        "deepseek-v4.1-flash-fast": {
+          "contextWindow": 550000
+        },
+        "deepseek-v4.1-flash-abliterated": {
+          "contextWindow": 550000
+        }
+      }
     },
     "antigravity": {
       "modelOverrides": {
@@ -333,8 +360,82 @@
         }
       ]
     },
+    "alibaba-plan": {
+      "modelOverrides": {
+        "deepseek-v4-pro": {
+          "contextWindow": 550000
+        },
+        "deepseek-v4-flash-0731": {
+          "contextWindow": 550000
+        },
+        "deepseek-v4-pro-0813": {
+          "contextWindow": 550000
+        },
+        "deepseek-v4.1-flash": {
+          "contextWindow": 550000
+        },
+        "deepseek-v4.1-flash-1017": {
+          "contextWindow": 550000
+        }
+      }
+    },
+    "deepseek": {
+      "modelOverrides": {
+        "deepseek-flash": {
+          "contextWindow": 550000
+        },
+        "deepseek-v4-pro": {
+          "contextWindow": 550000
+        }
+      }
+    },
     "openai": {
       "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "api": "openai-responses",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1050000,
+          "maxTokens": 128000,
+          "cost": {
+            "input": 8,
+            "output": 40,
+            "cacheRead": 0.4,
+            "cacheWrite": 10,
+            "tiers": [
+              {
+                "inputTokensAbove": 272000,
+                "input": 16,
+                "output": 60,
+                "cacheRead": 0.8,
+                "cacheWrite": 20
+              }
+            ]
+          },
+          "compat": {
+            "supportsStrictMode": true,
+            "supportsOpenAIGrammarTools": true,
+            "supportsAdditionalTools": true,
+            "supportsToolSearch": true,
+            "supportsMidConvoSystemMessages": true,
+            "supportsExplicitPromptCacheMode": true,
+            "supportsMidConvoEffort": true
+          }
+        },
         {
           "id": "gpt-6.2-astra",
           "name": "GPT-6.2 Astra",
@@ -422,7 +523,14 @@
             "supportsMidConvoEffort": true
           }
         }
-      ]
+      ],
+      "modelOverrides": {
+        "gpt-6-astra": {
+          "thinkingLevelMap": {
+            "ultra": "ultra"
+          }
+        }
+      }
     }
   }
 }
