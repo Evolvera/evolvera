@@ -20,7 +20,10 @@ const tmpdirProprioPadrao = new Set([
   // Context-mode persistence exercises only a synthetic settings.json in its own mkdtemp.
   "anthropic-model-policy.smoke.mjs",
   "context-orchestration.integration.smoke.mjs", // real AgentSession with synthetic provider and exact-root disposable state
+  "child-events.smoke.mjs", "child-events-relay.smoke.mjs", "conductor-events.smoke.mjs",
+  "orchestration-mode.smoke.mjs",
   "disk-hygiene.smoke.mjs", // git repo, fake /tmp tree and stamp only inside its owned mkdtemp, removed in finally
+  "worker-report.smoke.mjs",
   "worker-report.integration.smoke.mjs", // real Goal tool/session with faux provider and exact-root disposable state
   "codex-fast-mode.smoke.mjs", "communication-style.smoke.mjs",
   "execution-mode.smoke.mjs", "native-compaction-routing.smoke.mjs",
@@ -45,6 +48,8 @@ const tmpdirProprioPadrao = new Set([
   // HUD patches: read the installed packages, patch and render only copies under their own mkdtemp (HOME redirected there).
   "patch-rpiv-todo-hud.smoke.mjs", "patch-pi-subagents-hud.smoke.mjs",
   "run-tests.smoke.mjs", "pi-sdk-resolution.smoke.mjs",
+  // GPU-pin stubs, Job Object runs and guard fixtures live only in its own mkdtemp, removed in finally.
+  "windows-headless.smoke.mjs",
   // Real AgentSession uses a faux provider and confines writes to its owned mkdtemp root.
   "todo-reconciliation.smoke.mjs",
   // Real AgentSession with faux provider runs sleep/echo in its owned mkdtemp root, removed in finally.
