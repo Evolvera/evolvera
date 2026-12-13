@@ -17,6 +17,8 @@ if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
 // limpeza explícita; in-memory não cria arquivo/serviço persistente. Revisado
 // grep dirigido em home/HOME/.pi/rede/listen/spawn/escritas para todos os nomes.
 const tmpdirProprioPadrao = new Set([
+  // OpenAI image tool: mocked fetch (no network, no credential) and one owned mkdtemp, removed in finally.
+  "openai-image.smoke.mjs",
   // Context-mode persistence exercises only a synthetic settings.json in its own mkdtemp.
   "anthropic-model-policy.smoke.mjs",
   "context-orchestration.integration.smoke.mjs", // real AgentSession with synthetic provider and exact-root disposable state

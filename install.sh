@@ -27,7 +27,7 @@ if [ -d "$SCRIPT_DIR/skills/flow-orca" ] && [ -d "$PI_DIR/skills/flow" ]; then
     exit 1
 fi
 
-PI_CODING_AGENT_VERSION="${PI_CODING_AGENT_VERSION:-1.5.0}"
+PI_CODING_AGENT_VERSION="${PI_CODING_AGENT_VERSION:-1.7.0}"
 MIN_NODE_VERSION="22.19.0"
 same_root=false
 
@@ -232,7 +232,7 @@ if command -v pi &>/dev/null; then
     else
         echo "[!] Pulando patch de reasoning effort: pacote pi-cursor não instalado." >&2
     fi
-    if install_pi_package "npm:pi-antigravity@0.14.0" "pi-antigravity"; then :; fi
+    if install_pi_package "npm:pi-antigravity@0.16.0" "pi-antigravity"; then :; fi
     node "$SCRIPT_DIR/scripts/patch-openai-error-body.mjs"
     info "Normalização dos corpos de erro dos provedores verificada"
 fi

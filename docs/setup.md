@@ -24,7 +24,7 @@ User
 - credentials for at least one AI provider;
 - for the Blender MCP server only: `uv` on `PATH`, Blender 3.0 or newer, and the addon installed and enabled (see [MCP Servers](#mcp-servers)).
 
-The default baseline installed by the scripts is `@earendil-works/pi-coding-agent@1.5.0`. Version-specific patches remain guarded by their own verified content pins; override-selected versions without proven compatibility fail closed.
+The default baseline installed by the scripts is `@earendil-works/pi-coding-agent@1.7.0`. Version-specific patches remain guarded by their own verified content pins; override-selected versions without proven compatibility fail closed.
 
 ### Node with fnm (Linux and macOS)
 
@@ -177,7 +177,7 @@ node scripts/test/patch-pi-subagents-hud.smoke.mjs
 
 ### Gemini Browser OAuth Login
 
-The template installs `pi-antigravity@0.14.0`, an unofficial OAuth provider for Google browser login (no API key required). After installing or updating, use `/reload` and `/login antigravity`, complete browser consent, run `/antigravity.refresh`, and check `/antigravity.models` to choose a model announced by the server. Carbon, Hydrogen, and Oxygen appear when the account catalog advertises them. The update does not change the default model or grant access to models not enabled for the account. If already signed in, refresh before attempting to log in again.
+The template installs `pi-antigravity@0.16.0`, an unofficial OAuth provider for Google browser login (no API key required). After installing or updating, use `/reload` and `/login antigravity`, complete browser consent, run `/antigravity.refresh`, and check `/antigravity.models` to choose a model announced by the server. Carbon, Hydrogen, and Oxygen appear when the account catalog advertises them. The update does not change the default model or grant access to models not enabled for the account. If already signed in, refresh before attempting to log in again.
 
 When the account lists `gemini-4-argon`, select `/model antigravity/gemini-4-argon`. The override in `config/models.json` adjusts this discovered model to a unified 1,048,576-token context and 65,536 synchronous output, as described in the [Argon documentation](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon). It does not create a model missing from the catalog, invent reasoning variants, or grant access on the Pro plan. Availability and the actual response must be verified after login.
 
@@ -185,7 +185,7 @@ This flow uses third-party OAuth, not an official Google flow. Antigravity's ter
 
 ### Claude Fable 5.2 OAuth Compatibility
 
-The template installs `npm:@gotgenes/pi-anthropic-auth@2.0.6`. After that installation and before the final activation of `settings.json`, the installers run `scripts/patch-anthropic-client-version.mjs`. The patcher supports the `@earendil-works/pi-coding-agent` 1.3.0, 1.4.0, and 1.5.0 baselines and `@gotgenes/pi-anthropic-auth@2.0.6` or adapted 2.0.1 installation (preserved without reinstalling), changing only known anchors to report Claude Code `2.1.290`. This is required because Fable 5.2 OAuth requires Claude Code `2.1.290+`; the patch fixes PI and OAuth adapter compatibility headers and does not depend on updating the standalone CLI. For PI 1.4.0, the patcher verifies the full native-file digest and the resulting patched-file digest, and changes only the client-version anchor.
+The template installs `npm:@gotgenes/pi-anthropic-auth@2.0.6`. After that installation and before the final activation of `settings.json`, the installers run `scripts/patch-anthropic-client-version.mjs`. The patcher supports the `@earendil-works/pi-coding-agent` 1.3.0, 1.4.0, 1.5.0, and 1.7.0 baselines and `@gotgenes/pi-anthropic-auth@2.0.6` or adapted 2.0.1 installation (preserved without reinstalling), changing only known anchors to report Claude Code `2.1.290`. This is required because Fable 5.2 OAuth requires Claude Code `2.1.290+`; the patch fixes PI and OAuth adapter compatibility headers and does not depend on updating the standalone CLI. For PI 1.4.0, the patcher verifies the full native-file digest and the resulting patched-file digest, and changes only the client-version anchor.
 
 Installations already carrying a value written by an earlier version of this patcher (`2.1.280` or `2.1.257`) are migrated to the current target with the same identity, cardinality, and rollback checks; any other value remains rejected. After applying the patch, restart the PI session so the already-loaded module is replaced.
 
@@ -238,14 +238,14 @@ This means changing `config/mcp.json` does not automatically replace the MCP con
 
 ### Platform Differences
 
-Windows also installs `pi-provider-kimi-code`. The scripts use `@earendil-works/pi-coding-agent@1.5.0` by default; the baseline can be explicitly overridden for controlled tests:
+Windows also installs `pi-provider-kimi-code`. The scripts use `@earendil-works/pi-coding-agent@1.7.0` by default; the baseline can be explicitly overridden for controlled tests:
 
 ```bash
-PI_CODING_AGENT_VERSION=1.5.0 ./install.sh
+PI_CODING_AGENT_VERSION=1.7.0 ./install.sh
 ```
 
 ```powershell
-$env:PI_CODING_AGENT_VERSION = "1.5.0"
+$env:PI_CODING_AGENT_VERSION = "1.7.0"
 .\install.ps1
 ```
 
