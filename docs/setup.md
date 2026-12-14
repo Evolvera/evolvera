@@ -532,6 +532,7 @@ This harness version includes the skill and policy verified **statically** (skil
 | Command | Usage |
 |---|---|
 | `/login` | Authenticate or select a provider/model. |
+| `/persist on` / `off` / `status` | Persistent reasoning for the GPT-6.3 Astra, saved as `persistentReasoning` in `settings.json` and off by default. While on, every request to `openai/gpt-6.3-astra` is rewritten to `reasoning.experimental.persistent.deadline: "24h"` with the hosted `clock` tool, `background: true`, and `reasoning.encrypted_content`; the fixed `reasoning` effort is dropped because the API rejects both in one request, and a mid-run `configuration_update` that carries an effort is rewritten into a deadline renewal instead of re-enabling the fixed mode. Astra can then work toward a goal for up to 24 hours per turn, so latency and cost follow the time actually spent. The extension cancels the still-running background response when a turn is aborted, and turns an expired deadline (`reasoning_deadline_exceeded`) into an explanation instead of a bare error. Only this model accepts the mode; other models keep their configured effort. Long turns may also need `httpIdleTimeoutMs: "disabled"`. See [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning). |
 | `/reload` | Reload configuration, agents, skills, and extensions after changes. |
 | `/communication-mode` | Select the communication style (default, default+caveman, or caveman). |
 | `/execution-mode` | Select the execution mode (supervised, autonomous, or yolo). |

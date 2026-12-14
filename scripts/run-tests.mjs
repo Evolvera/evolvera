@@ -26,6 +26,8 @@ const tmpdirProprioPadrao = new Set([
   "worker-report.smoke.mjs",
   "worker-report.integration.smoke.mjs", // real Goal tool/session with faux provider and exact-root disposable state
   "codex-fast-mode.smoke.mjs", "communication-style.smoke.mjs",
+  // Own mkdtemp agent dir; the mode is pure payload rewriting plus a raced cancel request.
+  "persistent-reasoning.smoke.mjs",
   "execution-mode.smoke.mjs", "native-compaction-routing.smoke.mjs",
   "plastic-memory-bootstrap.smoke.mjs", "plastic-memory-cutover.smoke.mjs",
   "plastic-memory-host.smoke.mjs", "plastic-memory-install.smoke.mjs",
