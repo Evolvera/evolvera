@@ -19,6 +19,7 @@
         {
           "id": "deepseek-v4.1-flash-abliterated",
           "name": "DeepSeek V4.1 Flash 1214 Abliterated",
+          "input": ["text", "image"],
           "contextWindow": 1048576,
           "maxTokens": 130000,
           "reasoning": true,
@@ -35,6 +36,7 @@
         {
           "id": "deepseek-v4.1-flash-1214",
           "name": "DeepSeek V4.1 Flash 1214",
+          "input": ["text", "image"],
           "reasoning": true,
           "contextWindow": 1048576,
           "maxTokens": 262144,

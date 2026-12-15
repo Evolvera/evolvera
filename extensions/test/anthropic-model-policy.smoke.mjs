@@ -250,7 +250,14 @@ assert.deepEqual(haiku55, {
   compat: { forceAdaptiveThinking: true, supportsStrictTools: true },
   promptCache: { short: 300, long: 3600 },
 });
-assert.equal(modelsConfig.providers.refuseless.models.find(({ id }) => id === "deepseek-v4.1-flash-1214").reasoning, true);
+for (const file of ["models.json", "config/models.json"]) {
+  const models = JSON.parse(read(file)).providers.refuseless.models;
+  for (const id of ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-abliterated"]) {
+    const model = models.find((entry) => entry.id === id);
+    assert.equal(model.reasoning, true);
+    assert.deepEqual(model.input, ["text", "image"], `${file}: ${id} must preserve image attachments`);
+  }
+}
 
 const fable51 = modelsConfig.providers.anthropic.models.find(({ id }) => id === "claude-fable-5-1");
 assert.deepEqual(fable51, {
