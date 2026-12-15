@@ -11,6 +11,7 @@ const originalFetch = globalThis.fetch;
 const originalUrl = process.env.PI_GATEWAY_URL;
 const handlers = new Map();
 const notices = [];
+let confirmations = 0;
 const { createJiti } = await loadJiti(import.meta.url);
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
@@ -42,6 +43,7 @@ try {
   const ctx = {
     ui: {
       async input() { return "synthetic-device-credential"; },
+      async confirm() { confirmations++; return true; },
       notify(message, type) { notices.push({ message, type }); },
     },
   };
@@ -55,12 +57,23 @@ try {
   assert.equal(fixture.requests().length, 0);
 
   process.env.PI_GATEWAY_URL = "https://gateway.synthetic.invalid";
+  await command.handler("login", ctx);
+  assert.match(notices.at(-1).message, /Connected to https:\/\/gateway.synthetic.invalid as identity verified/);
+  assert.equal(fixture.requests().length, 1);
   await command.handler("status", ctx);
-  assert.match(notices.at(-1).message, /no network request was made/);
-  assert.equal(fixture.requests().length, 0);
+  assert.match(notices.at(-1).message, /1 provider\(s\) available/);
+  assert.equal(fixture.requests().length, 3);
   await command.handler("profile", ctx);
   assert.match(notices.at(-1).message, /profile read completed/);
-  assert.equal(fixture.requests().length, 1);
+  assert.equal(fixture.requests().length, 4);
+  await command.handler("login", ctx);
+  assert.equal(confirmations, 1);
+  assert.equal(fixture.requests().length, 5);
+  await command.handler("logout", ctx);
+  assert.match(notices.at(-1).message, /was not revoked/);
+  await command.handler("profile", ctx);
+  assert.match(notices.at(-1).message, /Configure a device credential/);
+  await command.handler("login", ctx);
   const nativeErrorText = "synthetic-private-error-detail";
   globalThis.fetch = async () => Response.json({ error: { code: "unauthorized", message: nativeErrorText } }, { status: 401 });
   await command.handler("profile", ctx);
@@ -71,6 +84,8 @@ try {
   assert.equal(fixture.requests()[0].hasAuthorization, true);
   assert.equal(fixture.requests()[0].hasBody, false);
   assert.equal(fixture.requests()[0].requestId.length > 0, true);
+  assert.equal(fixture.requests()[1].path, "/v1/me");
+  assert.equal(fixture.requests()[2].path, "/v1/providers");
   assert.equal(notices.some(({ message }) => message.includes("synthetic-device-credential")), false);
   await handlers.get("event:session_shutdown")();
 

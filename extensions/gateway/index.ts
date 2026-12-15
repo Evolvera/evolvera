@@ -5,26 +5,35 @@ import { GATEWAY_COMMAND, GATEWAY_ENV_URL, SYNTHETIC_PROFILE } from "./contract.
 
 interface SessionState {
   controller: AbortController;
+  credential?: string;
+  profile?: Record<string, unknown>;
+  providers?: readonly { id: string; health: string; operations: readonly string[] }[];
 }
 
 interface CommandContext {
   ui: {
     input(title: string, placeholder?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
+    confirm(title: string, message: string): Promise<boolean>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
   };
 }
 
-function sessionClient(ctx: CommandContext, signal: AbortSignal): GatewayClient {
+function sessionClient(state: SessionState): GatewayClient {
   const baseUrl = process.env[GATEWAY_ENV_URL];
   if (!baseUrl) throw new GatewayError("Disconnected. Set PI_GATEWAY_URL to an HTTPS origin to enable Gateway requests.", { code: "configuration" });
   return new GatewayClient({
     baseUrl,
-    credentials: {
-      async resolve() {
-        return await ctx.ui.input("Gateway device credential", "Enter device credential", { signal });
-      },
-    },
+    credentials: { async resolve() { return state.credential; } },
   });
+}
+
+function maskIdentity(profile: Record<string, unknown>): string {
+  const value = [profile.email, profile.identity, profile.user, profile.subject]
+    .find((candidate) => typeof candidate === "string" && candidate.length > 0);
+  if (typeof value !== "string") return "identity verified";
+  const separator = value.indexOf("@");
+  if (separator > 1) return `${value[0]}***${value.slice(separator)}`;
+  return `${value.slice(0, 1)}***${value.slice(-1)}`;
 }
 
 function reportError(ctx: CommandContext, error: unknown): void {
@@ -34,8 +43,9 @@ function reportError(ctx: CommandContext, error: unknown): void {
 
 function helpText(): string {
   return [
-    "/gateway — disconnected until PI_GATEWAY_URL is configured.",
-    "/gateway status — show local connection configuration without network access.",
+    "/gateway login — authenticate this PI session with a device credential.",
+    "/gateway logout — disconnect this PI session without revoking the device.",
+    "/gateway status — read the authenticated profile and provider catalog.",
     "/gateway profile — read the authenticated device profile.",
     "/gateway test — read the bundled synthetic profile fixture without network access.",
   ].join("\n");
@@ -66,16 +76,49 @@ export default function gatewayExtension(pi: ExtensionAPI): void {
         ctx.ui.notify(helpText(), "info");
         return;
       }
-      if (command === "status") {
+      if (command === "login") {
         const baseUrl = process.env[GATEWAY_ENV_URL];
         if (!baseUrl) {
-          ctx.ui.notify("Disconnected. No Gateway endpoint is configured; no network request was made.", "info");
+          ctx.ui.notify("Set PI_GATEWAY_URL to an HTTPS origin before logging in.", "error");
           return;
         }
         try {
-          sessionClient(ctx, state.controller.signal);
-          ctx.ui.notify("Gateway endpoint is configured; no network request was made.", "info");
+          const candidate = await ctx.ui.input("Gateway device credential", "Enter device credential", { signal: state.controller.signal });
+          if (!candidate) return;
+          const client = new GatewayClient({ baseUrl, credentials: { async resolve() { return candidate; } } });
+          const result = await client.readProfile(state.controller.signal);
+          if (!result.value) throw new GatewayError("Gateway did not return an authenticated profile.", { code: "invalid_contract" });
+          if (state.credential && !await ctx.ui.confirm("Switch Gateway profile?", `Switch from ${maskIdentity(state.profile ?? {})} to ${maskIdentity(result.value)} at ${new URL(baseUrl).origin}?`)) return;
+          state.credential = candidate;
+          state.profile = result.value;
+          state.providers = undefined;
+          ctx.ui.notify(`Connected to ${new URL(baseUrl).origin} as ${maskIdentity(result.value)}.`, "info");
         } catch (error) {
+          reportError(ctx, error);
+        }
+        return;
+      }
+      if (command === "logout") {
+        delete state.credential;
+        delete state.profile;
+        delete state.providers;
+        ctx.ui.notify("Gateway disconnected from this PI session; the device credential was not revoked.", "info");
+        return;
+      }
+      if (command === "status") {
+        try {
+          const client = sessionClient(state);
+          const profile = await client.readProfile(state.controller.signal);
+          const providers = await client.listProviders(state.controller.signal);
+          state.profile = profile.value;
+          state.providers = providers.value;
+          ctx.ui.notify(`Connected as ${maskIdentity(profile.value)}; ${providers.value.length} provider(s) available.`, "info");
+        } catch (error) {
+          if (error instanceof GatewayError && error.code === "unauthorized") {
+            delete state.credential;
+            delete state.profile;
+            delete state.providers;
+          }
           reportError(ctx, error);
         }
         return;
@@ -97,10 +140,16 @@ export default function gatewayExtension(pi: ExtensionAPI): void {
       }
       if (command === "profile") {
         try {
-          const client = sessionClient(ctx, state.controller.signal);
-          await client.readProfile(state.controller.signal);
+          const client = sessionClient(state);
+          const result = await client.readProfile(state.controller.signal);
+          state.profile = result.value;
           ctx.ui.notify("Authenticated profile read completed.", "info");
         } catch (error) {
+          if (error instanceof GatewayError && error.code === "unauthorized") {
+            delete state.credential;
+            delete state.profile;
+            delete state.providers;
+          }
           reportError(ctx, error);
         }
         return;
