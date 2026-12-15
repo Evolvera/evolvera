@@ -433,9 +433,9 @@ In the default context mode, native Anthropic models with a 1M window are capped
 
 `/context-mode` opens the **Default / High** selector. It also accepts `/context-mode high`, `/context-mode default`, and `/context-mode status`. The `extensions/context-mode.ts` extension is the sole owner of this policy:
 
-- **Default:** preserves each model's effective normal window and the Anthropic 450K cap.
+- **Default:** caps GPT models on `openai` and `openai-codex` at **271K** without enlarging smaller windows. GPT-primary fallback chains advertise 271K. The Anthropic 450K cap is unchanged.
 - **High:** uses **800K** for GPT ≥ 6 and Claude ≥ 5 from providers `openai` and `anthropic`; other models retain their normal window.
-- **Conductor:** reduces the normal post-policy or High window by 30%, rounding down. Thus, 300K becomes 210K, native Claude 1M (normally 450K) becomes 315K, and High 800K becomes 560K. `standard` restores the normal window; reductions do not stack.
+- **Conductor:** reduces the normal post-policy or High window by 30%, rounding down. Thus, GPT 271K becomes 189,700 tokens, native Claude 1M (normally 450K) becomes 315K, and High 800K becomes 560K. `standard` restores the normal window; reductions do not stack.
 - The `contextMode` preference is saved in global `settings.json`; conductor mode applies only to the current session, determined by the `/orchestration` session entry, and is not inferred in workers, subagents, or new sessions. Mode changes update the active window immediately.
 - The window controls compaction and the footer `ctx` meter; status shows effective capacity (for example, `◈315K` or `◈560K`), not a nominal High value. Conductor mode also appears as compact `CONDUCTOR` in the footer. The compaction reserve still applies, so the entire window is not available for history.
 

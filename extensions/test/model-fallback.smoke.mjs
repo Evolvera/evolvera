@@ -105,7 +105,7 @@ for (const [id, name] of [["builder", "GPT-6 Luna"], ["heavy", "GPT-6.1 Terra"],
   ], `${id} tries Codex before OpenAI for the same model`);
   const metadata = virtualModels.get(`fallback/${id}`);
   assert.equal(metadata.name, name, `${id} exposes its step-0 physical model name`);
-  assert.equal(metadata.contextWindow, id === "sol" ? 1_050_000 : 272_000);
+  assert.equal(metadata.contextWindow, 271_000);
   assert.equal(metadata.maxTokens, 128_000);
   assert.deepEqual(metadata.input, ["text", "image"]);
 }
