@@ -12,13 +12,6 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 // per-call override unreachable. Swapping the chain primary is the lever that actually moves a
 // subagent onto another model.
 //
-// Only the chains that serve the workhorse subagents are swapped:
-//   luna    -> scout, general-purpose, deep-research-*     (low effort: they only locate evidence)
-//   builder -> builder                                      (keeps the effort its agent declares)
-//   heavy   -> builder-heavy                                (keeps the effort its agent declares)
-// The sol/terra/conductor chains are deliberately untouched: they serve judgment work where the
-// configured model is the point.
-
 export const DEEP_FAST_SETTINGS_KEY = "deepFastMode";
 export const DEEP_FAST_PROVIDER = "refuseless";
 export const DEEP_FAST_MODEL = "deepseek-v4.1-flash-fast";
@@ -134,7 +127,7 @@ export default function deepFast(pi: ExtensionAPI, settingsPath = () => join(get
   // The mode takes effect through `resolveDeepFastChain`, which the fallback router calls per
   // request. This extension owns the preference and its command, nothing else.
   pi.registerCommand("deep-fast", {
-    description: "Speed mode for delegation: scout, builder and builder-heavy run on the fastest model. /deep-fast [on|off|status]",
+    description: "Speed mode for delegation: scout, general-purpose and builder use the fastest model. /deep-fast [on|off|status]",
     getArgumentCompletions: (prefix: string) =>
       ["on", "off", "status"].filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
     handler: async (rawArgs, ctx) => {
@@ -143,7 +136,7 @@ export default function deepFast(pi: ExtensionAPI, settingsPath = () => join(get
       const ready = fastModelUsable(ctx.modelRegistry);
       const show = () => ctx.ui.notify(
         enabled
-          ? `Deep fast: ON · ${DEEP_FAST_TARGET}${ready ? "" : " · NOT USABLE (router key or model missing)"} · scout low, builders keep their effort`
+          ? `Deep fast: ON · ${DEEP_FAST_TARGET}${ready ? "" : " · NOT USABLE (router key or model missing)"} · scout and general-purpose low, builder keeps its effort`
           : "Deep fast: OFF · subagents use their configured models",
         ready || !enabled ? "info" : "warning",
       );

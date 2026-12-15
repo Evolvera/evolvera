@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: prompt-engineering
 description: Evidence- and evaluation-driven prompt engineering for production LLM systems. Use to create, audit, optimize, migrate, or debug system/developer/user prompts, agent instructions, tool descriptions, RAG/context assembly, structured outputs, and multimodal prompt contracts. Before authoring, identify the exact model maker, provider/host, model/version/API and features, then consult the current first-party guide from the model maker and host; never assume one model's prompting guidance applies to another.
 ---

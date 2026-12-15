@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: windows-jobs
 description: Use on Windows when a Python/CUDA job must run on one specific GPU of a multi-GPU machine (pin by UUID, safe with Ultralytics), or when a long job (training, runner, benchmark) must outlive this Pi run with a memory cap. Not needed for short commands or single-GPU work.
 ---

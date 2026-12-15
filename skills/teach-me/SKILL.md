@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: teach-me
 description: >-
   User-invoked adaptive tutor for software engineering and system architecture,
@@ -10,7 +11,6 @@ description: >-
   safety, and validation. Educational and read-only while active: it may inspect
   repository and official sources, but never edits, builds, plans delivery, or mutates
   state.
-disable-model-invocation: true
 ---
 
 # Teach Me

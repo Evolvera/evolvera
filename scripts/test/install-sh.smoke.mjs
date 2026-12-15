@@ -263,6 +263,13 @@ for (const [file, install] of [['install.sh', 'npm:@tintinweb/pi-subagents@0.18.
 }
 const shellText = fs.readFileSync(path.join(root, 'install.sh'), 'utf8');
 const powershellText = fs.readFileSync(path.join(root, 'install.ps1'), 'utf8');
+const retirementHelper = fs.readFileSync(path.join(root, 'scripts/retire-managed-entrypoints.mjs'), 'utf8');
+assert.ok(shellText.includes('scripts/retire-managed-entrypoints.mjs'), 'install.sh must retire stale managed entrypoints');
+assert.ok(powershellText.includes('scripts\\retire-managed-entrypoints.mjs'), 'install.ps1 must retire stale managed entrypoints');
+assert.match(retirementHelper, /retired-managed-entrypoints/);
+assert.match(retirementHelper, /hashFile\(entrypoint\) === hash/);
+assert.match(retirementHelper, /fs\.renameSync\(item\.file, archivedPath\)/);
+assert.match(retirementHelper, /source === destination/);
 for (const [label, text] of [['shell', shellText], ['PowerShell', powershellText]]) {
   assert.match(text, /PI_CODING_AGENT_VERSION.*1\.5\.0/, `${label}: PI default must be 1.5.0`);
   const install = text.indexOf('npm install -g ');

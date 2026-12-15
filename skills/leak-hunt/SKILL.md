@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: leak-hunt
 description: Find and fix what keeps filling a disk or a host. Use when disk, Docker images, build caches, temp or runner directories, logs, VM or sparse disk images, or processes keep growing, or before cleaning a machine that refills. Traces each pile to the code or config that generates it, fixes the generator, proves it stopped, then cleans the backlog.
 ---

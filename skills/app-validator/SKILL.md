@@ -1,6 +1,7 @@
 ---
+disable-model-invocation: true
 name: app-validator
-description: Orchestrates reliable mobile/desktop device validation after implementation. It aligns with the user on PARTIAL versus COMPLETE scope, uses scout to understand the app and user-story coverage, uses builder to create or maintain one documented versioned test harness, then launches the independent read-only app-validator agent to exercise the running app on an emulator/simulator and return a SHA-bound PASS/BLOCKED/UNVERIFIED. Use when device observation is required; the validator never edits product or harness code.
+description: Orchestrates reliable mobile/desktop device validation after implementation. It aligns with the user on PARTIAL versus COMPLETE scope, uses scout to understand the app and user-story coverage, uses builder to create or maintain one documented versioned test harness, then launches the independent read-only qa agent to exercise the running app on an emulator/simulator and return a SHA-bound PASS/BLOCKED/UNVERIFIED. Use when device observation is required; the validator never edits product or harness code.
 ---
 
 # App Validator — Orchestrated Device Validation
@@ -16,7 +17,7 @@ coordinates existing specialist roles:
 - **scout** understands the app, user stories, affected journeys, harness, and
   resource boundaries;
 - **builder** creates or maintains test-only harness code and documentation;
-- **app-validator** independently executes only the expressly delegated,
+- **qa** independently executes only the expressly delegated,
   documented run-owned commands and observes the device;
 - generic **qa** or **validator** may consume the resulting evidence when their
   separate scope is needed, but must not duplicate the same device journey.
@@ -53,14 +54,14 @@ an invented requirement.
 | Builder | scoped app context + test surfaces | exact test-only write set | only local static/fixture checks authorized by its task; never final certification | implementation COMPLETE/BLOCKED |
 | App Validator | target contract + harness + focused app context | **no** | yes, after resource proof | APP VALIDATION PASS/BLOCKED/UNVERIFIED |
 
-The app-validator agent never repairs product code, harness code, journeys,
+The qa agent never repairs product code, harness code, journeys,
 selectors, fixtures, docs, or oracles. A harness gap goes back to builder; a
 product mismatch goes to the product repair owner. Any change requires a fresh
 validator session against the new checkpoint.
 
 ## Orchestration workflow
 
-Load `agent-guide` before launching scout or builder. Follow its capacity,
+Use `planning` for complex coordination. Follow its capacity,
 handoff, write-set, resource, and stop rules rather than duplicating them here.
 
 ### 1. Reconcile the validation contract
@@ -85,7 +86,7 @@ ownership is proved separately before execution.
 
 Use a bounded scout when the app/harness is not already fully grounded;
 `COMPLETE` always requires repository-wide app-surface reconnaissance, sharded
-only at real platform/product boundaries under `agent-guide` rules.
+only at real platform/product boundaries under `planning` rules.
 
 The scout reports exact evidence for:
 
@@ -141,7 +142,7 @@ never certifies its own harness.
 
 ### 4. Launch independent app-validator
 
-Give a fresh `app-validator` agent this self-contained handoff:
+Give a fresh `qa` agent using FULL device evidence this self-contained handoff:
 
 ```text
 MODE                   PARTIAL | COMPLETE
@@ -174,9 +175,9 @@ step is `UNVERIFIED: HARNESS_GAP`, not permission to edit the harness.
 - `PASS` → retain report/evidence and continue only to a distinct required
   generic QA/PR review; do not rerun the device journey.
 - `BLOCKED: APP_MISMATCH` → hand the reproducible finding to the product repair
-  owner, then validate a new checkpoint with a fresh app-validator.
+  owner, then validate a new checkpoint with a fresh qa session.
 - `UNVERIFIED: HARNESS_GAP` → hand the exact gap to builder, checkpoint the
-  harness repair, then launch a fresh app-validator.
+  harness repair, then launch a fresh qa session.
 - `UNVERIFIED: ENVIRONMENT|RESOURCE|PROVIDER_BOUND` → stop for the named user or
   environment action; do not weaken acceptance.
 - First failure remains evidence. A later pass is flaky unless a concrete fix
@@ -372,7 +373,7 @@ restore, or reseed.
 
 ## Validator verdict
 
-The app-validator agent returns the structure in
+The qa agent returns the structure in
 `templates/VALIDATION_REPORT.md` as its response and optional external evidence
 report, never as a repository edit. It uses exactly one SHA-bound verdict:
 

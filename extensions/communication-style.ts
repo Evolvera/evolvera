@@ -144,8 +144,6 @@ export default function communicationStyleExtension(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    // Subagents commonly load global extensions too. Style only the primary PI
-    // orchestrator; never contaminate builder/planner prompts or their reports.
     if (!isPrimaryOrchestratorPrompt(event.systemPromptOptions.customPrompt)) return undefined;
 
     let mode: CommunicationMode;

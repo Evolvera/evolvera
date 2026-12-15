@@ -1,6 +1,7 @@
 import { resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -297,73 +298,30 @@ for (const configFile of ["models.json", "config/models.json"]) {
   assert.equal(declared["openai-codex"], undefined, `${configFile} must not declare the retired openai-codex provider`);
 }
 
+const trackedAgentFiles = new Set(execFileSync("git", ["-C", root, "ls-files", "--", "agents/*.md"], { encoding: "utf8" }).trim().split("\n").filter(Boolean));
 const fallbackAgentRoutes = {
   "agents/scout.md": "fallback/luna",
-  "agents/builder-light.md": "fallback/luna",
   "agents/general-purpose.md": "fallback/luna",
-  "agents/deep-research-creative.md": "fallback/luna",
-  "agents/deep-research-critical.md": "fallback/luna",
-  "agents/deep-research-explorer.md": "fallback/luna",
-  "agents/deep-research-methodical.md": "fallback/luna",
-  "agents/deep-research-skeptical.md": "fallback/luna",
   "agents/builder.md": "fallback/builder",
-  "agents/builder-heavy.md": "fallback/heavy",
-  "agents/planner.md": "fallback/sol",
-  "agents/plan-briefer.md": "fallback/sol",
-  "agents/bug-hunt.md": "fallback/sol",
-  "agents/app-validator.md": "fallback/terra",
   "agents/qa.md": "fallback/terra",
   "agents/validator.md": "fallback/terra",
-  "agents/reviewer-simplicity.md": "fallback/terra",
-  "agents/reviewer-edge-cases.md": "fallback/sol",
-  "agents/reviewer-security.md": "fallback/sol",
-  "agents/reviewer-ux.md": "anthropic/claude-sonnet-5-5",
-  "agents/deep-research-auditor.md": "fallback/terra",
-  "agents/deep-research-data.md": "fallback/terra",
-  "agents/website-creative.md": "fallback/terra",
 };
 for (const [relativePath, model] of Object.entries(fallbackAgentRoutes)) {
-  assert.ok(read(relativePath).split("---", 3)[1].split("\n").some((line) => line.trim() === `model: ${model}`));
+  assert.ok(trackedAgentFiles.has(relativePath), `${relativePath} must be in the tracked agent catalog`);
+  const frontmatter = read(relativePath).split("---", 3)[1];
+  assert.ok(frontmatter.split("\n").some((line) => line.trim() === `model: ${model}`));
+}
+for (const [relativePath, thinking] of Object.entries({
+  "agents/scout.md": "medium",
+  "agents/builder.md": "high",
+  "agents/general-purpose.md": "high",
+  "agents/qa.md": "medium",
+  "agents/validator.md": "low",
+})) {
+  assert.match(read(relativePath).split("---", 3)[1], new RegExp(`^thinking: ${thinking}$`, "m"));
 }
 
-const expectedRoutes = {
-  "agents/builder-design.md": { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", thinking: "high" },
-  "agents/builder-heavy-design.md": { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", thinking: "xhigh" },
-  "agents/website-designer.md": { id: "claude-opus-5-5", label: "Claude Opus 5.5", thinking: "xhigh" },
-  "agents/plan-briefer-fable.md": { id: "claude-opus-5-5", label: "Claude Opus 5.5", thinking: "high" },
-};
-for (const [relativePath, route] of Object.entries(expectedRoutes)) {
-  const frontmatter = read(relativePath).split("---", 3)[1];
-  assert.match(frontmatter, new RegExp(`^model: anthropic/${route.id}$`, "m"));
-  assert.match(frontmatter, new RegExp(`^thinking: ${route.thinking}$`, "m"));
-  assert.match(frontmatter, new RegExp(`Model: anthropic/${route.id} ${route.thinking}\\.`));
-  assert.match(frontmatter, new RegExp(`${route.label} · ${route.thinking}`));
-}
-const fable = read("agents/plan-briefer-fable.md");
-assert.match(fable, /^name: plan-briefer-fable$/m);
-assert.match(fable, /brief_fable\.md/);
-
-assert.equal(Object.keys(expectedRoutes).some((relativePath) => /home/i.test(relativePath)), false);
-const preservedHomeRoutes = {
-  "agents/builder-home.md": "minimax/MiniMax-M3",
-  "agents/seo-content-writer-home.md": "zai/glm-5.2",
-  "agents/validator-home.md": "minimax/MiniMax-M3",
-  "agents/website-home-designer.md": "zai/glm-5.2",
-  "agents/website-home-planner.md": "zai/glm-5.2",
-  "agents/website-polisher-home.md": "minimax/MiniMax-M3",
-};
-for (const [relativePath, model] of Object.entries(preservedHomeRoutes)) {
-  const frontmatter = read(relativePath).split("---", 3)[1];
-  assert.match(frontmatter, new RegExp(`^model: ${model.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}$`, "m"));
-  assert.doesNotMatch(frontmatter, /claude-opus-5/);
-}
-assert.match(read("agents/builder-heavy.md"), /^model: fallback\/heavy$/m);
-assert.match(read("agents/builder-heavy.md"), /^thinking: medium$/m);
-assert.match(read("agents/builder-heavy.md"), /Model: openai\/gpt-6\.1-terra medium\./);
-assert.match(read("agents/builder-heavy.md"), /GPT-6\.1 Terra · medium/);
-for (const preservedPath of ["agents/builder-light.md", "agents/plan-briefer.md"]) {
-  assert.match(read(preservedPath), /^model: (?!.*claude-opus-5).*$/m);
-}
+assert.deepEqual(trackedAgentFiles, new Set(Object.keys(fallbackAgentRoutes)));
 
 assert.match(read("install.sh"), /PI_CODING_AGENT_VERSION=\"\$\{PI_CODING_AGENT_VERSION:-1\.5\.0\}\"/);
 assert.match(read("install.ps1"), /\$PI_CODING_AGENT_VERSION = \"1\.5\.0\"/);
@@ -374,10 +332,5 @@ assert.match(read("README.md"), /@earendil-works\/pi-coding-agent@1\.5\.0/);
 assert.doesNotMatch(read("README.md"), /0\.80\.10/);
 assert.match(read("docs/setup.md"), /fnm 22\.22\.3/);
 assert.match(read("docs/setup.md"), /450K/);
-
-const agentGuide = read("skills/agent-guide/SKILL.md");
-assert.match(agentGuide, /\| Design \| `builder-design` \| Normal design tier \(Claude Sonnet 5\.5 high\) \|/);
-assert.match(agentGuide, /\| Heavy Design \| `builder-heavy-design` \| Exceptional design tier \(Claude Sonnet 5\.5 xhigh\) \|/);
-assert.match(agentGuide, /\| Heavy \| `builder-heavy` \| Exceptional local-integration\/correctness tier \(GPT-6\.1 Terra medium\) \|/);
 
 console.log("anthropic-model-policy smoke: PASS");
