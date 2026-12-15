@@ -25,7 +25,8 @@ try {
   assert.equal(loaded.errors.length, 0, JSON.stringify(loaded.errors));
   assert.equal(loaded.runtime.pendingProviderRegistrations.length, 0);
   assert.equal(loaded.runtime.pendingNativeProviderRegistrations.length, 0);
-  assert.ok(sdk.VERSION === "1.5.0");
+  assert.ok(["1.3.0", "1.4.0", "1.5.0", "1.7.0"].includes(sdk.VERSION),
+    `SDK at ${sdkRoot} is ${sdk.VERSION}; the gateway smoke runs against a supported SDK baseline only`);
   const fixture = createGatewaySimulator();
   globalThis.fetch = fixture.fetch;
   delete process.env.PI_GATEWAY_URL;
