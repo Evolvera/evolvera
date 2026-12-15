@@ -131,12 +131,19 @@ export function createWorkerReportExtension(run: Runner = execFile) {
         parts.push(report.body);
       }
       const line = parts.join(" | ").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 1500);
-      let handle = directTerminal ?? (!idle && runId ? readReportRoute(runId) : undefined);
+      if (idle && runId) {
+        try {
+          const result = await run(orcaCli, ["orchestration", "send", "--to", `run:${runId}`, "--type", "handoff", "--subject", "Verify worker settlement", "--body", line, "--json", "--full"], { timeout: 10_000, encoding: "utf8" });
+          const receipt = JSON.parse(result.stdout);
+          return receipt?.ok === true && receipt.result?.message?.type === "handoff";
+        } catch { return false; }
+      }
+      let handle = directTerminal ?? (runId ? readReportRoute(runId) : undefined);
       if (!directTerminal && runId) {
         try {
           const shown: unknown = JSON.parse((await run(orcaCli, ["orchestration", "run-show", "--id", runId, "--json"], { timeout: 10_000, encoding: "utf8" })).stdout);
           const resolved = (shown as { result?: { run?: { coordinator_handle?: unknown } } })?.result?.run?.coordinator_handle;
-          if ((!idle || (shown as { ok?: unknown })?.ok === true) && typeof resolved === "string" && TERMINAL_HANDLE_PATTERN.test(resolved)) {
+          if (typeof resolved === "string" && TERMINAL_HANDLE_PATTERN.test(resolved)) {
             handle = resolved;
             writeReportRoute(runId, resolved);
           }
