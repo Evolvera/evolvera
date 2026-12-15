@@ -25,7 +25,7 @@ const tmpdirProprioPadrao = new Set([
   "disk-hygiene.smoke.mjs", // git repo, fake /tmp tree and stamp only inside its owned mkdtemp, removed in finally
   "worker-report.smoke.mjs",
   "worker-report.integration.smoke.mjs", // real Goal tool/session with faux provider and exact-root disposable state
-  "codex-fast-mode.smoke.mjs", "communication-style.smoke.mjs", "gateway.smoke.mjs",
+  "codex-fast-mode.smoke.mjs", "communication-style.smoke.mjs", "gateway.smoke.mjs", "gateway.tui.smoke.mjs",
   // Own mkdtemp agent dir; the mode is pure payload rewriting plus a raced cancel request.
   "persistent-reasoning.smoke.mjs",
   "execution-mode.smoke.mjs", "native-compaction-routing.smoke.mjs",
@@ -113,8 +113,9 @@ const exclusoes = new Map([
 
 const resultados = { aprovados: [], falhos: [], excluidos: [], naoClassificados: [] };
 function executar(nome, comando, args, cwd, shell = false) {
+  const timeoutDoTeste = nome === "gateway.tui.smoke.mjs" && timeoutIndex === -1 ? 60_000 : timeoutMs;
   const child = spawnSync(comando, args, {
-    cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 1024 * 1024, shell,
+    cwd, encoding: "utf8", timeout: timeoutDoTeste, maxBuffer: 1024 * 1024, shell,
   });
   if (child.error?.code !== "ENOBUFS") {
     if (child.stdout) process.stdout.write(child.stdout);
@@ -123,7 +124,7 @@ function executar(nome, comando, args, cwd, shell = false) {
   const failed = child.error || child.status !== 0;
   if (failed) {
     const motivo = child.error?.code === "ETIMEDOUT"
-      ? `tempo limite (${timeoutMs} ms)`
+      ? `tempo limite (${timeoutDoTeste} ms)`
       : child.error?.code === "ENOBUFS" ? "saída excedeu 1 MiB" :
         `código ${child.status ?? "indisponível"}`;
     resultados.falhos.push(`${nome} (${motivo})`);

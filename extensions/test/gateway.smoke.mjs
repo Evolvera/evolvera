@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,45 +13,75 @@ const originalUrl = process.env.PI_GATEWAY_URL;
 const handlers = new Map();
 const notices = [];
 let confirmations = 0;
+let confirmAnswer = true;
+const keychainPath = path.join(sandbox, "gateway-test.keychain-db");
+let keychainCreated = false;
+const originalKeychains = spawnSync("security", ["list-keychains", "-d", "user"], { encoding: "utf8" }).stdout;
 const { createJiti } = await loadJiti(import.meta.url);
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { GatewayClient, GatewayError } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
-const { default: gatewayExtension } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
+const { createGatewayExtension } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
+const { GatewayVaultUnavailableError, NativeGatewayVault } = await jiti.import(path.join(repoRoot, "extensions/gateway/vault.ts"));
 const sdkRoot = resolvePiSdkRoot(import.meta.url);
 const sdk = await import(pathToFileURL(path.join(sdkRoot, "dist/index.js")).href);
 const { loadExtensions } = await import(pathToFileURL(path.join(sdkRoot, "dist/core/extensions/loader.js")).href);
 
 try {
+  const createKeychain = spawnSync("security", ["create-keychain", "-p", "synthetic-keychain-password", keychainPath], { encoding: "utf8" });
+  assert.equal(createKeychain.status, 0, createKeychain.stderr);
+  keychainCreated = true;
+  const vault = new NativeGatewayVault(keychainPath);
+  await vault.write("vault-smoke", "synthetic-account", "synthetic-vault-key");
+  assert.equal(await vault.read("vault-smoke", "synthetic-account"), "synthetic-vault-key");
+  await vault.remove("vault-smoke", "synthetic-account");
+  assert.equal(await vault.read("vault-smoke", "synthetic-account"), undefined);
+
   const loaded = await loadExtensions([path.join(repoRoot, "extensions/gateway/index.ts")], sandbox);
   assert.equal(loaded.errors.length, 0, JSON.stringify(loaded.errors));
   assert.equal(loaded.runtime.pendingProviderRegistrations.length, 0);
   assert.equal(loaded.runtime.pendingNativeProviderRegistrations.length, 0);
   assert.ok(sdk.VERSION === "1.5.0");
   const fixture = createGatewaySimulator();
-  globalThis.fetch = fixture.fetch;
+  const authFixture = createGatewaySimulator({ deviceCredential: "synthetic-device-credential" });
+  let activeFetch = authFixture.fetch;
+  globalThis.fetch = (...args) => activeFetch(...args);
   delete process.env.PI_GATEWAY_URL;
 
   const extensionApi = {
     registerCommand(name, command) { handlers.set(`command:${name}`, command); },
     on(name, handler) { handlers.set(`event:${name}`, handler); },
   };
-  gatewayExtension(extensionApi);
+  createGatewayExtension({ vault: new NativeGatewayVault(keychainPath), fetchImpl: (...args) => activeFetch(...args) })(extensionApi);
   assert.equal(handlers.has("command:gateway"), true);
   assert.equal(handlers.has("event:session_start"), true);
   assert.equal(handlers.has("event:session_shutdown"), true);
 
+  let suppliedSecret = "synthetic-device-credential";
+  let activeSessionId = "synthetic-session-a";
   const ctx = {
     ui: {
-      async input() { return "synthetic-device-credential"; },
-      async confirm() { confirmations++; return true; },
+      async input() { return suppliedSecret; },
+      async custom(factory) {
+        let result;
+        const component = factory({}, { fg(_color, value) { return value; } }, {
+          matches(data, action) { return data === "\r" && action === "tui.select.confirm"; },
+        }, (value) => { result = value; });
+        component.handleInput(suppliedSecret);
+        assert.equal(component.render(120).join("\n").includes(suppliedSecret), false);
+        component.handleInput("\r");
+        return result;
+      },
+      async confirm() { confirmations++; return confirmAnswer; },
       notify(message, type) { notices.push({ message, type }); },
     },
   };
   const command = handlers.get("command:gateway");
-  await handlers.get("event:session_start")();
+  ctx.sessionManager = { getSessionId() { return activeSessionId; } };
+  ctx.hasUI = true;
+  await handlers.get("event:session_start")(undefined, ctx);
   await command.handler("status", ctx);
-  assert.match(notices.at(-1).message, /Disconnected/);
+  assert.match(notices.at(-1).message, /Configure a Gateway device credential/);
   assert.equal(fixture.requests().length, 0);
   await command.handler("test", ctx);
   assert.match(notices.at(-1).message, /Synthetic profile read/);
@@ -58,36 +89,165 @@ try {
 
   process.env.PI_GATEWAY_URL = "https://gateway.synthetic.invalid";
   await command.handler("login", ctx);
-  assert.match(notices.at(-1).message, /Connected to https:\/\/gateway.synthetic.invalid as identity verified/);
-  assert.equal(fixture.requests().length, 1);
+  assert.match(notices.at(-1).message, /Connected to https:\/\/gateway.synthetic.invalid as s\*\*\*@example\.invalid/);
+  assert.equal(authFixture.requests().length, 1);
+  suppliedSecret = "invalid-candidate";
+  await command.handler("login", ctx);
+  assert.match(notices.at(-1).message, /rejected the device credential/);
+  suppliedSecret = "synthetic-device-credential";
   await command.handler("status", ctx);
-  assert.match(notices.at(-1).message, /1 provider\(s\) available/);
-  assert.equal(fixture.requests().length, 3);
+  assert.match(notices.at(-1).message, /providers: synthetic-provider/);
+  assert.equal(authFixture.requests().length, 4);
   await command.handler("profile", ctx);
   assert.match(notices.at(-1).message, /profile read completed/);
-  assert.equal(fixture.requests().length, 4);
+  assert.equal(authFixture.requests().length, 5);
+  confirmAnswer = false;
   await command.handler("login", ctx);
   assert.equal(confirmations, 1);
-  assert.equal(fixture.requests().length, 5);
-  await command.handler("logout", ctx);
+  assert.equal(authFixture.requests().length, 6);
+  confirmAnswer = true;
+  await command.handler("status", ctx);
+  assert.match(notices.at(-1).message, /s\*\*\*@example\.invalid/);
+  assert.equal(authFixture.requests().length, 8);
+  await handlers.get("event:session_shutdown")();
+  handlers.clear();
+  createGatewayExtension({ vault: new NativeGatewayVault(keychainPath), fetchImpl: (...args) => activeFetch(...args) })(extensionApi);
+  await handlers.get("event:session_start")(undefined, ctx);
+  const restartedCommand = handlers.get("command:gateway");
+  await restartedCommand.handler("status", ctx);
+  assert.match(notices.at(-1).message, /Connected to https:\/\/gateway.synthetic.invalid as s\*\*\*@example\.invalid/);
+  assert.equal(authFixture.requests().length, 10);
+
+  const fixtureB = createGatewaySimulator({
+    deviceCredential: "synthetic-device-credential-b",
+    profile: { issuer: "synthetic-issuer", identity: "b@example.invalid", organization: "organization-b", device: "device-b" },
+    provider: { id: "provider-b", health: "healthy", operations: ["chat"] },
+  });
+  const handlersB = new Map();
+  const extensionApiB = {
+    registerCommand(name, value) { handlersB.set(`command:${name}`, value); },
+    on(name, handler) { handlersB.set(`event:${name}`, handler); },
+  };
+  createGatewayExtension({ vault: new NativeGatewayVault(keychainPath), fetchImpl: fixtureB.fetch })(extensionApiB);
+  activeSessionId = "synthetic-session-b";
+  suppliedSecret = "synthetic-device-credential-b";
+  await handlersB.get("event:session_start")(undefined, ctx);
+  const gatewayB = handlersB.get("command:gateway");
+  await gatewayB.handler("login", ctx);
+  await gatewayB.handler("status", ctx);
+  assert.match(notices.at(-1).message, /b\*\*\*@example\.invalid/);
+  assert.match(notices.at(-1).message, /provider-b/);
+  assert.equal(fixtureB.requests().length, 3);
+
+  activeSessionId = "synthetic-session-a";
+  suppliedSecret = "synthetic-device-credential";
+  await restartedCommand.handler("logout", ctx);
   assert.match(notices.at(-1).message, /was not revoked/);
-  await command.handler("profile", ctx);
-  assert.match(notices.at(-1).message, /Configure a device credential/);
-  await command.handler("login", ctx);
+  await restartedCommand.handler("profile", ctx);
+  assert.match(notices.at(-1).message, /Configure a Gateway device credential/);
+  await gatewayB.handler("status", ctx);
+  assert.match(notices.at(-1).message, /provider-b/);
+  assert.equal(fixtureB.requests().length, 5);
+  await restartedCommand.handler("login", ctx);
   const nativeErrorText = "synthetic-private-error-detail";
-  globalThis.fetch = async () => Response.json({ error: { code: "unauthorized", message: nativeErrorText } }, { status: 401 });
+  activeFetch = async () => Response.json({ error: { code: "unauthorized", message: nativeErrorText } }, { status: 401 });
   await command.handler("profile", ctx);
   assert.equal(notices.at(-1).message.includes(nativeErrorText), false);
   assert.match(notices.at(-1).message, /rejected the device credential/);
-  globalThis.fetch = fixture.fetch;
-  assert.equal(fixture.requests()[0].path, "/v1/me");
-  assert.equal(fixture.requests()[0].hasAuthorization, true);
-  assert.equal(fixture.requests()[0].hasBody, false);
-  assert.equal(fixture.requests()[0].requestId.length > 0, true);
-  assert.equal(fixture.requests()[1].path, "/v1/me");
-  assert.equal(fixture.requests()[2].path, "/v1/providers");
+  activeFetch = fixture.fetch;
+  assert.equal(authFixture.requests()[0].path, "/v1/me");
+  assert.equal(authFixture.requests()[0].hasAuthorization, true);
+  assert.equal(authFixture.requests()[0].hasBody, false);
+  assert.equal(authFixture.requests()[0].requestId.length > 0, true);
+  assert.equal(authFixture.requests()[1].path, "/v1/me");
+  assert.equal(authFixture.requests()[2].path, "/v1/me");
+  assert.equal(authFixture.requests()[3].path, "/v1/providers");
   assert.equal(notices.some(({ message }) => message.includes("synthetic-device-credential")), false);
   await handlers.get("event:session_shutdown")();
+
+  const noUiHandlers = new Map();
+  const noUiApi = {
+    registerCommand(name, value) { noUiHandlers.set(`command:${name}`, value); },
+    on(name, handler) { noUiHandlers.set(`event:${name}`, handler); },
+  };
+  createGatewayExtension({ vault: new NativeGatewayVault(keychainPath), fetchImpl: authFixture.fetch })(noUiApi);
+  const noUiContext = { ...ctx, hasUI: false, sessionManager: { getSessionId() { return "synthetic-session-no-ui"; } } };
+  await noUiHandlers.get("event:session_start")(undefined, noUiContext);
+  const noUiRequestCount = authFixture.requests().length;
+  await noUiHandlers.get("command:gateway").handler("login", noUiContext);
+  assert.match(notices.at(-1).message, /interactive PI TUI/);
+  assert.equal(authFixture.requests().length, noUiRequestCount);
+  await noUiHandlers.get("event:session_shutdown")();
+
+  const failedVaultHandlers = new Map();
+  const failedVaultApi = {
+    registerCommand(name, value) { failedVaultHandlers.set(`command:${name}`, value); },
+    on(name, handler) { failedVaultHandlers.set(`event:${name}`, handler); },
+  };
+  const failedVault = { async read() { return undefined; }, async write() { throw new Error("Native Gateway credential storage failed."); }, async remove() {} };
+  createGatewayExtension({ vault: failedVault, fetchImpl: authFixture.fetch })(failedVaultApi);
+  const failedVaultContext = { ...ctx, hasUI: true, sessionManager: { getSessionId() { return "synthetic-session-vault-failure"; } } };
+  await failedVaultHandlers.get("event:session_start")(undefined, failedVaultContext);
+  const failedVaultRequests = authFixture.requests().length;
+  const failedVaultNotices = notices.length;
+  await failedVaultHandlers.get("command:gateway").handler("login", failedVaultContext);
+  assert.equal(authFixture.requests().length, failedVaultRequests + 1);
+  assert.match(notices.at(-1).message, /credential storage failed/);
+  assert.equal(notices.slice(failedVaultNotices).some(({ message }) => message.startsWith("Connected to ")), false);
+  await failedVaultHandlers.get("event:session_shutdown")();
+
+  let unexpectedVaultWrite = false;
+  const unavailableVault = {
+    async read() { throw new GatewayVaultUnavailableError(); },
+    async write() { unexpectedVaultWrite = true; throw new Error("A session-only login must not write to native storage."); },
+    async remove() { unexpectedVaultWrite = true; throw new Error("A session-only logout must not use native storage."); },
+  };
+  const ephemeralFixture = createGatewaySimulator({ deviceCredential: "synthetic-ephemeral-device-key" });
+  const ephemeralHandlers = new Map();
+  const ephemeralApi = {
+    registerCommand(name, value) { ephemeralHandlers.set(`command:${name}`, value); },
+    on(name, handler) { ephemeralHandlers.set(`event:${name}`, handler); },
+  };
+  activeSessionId = "synthetic-session-ephemeral";
+  suppliedSecret = "synthetic-ephemeral-device-key";
+  createGatewayExtension({ vault: unavailableVault, fetchImpl: ephemeralFixture.fetch })(ephemeralApi);
+  await ephemeralHandlers.get("event:session_start")(undefined, ctx);
+  await ephemeralHandlers.get("command:gateway").handler("login --ephemeral", ctx);
+  assert.match(notices.at(-1).message, /Connected to https:\/\/gateway.synthetic.invalid/);
+  await ephemeralHandlers.get("command:gateway").handler("logout", ctx);
+  assert.match(notices.at(-1).message, /was not revoked/);
+  assert.equal(unexpectedVaultWrite, false);
+  assert.deepEqual(ephemeralFixture.requests().map(({ path }) => path), ["/v1/me"]);
+  await ephemeralHandlers.get("event:session_shutdown")();
+
+  const revokedFixture = createGatewaySimulator({
+    deviceCredential: "synthetic-device-credential-c",
+    profile: { issuer: "synthetic-issuer", identity: "c@example.invalid", organization: "organization-c", device: "device-c" },
+  });
+  const handlersC = new Map();
+  const extensionApiC = {
+    registerCommand(name, value) { handlersC.set(`command:${name}`, value); },
+    on(name, handler) { handlersC.set(`event:${name}`, handler); },
+  };
+  activeSessionId = "synthetic-session-c";
+  suppliedSecret = "synthetic-device-credential-c";
+  createGatewayExtension({ vault: new NativeGatewayVault(keychainPath), fetchImpl: revokedFixture.fetch })(extensionApiC);
+  await handlersC.get("event:session_start")(undefined, ctx);
+  await handlersC.get("command:gateway").handler("login", ctx);
+  assert.equal(revokedFixture.requests().length, 1);
+  await handlersC.get("event:session_shutdown")();
+  handlersC.clear();
+  createGatewayExtension({ vault: new NativeGatewayVault(keychainPath), fetchImpl: revokedFixture.fetch })(extensionApiC);
+  await handlersC.get("event:session_start")(undefined, ctx);
+  revokedFixture.revoke();
+  await handlersC.get("command:gateway").handler("status", ctx);
+  assert.match(notices.at(-1).message, /rejected the device credential/);
+  assert.equal(revokedFixture.requests().length, 2);
+  await handlersC.get("command:gateway").handler("status", ctx);
+  assert.match(notices.at(-1).message, /Configure a Gateway device credential/);
+  assert.equal(revokedFixture.requests().length, 2);
+  assert.deepEqual(revokedFixture.requests().map(({ path }) => path), ["/v1/me", "/v1/me"]);
+  await handlersC.get("event:session_shutdown")();
 
   let fetchCount = 0;
   assert.throws(() => new GatewayClient({
@@ -133,6 +293,14 @@ try {
   });
   assert.equal(stream.value instanceof ReadableStream, true);
 
+  await assert.rejects(
+    testClient(async () => Response.json({ error: { code: "forbidden", message: "Synthetic permission denied." } }, { status: 403 })).readProfile(),
+    (error) => error instanceof GatewayError && error.code === "forbidden",
+  );
+  await assert.rejects(
+    testClient(async () => Response.json({ error: { code: "unavailable", message: "Synthetic transient outage.", retryable: true } }, { status: 503 })).readProfile(),
+    (error) => error instanceof GatewayError && error.code === "unavailable" && error.retryable === true,
+  );
   await assert.rejects(
     testClient(async () => Response.json({ revision: "synthetic", items: [{}], next_cursor: null })).listModels(),
     (error) => error instanceof GatewayError && error.code === "invalid_contract" && /API \/v1/.test(error.message),
@@ -199,5 +367,7 @@ try {
   globalThis.fetch = originalFetch;
   if (originalUrl === undefined) delete process.env.PI_GATEWAY_URL;
   else process.env.PI_GATEWAY_URL = originalUrl;
+  if (keychainCreated) spawnSync("security", ["delete-keychain", keychainPath], { encoding: "utf8" });
   fs.rmSync(sandbox, { recursive: true, force: true });
+  assert.equal(spawnSync("security", ["list-keychains", "-d", "user"], { encoding: "utf8" }).stdout, originalKeychains);
 }

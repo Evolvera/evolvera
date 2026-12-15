@@ -14,6 +14,13 @@ export interface GatewaySimulatorRequest {
 export interface GatewaySimulator {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   requests(): readonly GatewaySimulatorRequest[];
+  revoke(): void;
+}
+
+export interface GatewaySimulatorOptions {
+  deviceCredential?: string;
+  profile?: Record<string, unknown>;
+  provider?: { id: string; health: string; operations: string[] };
 }
 
 const syntheticRoutes = [{
@@ -29,8 +36,9 @@ const syntheticRoutes = [{
   persistent: false,
 }];
 
-export function createGatewaySimulator(): GatewaySimulator {
+export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): GatewaySimulator {
   const calls: GatewaySimulatorRequest[] = [];
+  let revoked = false;
   return {
     async fetch(input, init = {}) {
       const url = new URL(String(input));
@@ -47,11 +55,15 @@ export function createGatewaySimulator(): GatewaySimulator {
       if (url.origin !== "https://gateway.synthetic.invalid" || !url.pathname.startsWith(`${GATEWAY_API_PREFIX}/`)) {
         throw new GatewayError("Synthetic Gateway rejected an unexpected destination.", { code: "configuration" });
       }
+      if (options.deviceCredential && (revoked || headers.get("authorization") !== `Bearer ${options.deviceCredential}`)) {
+        return Response.json({ error: { code: "unauthorized", message: "Synthetic credential rejected.", retryable: false } }, { status: 401 });
+      }
       if (url.pathname === `${GATEWAY_API_PREFIX}/me` && init.method === "GET") {
-        return Response.json(SYNTHETIC_PROFILE.profile, { headers: { "content-type": "application/json" } });
+        return Response.json(options.profile ?? SYNTHETIC_PROFILE.profile, { headers: { "content-type": "application/json" } });
       }
       if (url.pathname === `${GATEWAY_API_PREFIX}/providers` && init.method === "GET") {
-        return Response.json({ providers: [{ id: "synthetic-provider", health: "healthy", operations: ["chat"] }] });
+        const provider = options.provider ?? { id: "synthetic-provider", health: "healthy", operations: ["chat"] };
+        return Response.json({ providers: [provider] });
       }
       if (url.pathname === `${GATEWAY_API_PREFIX}/models` && init.method === "GET") {
         if (headers.get("if-none-match") === '"synthetic"') return new Response(null, { status: 304, headers: { etag: '"synthetic"' } });
@@ -73,6 +85,9 @@ export function createGatewaySimulator(): GatewaySimulator {
     },
     requests() {
       return calls.map((call) => ({ ...call }));
+    },
+    revoke() {
+      revoked = true;
     },
   };
 }
