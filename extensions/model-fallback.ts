@@ -26,6 +26,10 @@ export type RoutedModel = { provider: string; modelId: string };
 let lastKnownGoodRegistry: ModelRegistry | undefined;
 
 export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
+  child: [
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "inherit" },
+    { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
+  ],
   builder: [
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
@@ -131,6 +135,7 @@ export default function modelFallbackExtension(pi: ExtensionAPI): void {
         provider: "fallback",
         id,
         ...PRIMARY_MODEL_METADATA[configuredChain[0].model],
+        ...(id === "child" ? { name: "Child · Flash 1214 → Terra", contextWindow: 271_000, maxTokens: 128_000 } : {}),
         thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         route(request, ctx) {
           let registry: ModelRegistry | undefined;

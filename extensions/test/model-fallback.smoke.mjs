@@ -73,10 +73,10 @@ const pi = {
   events: { emit(channel, data) { if (failEmit) throw new Error("This extension ctx is stale"); published.push({ channel, data }); } },
 };
 register(pi);
-assert.equal(virtualModels.size, 6, "all six virtual chains register");
+assert.equal(virtualModels.size, 7, "all seven virtual chains register");
 const initialRegistrations = registrations;
 handlers.get("session_start")({}, {});
-assert.equal(registrations, initialRegistrations + 6, "a live session reasserts ownership of every virtual router");
+assert.equal(registrations, initialRegistrations + 7, "a live session reasserts ownership of every virtual router");
 const selectModel = handlers.get("model_select");
 selectModel({ model: { provider: "openai", id: "gpt-6.2-sol" } });
 assert.equal(appended.length, 0, "selecting another model does not reset fallback state");
@@ -122,6 +122,16 @@ const registry = {
   find(provider, id) { return models.get(`${provider}/${id}`); },
   hasConfiguredAuth(model) { return configuredProviders.has(model.provider); },
 };
+const child = virtualModels.get("fallback/child");
+assert.equal(child.contextWindow, 271_000);
+const childRequest = { model: { provider: "fallback", id: "child" }, thinkingLevel: "medium", messages: [], reason: "user" };
+const primary = child.route(childRequest, { modelRegistry: registry });
+assert.deepEqual([primary.model.provider, primary.model.id, primary.thinkingLevel], ["refuseless", "deepseek-v4.1-flash-1214", "medium"]);
+const retry = child.route({ ...childRequest, reason: "retry", state: primary.state,
+  failed: { model: primary.model, message: { stopReason: "error", errorMessage: "provider overloaded (503)" } },
+}, { modelRegistry: registry });
+assert.deepEqual([retry.model.provider, retry.model.id, retry.thinkingLevel], ["openai", "gpt-6.1-terra", "medium"]);
+assert.equal(FALLBACK_CHAINS.child.length, 2);
 const conductorPrimary = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry });
 assert.equal(conductorPrimary.model.id, "deepseek-v4.1-flash-1214");
 assert.equal(conductorPrimary.thinkingLevel, "high");

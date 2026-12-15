@@ -12,4 +12,4 @@ Read the applicable references before action. Paths below are relative to this s
 - New backlog or grant: `references/intake.md` (phases 0–5). Approval precedes publication.
 - Existing campaign, re-entry or readiness: `references/reentry.md` (phase 6). Read current GitHub and Orca evidence, not a local schedule.
 - Dispatch, implementation, integration and reports: `references/delivery.md` (phases 7–10).
-- Before concurrency, dispatch or settlement read `references/parallel-execution.md`, including section 10 before reclamation. Default to physical `openai/gpt-6.1-terra` with `medium` thinking unless the user specifies otherwise; confirm the actual selection before dispatch.
+- Before concurrency, dispatch or settlement read `references/parallel-execution.md`, including section 10 before reclamation. Default to `fallback/child` with `medium` thinking (normal `refuseless/deepseek-v4.1-flash-1214` → `openai/gpt-6.1-terra`) unless the user specifies otherwise; confirm the actual selection before dispatch.

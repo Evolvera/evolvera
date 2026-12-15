@@ -246,7 +246,7 @@ has(SKILL, /\*\*There is no\*\* documented branch-name or attach-to-existing-bra
 has(SKILL, /`--parent-worktree` controls sidebar lineage, not the Git base/, "parent lineage must not be confused with the Git base");
 has(REFERENCE, /--base-branch <approved base for this repository> --parent-worktree <verified campaign parent>/, "the single dispatch protocol creates campaign children under the verified parent");
 lacks(REFERENCE, /worktree create[^\n]*--agent pi/, "campaign create examples must not request an automatic PI terminal");
-has(REFERENCE, /PI_REPORT_RUN=<run-id> pi --provider openai --model gpt-6\.1-terra --thinking medium/, "the unused startup shell must launch the pinned Terra PI in the campaign Run");
+has(REFERENCE, /PI_REPORT_RUN=<run-id> pi --provider fallback --model child --thinking medium/, "the unused startup shell must launch the pinned child chain in the campaign Run");
 has(REFERENCE, /parentWorktreeId[\s\S]{0,350}childWorktreeIds/, "both child and parent lineage must be verified before dispatch");
 has(REFERENCE, /never use `--no-parent` for a campaign worker/, "independent-handoff defaults must not detach campaign workers");
 has(REFERENCE, /never use `active`\/`current`/i, "UI selection must not choose the campaign parent");
@@ -265,8 +265,8 @@ has(SKILL, /even with `--setup skip`/, "setup skip must not be assumed side-effe
 has(SKILL, /worker-start --task <id> --terminal <exact handle> --run <id> --json/, "dispatch must adopt the exact prepared terminal");
 has(SKILL, /`worker-start` accepts `--base-branch`, but \*\*not\*\* `--issue`/, "worker-start must not be given --issue");
 has(REFERENCE, /Prepare and verify the issue-worker base model\*\* in that PI terminal before creating a Task or dispatch/, "reference must verify the base model before dispatch");
-has(REFERENCE, /pi --continue --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)/, "issue workers restart to the configured model only through the reference protocol");
-lacks(SKILL, /pi --continue --provider openai/, "the main skill must not carry a second restart command protocol");
+has(REFERENCE, /pi --continue --provider fallback --model child --thinking medium/, "issue workers restart to the configured model only through the reference protocol");
+lacks(SKILL, /pi --continue --provider /, "the main skill must not carry a second restart command protocol");
 has(SKILL, /`[a-z-]+\/[\w.-]+` (?:com|with) `(?:low|medium|high|xhigh)`/, "main skill must state the prepared child PI model and effort");
 has(REFERENCE, /never send `--model`\/`--effort` to Orca/, "model flags remain forbidden on Orca");
 has(SKILL, /never pass them to Orca/, "main skill must keep model flags off Orca");
@@ -283,13 +283,13 @@ has(REFERENCE, /EXECUTION_MODE=.*canonical grant mode.*source.*session/, "dispat
 has(SKILL, /EXECUTION_MODE=.*canonical grant mode.*source.*session/, "main skill must require the exact session receipt before the Task");
 has(REFERENCE, /command echo, stale output, agent prose, and exit 0 are not proof/, "stale output and exit status must not prove the pin");
 has(REFERENCE, /never falls back to dispatch, and never changes global\/project settings/, "pin failure must block without fallback or global mutation");
-has(REFERENCE, /ORCA terminal send --terminal <exact handle> --text [^\n]*pi --continue --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)[^\n]*--enter --json/, "reference must start issue workers with the configured model");
+has(REFERENCE, /ORCA terminal send --terminal <exact handle> --text [^\n]*pi --continue --provider fallback --model child --thinking medium[^\n]*--enter --json/, "reference must start issue workers with the configured model");
 for (const file of [SKILL, REFERENCE]) {
   lacks(file, /gpt-6\.1-sol` (?:com|with) `high`|gpt-6\.1-sol --thinking high/, "child PI defaults must not retain Sol/high");
 }
 for (const file of [SYSTEM, SYSTEM_MIRROR]) {
-  has(file, /Child PI sessions default to (?:the physical )?`[a-z-]+\/[\w.-]+`[^`]{0,60}with `(?:low|medium|high|xhigh)` thinking/, "direct child PI handoffs must default to Terra/medium");
-  has(file, /PI_REPORT_RUN=<run-id> pi --provider openai --model gpt-6\.1-terra --thinking medium/, "direct child PI launch must pin Terra/medium explicitly");
+  has(file, /Child PI sessions default to (?:the physical )?`[a-z-]+\/[\w.-]+`[^`]{0,60}with `(?:low|medium|high|xhigh)` thinking/, "direct child PI handoffs must default to fallback/child medium");
+  has(file, /PI_REPORT_RUN=<run-id> pi --provider fallback --model child --thinking medium/, "direct child PI launch must pin fallback/child medium explicitly");
 }
 has(REFERENCE, /ORCA terminal send --terminal <exact handle> --text [^\n]*execution-mode <canonical grant mode> session[^\n]*--enter --json/, "reference must use the native mode pin command");
 has(REFERENCE, /Repeat both checks before subsequent dispatch on a settled owned PI/, "reuse/resume must reverify model and session pin");
@@ -482,7 +482,7 @@ for (const path of [SYSTEM, SYSTEM_MIRROR]) {
 }
 // Report-back: full handoffs launch PI workers bound to the coordinator's Run.
 for (const path of [SYSTEM, SYSTEM_MIRROR]) {
-  has(path, /prefix the launch with that id, e\.g\. `PI_REPORT_RUN=<run-id> pi --provider openai --model gpt-6\.1-terra --thinking medium`/, "worker launch must pin the configured child model and effort");
+  has(path, /prefix the launch with that id, e\.g\. `PI_REPORT_RUN=<run-id> pi --provider fallback --model child --thinking medium`/, "worker launch must pin the configured child model and effort");
   has(path, /`AVISO DE FILHOS \(evento automático\): \[child <worktree>\] <kind>: …`[^\n]*types the one-line `\[child <worktree>\] goal finished\|blocked/, "child events and the direct goal report reach the coordinator terminal");
 }
 // Child-event notices: one more wake; every notice closes out workers and refills slots within RAM, without new authority.
