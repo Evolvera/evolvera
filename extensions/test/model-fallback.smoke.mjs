@@ -89,13 +89,13 @@ assert.equal(appended[0].data.state.step, 0);
 assert.deepEqual(FALLBACK_CHAINS.heavy.map(({ model, level }) => ({ model, level })), [
   { model: "gpt-6.1-terra", level: "inherit" },
   { model: "gpt-6.1-terra", level: "inherit" },
-  { model: "deepseek-v4.1-flash-fast", level: "xhigh" },
+  { model: "deepseek-v4.1-flash-1214", level: "xhigh" },
   { model: "claude-haiku-5-5", level: "xhigh" },
 ]);
 assert.deepEqual(FALLBACK_CHAINS.builder.map(({ model, level }) => ({ model, level })), [
   { model: "gpt-6-luna", level: "inherit" },
   { model: "gpt-6-luna", level: "inherit" },
-  { model: "deepseek-v4.1-flash-fast", level: "high" },
+  { model: "deepseek-v4.1-flash-1214", level: "high" },
   { model: "claude-haiku-5-5", level: "inherit" },
 ]);
 for (const [id, name] of [["builder", "GPT-6 Luna"], ["heavy", "GPT-6.1 Terra"], ["sol", "GPT-6.2 Sol"], ["terra", "GPT-6.1 Terra"], ["luna", "GPT-6 Luna"]]) {
@@ -110,7 +110,7 @@ for (const [id, name] of [["builder", "GPT-6 Luna"], ["heavy", "GPT-6.1 Terra"],
   assert.deepEqual(metadata.input, ["text", "image"]);
 }
 assert.deepEqual(FALLBACK_CHAINS.conductor.map(({ provider, model, level }) => ({ provider, model, level })), [
-  { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "high" },
+  { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
   { provider: "openai-codex", model: "gpt-6.2-sol", level: "inherit" },
   { provider: "openai", model: "gpt-6.2-sol", level: "inherit" },
 ]);
@@ -123,7 +123,7 @@ const registry = {
   hasConfiguredAuth(model) { return configuredProviders.has(model.provider); },
 };
 const conductorPrimary = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry });
-assert.equal(conductorPrimary.model.id, "deepseek-v4.1-flash-fast");
+assert.equal(conductorPrimary.model.id, "deepseek-v4.1-flash-1214");
 assert.equal(conductorPrimary.thinkingLevel, "high");
 const conductorFallback = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "continuation", state: { step: 1, runId: "u1" } }, { modelRegistry: registry });
 assert.equal(conductorFallback.model.id, "gpt-6.2-sol");
@@ -136,7 +136,7 @@ assert.deepEqual(published.at(-1), {
   channel: "model-fallback:routed",
   data: { provider: "openai-codex", modelId: "gpt-6.2-sol" },
 }, "the routed event reports the eligible step, not the skipped step");
-const advancedSkipped = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "retry", state: { step: 0, runId: "u1" }, failed: { model: { provider: "refuseless", id: "deepseek-v4.1-flash-fast" }, message: { stopReason: "error", errorMessage: "quota exceeded" } } }, { modelRegistry: registry });
+const advancedSkipped = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "retry", state: { step: 0, runId: "u1" }, failed: { model: { provider: "refuseless", id: "deepseek-v4.1-flash-1214" }, message: { stopReason: "error", errorMessage: "quota exceeded" } } }, { modelRegistry: registry });
 assert.equal(advancedSkipped.model.id, "gpt-6.2-sol", "advance selection also skips credential-less providers");
 assert.equal(advancedSkipped.state.step, 1);
 const staleContext = { get modelRegistry() { throw new Error("This extension ctx is stale"); } };
@@ -145,12 +145,12 @@ failEmit = true;
 assert.equal(conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry }).model.id, "gpt-6.2-sol", "stale routed-event emit is non-fatal");
 failEmit = false;
 configuredProviders.clear();
-assert.throws(() => conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry }), /Fallback chain 'conductor' has no eligible step: refuseless\/deepseek-v4\.1-flash-fast: provider has no configured credentials; openai-codex\/gpt-6\.2-sol: provider has no configured credentials; openai\/gpt-6\.2-sol: provider has no configured credentials/);
+assert.throws(() => conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry }), /Fallback chain 'conductor' has no eligible step: refuseless\/deepseek-v4\.1-flash-1214: provider has no configured credentials; openai-codex\/gpt-6\.2-sol: provider has no configured credentials; openai\/gpt-6\.2-sol: provider has no configured credentials/);
 configuredProviders.add("openai");
 configuredProviders.add("openai-codex");
 configuredProviders.add("refuseless");
 const configuredPrimary = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry });
-assert.equal(configuredPrimary.model.id, "deepseek-v4.1-flash-fast", "a configured first step remains unchanged");
+assert.equal(configuredPrimary.model.id, "deepseek-v4.1-flash-1214", "a configured first step remains unchanged");
 configuredProviders.add("anthropic");
 const baseRequest = { model: { provider: "fallback", id: "builder" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" };
 const firstRoute = builder.route(baseRequest, { modelRegistry: registry });
@@ -177,7 +177,7 @@ for (const chainId of ["luna"]) {
   assert.deepEqual(chain.map(({ provider, model, level }) => ({ provider, model, level })), [
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
-    { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "high" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
   ]);
   assert.equal(nextFallbackStep(chain, 0), 1);
   assert.equal(nextFallbackStep(chain, 2), 2, `${chainId} clamps at its final step`);
@@ -190,7 +190,7 @@ for (const chainId of ["luna"]) {
     ...baseRequest, model: { provider: "fallback", id: chainId }, reason: "continuation",
     state: { step: 2, runId: "u1" },
   }, { modelRegistry: registry });
-  assert.equal(fallbackRoute.model.id, "deepseek-v4.1-flash-fast");
+  assert.equal(fallbackRoute.model.id, "deepseek-v4.1-flash-1214");
   assert.equal(fallbackRoute.thinkingLevel, "high", "inherit uses the requested level on fallback");
 }
 
@@ -261,7 +261,7 @@ const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "model-fallback-deepfast-
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 try {
-  const fastId = "deepseek-v4.1-flash-fast";
+  const fastId = "deepseek-v4.1-flash-1214";
   models.set(`refuseless/${fastId}`, {
     provider: "refuseless", id: fastId, reasoning: true,
     thinkingLevelMap: { off: null, low: "low", medium: "medium", high: "high" },

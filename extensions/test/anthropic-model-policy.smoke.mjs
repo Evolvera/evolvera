@@ -250,7 +250,7 @@ assert.deepEqual(haiku55, {
   compat: { forceAdaptiveThinking: true, supportsStrictTools: true },
   promptCache: { short: 300, long: 3600 },
 });
-assert.equal(modelsConfig.providers.refuseless.models.find(({ id }) => id === "deepseek-v4.1-flash-fast").reasoning, true);
+assert.equal(modelsConfig.providers.refuseless.models.find(({ id }) => id === "deepseek-v4.1-flash-1214").reasoning, true);
 
 const fable51 = modelsConfig.providers.anthropic.models.find(({ id }) => id === "claude-fable-5-1");
 assert.deepEqual(fable51, {

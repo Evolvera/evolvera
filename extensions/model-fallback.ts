@@ -13,7 +13,7 @@ const PRIMARY_MODEL_METADATA: Record<string, { name: string; contextWindow: numb
   "gpt-6-luna": { name: "GPT-6 Luna", contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"] },
   "gpt-6.1-terra": { name: "GPT-6.1 Terra", contextWindow: 272_000, maxTokens: 128_000, input: ["text", "image"] },
   "gpt-6.2-sol": { name: "GPT-6.2 Sol", contextWindow: 1_050_000, maxTokens: 128_000, input: ["text", "image"] },
-  "deepseek-v4.1-flash-fast": { name: "DeepSeek V4.1 Flash 1017", contextWindow: 1_048_576, maxTokens: 262_144, input: ["text", "image"] },
+  "deepseek-v4.1-flash-1214": { name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxTokens: 262_144, input: ["text", "image"] },
 };
 
 // Extensions that gate behaviour on the provider/model (codex-fast-mode gates its service tier)
@@ -29,13 +29,13 @@ export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
   builder: [
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
-    { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "high" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
     { provider: "anthropic", model: "claude-haiku-5-5", level: "inherit" },
   ],
   heavy: [
     { provider: "openai-codex", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
-    { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "xhigh" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "xhigh" },
     { provider: "anthropic", model: "claude-haiku-5-5", level: "xhigh" },
   ],
   sol: [
@@ -46,16 +46,16 @@ export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
   terra: [
     { provider: "openai-codex", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
-    { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "high" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
     { provider: "anthropic", model: "claude-sonnet-5-5", level: "inherit" },
   ],
   luna: [
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
-    { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "high" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
   ],
   conductor: [
-    { provider: "refuseless", model: "deepseek-v4.1-flash-fast", level: "high" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
     { provider: "openai-codex", model: "gpt-6.2-sol", level: "inherit" },
     { provider: "openai", model: "gpt-6.2-sol", level: "inherit" },
   ],

@@ -68,7 +68,7 @@ try {
   assert.equal(mod.effectiveDispatchModel(claude, routedSol), claude, "physical selections ignore routed state");
   assert.equal(mod.effectiveDispatchModel(undefined, routedSol), undefined);
   assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, routedSol)), true);
-  assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, { provider: "refuseless", modelId: "deepseek-v4.1-flash-fast" })), false);
+  assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, { provider: "refuseless", modelId: "deepseek-v4.1-flash-1214" })), false);
   assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, { provider: "anthropic", modelId: "claude-haiku-5-5" })), false);
 
   function createEventBus() {
@@ -602,7 +602,7 @@ try {
   );
   await routed.commandOptions.get("fast").handler("on", routedCtx);
   for (const notEligible of [
-    { provider: "refuseless", modelId: "deepseek-v4.1-flash-fast" },
+    { provider: "refuseless", modelId: "deepseek-v4.1-flash-1214" },
     { provider: "anthropic", modelId: "claude-haiku-5-5" },
   ]) {
     routed.events.emit("model-fallback:routed", notEligible);
