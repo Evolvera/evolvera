@@ -299,19 +299,21 @@ for (const configFile of ["models.json", "config/models.json"]) {
 }
 
 const trackedAgentFiles = new Set(execFileSync("git", ["-C", root, "ls-files", "--", "agents/*.md"], { encoding: "utf8" }).trim().split("\n").filter(Boolean));
-const fallbackAgentRoutes = {
+const agentRoutes = {
+  "agents/cyber-twin.md": "refuseless/deepseek-v4.1-flash-abliterated",
   "agents/scout.md": "fallback/luna",
   "agents/general-purpose.md": "fallback/luna",
   "agents/builder.md": "fallback/builder",
   "agents/qa.md": "fallback/terra",
   "agents/validator.md": "fallback/terra",
 };
-for (const [relativePath, model] of Object.entries(fallbackAgentRoutes)) {
+for (const [relativePath, model] of Object.entries(agentRoutes)) {
   assert.ok(trackedAgentFiles.has(relativePath), `${relativePath} must be in the tracked agent catalog`);
   const frontmatter = read(relativePath).split("---", 3)[1];
   assert.ok(frontmatter.split("\n").some((line) => line.trim() === `model: ${model}`));
 }
 for (const [relativePath, thinking] of Object.entries({
+  "agents/cyber-twin.md": "high",
   "agents/scout.md": "medium",
   "agents/builder.md": "high",
   "agents/general-purpose.md": "high",
@@ -321,7 +323,7 @@ for (const [relativePath, thinking] of Object.entries({
   assert.match(read(relativePath).split("---", 3)[1], new RegExp(`^thinking: ${thinking}$`, "m"));
 }
 
-assert.deepEqual(trackedAgentFiles, new Set(Object.keys(fallbackAgentRoutes)));
+assert.deepEqual(trackedAgentFiles, new Set(Object.keys(agentRoutes)));
 
 assert.match(read("install.sh"), /PI_CODING_AGENT_VERSION=\"\$\{PI_CODING_AGENT_VERSION:-1\.5\.0\}\"/);
 assert.match(read("install.ps1"), /\$PI_CODING_AGENT_VERSION = \"1\.5\.0\"/);
