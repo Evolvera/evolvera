@@ -10,6 +10,7 @@ const repoRoot = path.resolve(import.meta.dirname, "../..");
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-smoke-"));
 const originalFetch = globalThis.fetch;
 const originalUrl = process.env.PI_GATEWAY_URL;
+const originalPath = process.env.PATH;
 const handlers = new Map();
 const notices = [];
 let confirmations = 0;
@@ -36,6 +37,12 @@ try {
   assert.equal(await vault.read("vault-smoke", "synthetic-account"), "synthetic-vault-key");
   await vault.remove("vault-smoke", "synthetic-account");
   assert.equal(await vault.read("vault-smoke", "synthetic-account"), undefined);
+  const noSwiftPath = path.join(sandbox, "no-swift-bin");
+  fs.mkdirSync(noSwiftPath);
+  process.env.PATH = noSwiftPath;
+  const unavailableVaultProbe = new NativeGatewayVault();
+  await assert.rejects(unavailableVaultProbe.read("vault-smoke", "missing-account"), (error) => error instanceof GatewayVaultUnavailableError);
+  process.env.PATH = originalPath;
 
   const loaded = await loadExtensions([path.join(repoRoot, "extensions/gateway/index.ts")], sandbox);
   assert.equal(loaded.errors.length, 0, JSON.stringify(loaded.errors));
@@ -197,10 +204,12 @@ try {
   await failedVaultHandlers.get("event:session_shutdown")();
 
   let unexpectedVaultWrite = false;
+  const unavailableKeychain = new NativeGatewayVault();
+  process.env.PATH = noSwiftPath;
   const unavailableVault = {
-    async read() { throw new GatewayVaultUnavailableError(); },
-    async write() { unexpectedVaultWrite = true; throw new Error("A session-only login must not write to native storage."); },
-    async remove() { unexpectedVaultWrite = true; throw new Error("A session-only logout must not use native storage."); },
+    read: (...args) => unavailableKeychain.read(...args),
+    async write(...args) { unexpectedVaultWrite = true; await unavailableKeychain.write(...args); },
+    async remove(...args) { unexpectedVaultWrite = true; await unavailableKeychain.remove(...args); },
   };
   const ephemeralFixture = createGatewaySimulator({ deviceCredential: "synthetic-ephemeral-device-key" });
   const ephemeralHandlers = new Map();
@@ -219,6 +228,7 @@ try {
   assert.equal(unexpectedVaultWrite, false);
   assert.deepEqual(ephemeralFixture.requests().map(({ path }) => path), ["/v1/me"]);
   await ephemeralHandlers.get("event:session_shutdown")();
+  process.env.PATH = originalPath;
 
   const revokedFixture = createGatewaySimulator({
     deviceCredential: "synthetic-device-credential-c",
@@ -365,6 +375,7 @@ try {
   console.log("gateway smoke: PASS");
 } finally {
   globalThis.fetch = originalFetch;
+  if (typeof originalPath === "string") process.env.PATH = originalPath;
   if (originalUrl === undefined) delete process.env.PI_GATEWAY_URL;
   else process.env.PI_GATEWAY_URL = originalUrl;
   if (keychainCreated) spawnSync("security", ["delete-keychain", keychainPath], { encoding: "utf8" });

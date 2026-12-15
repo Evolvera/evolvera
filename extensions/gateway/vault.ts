@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 export class GatewayVaultUnavailableError extends Error {
   constructor() {
-    super("Native Gateway credential storage is unavailable on this platform.");
+    super("Native Gateway credential storage is unavailable.");
     this.name = "GatewayVaultUnavailableError";
   }
 }
@@ -54,14 +54,17 @@ export class NativeGatewayVault implements GatewayVault {
       maxBuffer: 16 * 1024,
       timeout: 20_000,
     });
-    if (child.error || child.status !== 0) throw new Error("Native Gateway credential storage failed.");
+    if (child.error?.code === "ENOENT" || child.error?.code === "ETIMEDOUT") throw new GatewayVaultUnavailableError();
     let response: VaultResponse;
     try {
       response = JSON.parse(child.stdout) as VaultResponse;
     } catch {
       throw new Error("Native Gateway credential storage returned an invalid response.");
     }
-    if (response.error) throw new Error(`Native Gateway credential storage failed (${response.error}).`);
+    if (response.error === "keychain_unavailable" || input.action === "get" && response.error === "keychain_read_failed") {
+      throw new GatewayVaultUnavailableError();
+    }
+    if (child.error || child.status !== 0 || response.error) throw new Error("Native Gateway credential storage failed.");
     return response;
   }
 }
