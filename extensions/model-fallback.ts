@@ -28,18 +28,18 @@ let lastKnownGoodRegistry: ModelRegistry | undefined;
 
 export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
   builder: [
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
     { provider: "anthropic", model: "claude-haiku-5-5", level: "inherit" },
-    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
   ],
   heavy: [
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "xhigh" },
     { provider: "openai-codex", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "xhigh" },
     { provider: "anthropic", model: "claude-haiku-5-5", level: "xhigh" },
-    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "xhigh" },
   ],
   sol: [
     { provider: "openai-codex", model: "gpt-6.2-sol", level: "inherit" },

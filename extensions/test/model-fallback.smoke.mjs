@@ -88,30 +88,38 @@ assert.equal(appended[0].customType, VIRTUAL_MODEL_STATE_ENTRY);
 assert.equal(appended[0].data.modelId, "conductor");
 assert.equal(appended[0].data.state.step, 0);
 // heavy is the one deliberate exception to "fallbacks mirror the primary effort": it keeps xhigh.
-assert.deepEqual(FALLBACK_CHAINS.heavy.map(({ model, level }) => ({ model, level })), [
-  { model: "gpt-6.1-terra", level: "inherit" },
-  { model: "gpt-6.1-terra", level: "inherit" },
-  { model: "deepseek-v4.1-flash-1214", level: "xhigh" },
-  { model: "claude-haiku-5-5", level: "xhigh" },
-  { model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "xhigh" },
+assert.deepEqual(FALLBACK_CHAINS.heavy.map(({ provider, model, level }) => ({ provider, model, level })), [
+  { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "xhigh" },
+  { provider: "openai-codex", model: "gpt-6.1-terra", level: "inherit" },
+  { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
+  { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "xhigh" },
+  { provider: "anthropic", model: "claude-haiku-5-5", level: "xhigh" },
 ]);
-assert.deepEqual(FALLBACK_CHAINS.builder.map(({ model, level }) => ({ model, level })), [
-  { model: "gpt-6-luna", level: "inherit" },
-  { model: "gpt-6-luna", level: "inherit" },
-  { model: "deepseek-v4.1-flash-1214", level: "high" },
-  { model: "claude-haiku-5-5", level: "inherit" },
-  { model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
+assert.deepEqual(FALLBACK_CHAINS.builder.map(({ provider, model, level }) => ({ provider, model, level })), [
+  { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
+  { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
+  { provider: "openai", model: "gpt-6-luna", level: "inherit" },
+  { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
+  { provider: "anthropic", model: "claude-haiku-5-5", level: "inherit" },
 ]);
-for (const [id, name] of [["builder", "GPT-6 Luna"], ["heavy", "GPT-6.1 Terra"], ["sol", "GPT-6.2 Sol"], ["terra", "GPT-6.1 Terra"], ["luna", "GPT-6 Luna"]]) {
+for (const [id, name, contextWindow, maxTokens] of [
+  ["builder", "DeepSeek V4.1 Flash UltraFast", 1_000_000, 65_536],
+  ["heavy", "DeepSeek V4.1 Flash UltraFast", 1_000_000, 65_536],
+  ["sol", "GPT-6.2 Sol", 1_050_000, 128_000],
+  ["terra", "GPT-6.1 Terra", 272_000, 128_000],
+  ["luna", "GPT-6 Luna", 272_000, 128_000],
+]) {
+  const metadata = virtualModels.get(`fallback/${id}`);
+  assert.equal(metadata.name, name, `${id} exposes its step-0 physical model name`);
+  assert.equal(metadata.contextWindow, contextWindow);
+  assert.equal(metadata.maxTokens, maxTokens);
+  assert.deepEqual(metadata.input, ["text", "image"]);
+}
+for (const id of ["sol", "terra", "luna"]) {
   assert.deepEqual(FALLBACK_CHAINS[id].slice(0, 2).map(({ provider, model }) => ({ provider, model })), [
     { provider: "openai-codex", model: FALLBACK_CHAINS[id][1].model },
     { provider: "openai", model: FALLBACK_CHAINS[id][1].model },
   ], `${id} tries Codex before OpenAI for the same model`);
-  const metadata = virtualModels.get(`fallback/${id}`);
-  assert.equal(metadata.name, name, `${id} exposes its step-0 physical model name`);
-  assert.equal(metadata.contextWindow, id === "sol" ? 1_050_000 : 272_000);
-  assert.equal(metadata.maxTokens, 128_000);
-  assert.deepEqual(metadata.input, ["text", "image"]);
 }
 assert.deepEqual(FALLBACK_CHAINS.conductor.map(({ provider, model, level }) => ({ provider, model, level })), [
   { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
@@ -158,17 +166,18 @@ configuredProviders.add("refuseless");
 const configuredPrimary = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry });
 assert.equal(configuredPrimary.model.id, "deepseek-v4.1-flash-1214", "a configured first step remains unchanged");
 configuredProviders.add("anthropic");
+configuredProviders.add("opengateway");
 const baseRequest = { model: { provider: "fallback", id: "builder" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" };
 const firstRoute = builder.route(baseRequest, { modelRegistry: registry });
-assert.equal(firstRoute.model.id, "gpt-6-luna");
+assert.equal(firstRoute.model.id, "deepseek/deepseek-v4.1-flash-ultrafast");
 assert.equal(firstRoute.thinkingLevel, "high");
 assert.deepEqual(published.at(-1), {
   channel: "model-fallback:routed",
-  data: { provider: "openai-codex", modelId: "gpt-6-luna" },
+  data: { provider: "opengateway", modelId: "deepseek/deepseek-v4.1-flash-ultrafast" },
 }, "the routed physical model is published for tier gating");
 assert.deepEqual(Object.keys(published.at(-1).data).sort(), ["modelId", "provider"], "only provider and model id travel");
 const fallbackRoute = builder.route({ ...baseRequest, reason: "continuation", state: firstRoute.state }, { modelRegistry: registry });
-assert.equal(fallbackRoute.model.id, "gpt-6-luna", "continuation stays on the cache-owning primary");
+assert.equal(fallbackRoute.model.id, "deepseek/deepseek-v4.1-flash-ultrafast", "continuation stays on the cache-owning primary");
 const solFallback = virtualModels.get("fallback/sol").route({ ...baseRequest, model: { provider: "fallback", id: "sol" }, reason: "retry", state: { step: 1, runId: "u1" }, failed: { model: { provider: "openai", id: "gpt-6.2-sol" }, message: { stopReason: "error", errorMessage: "quota exceeded" } } }, { modelRegistry: registry });
 assert.equal(solFallback.model.id, "claude-opus-5-5");
 assert.equal(solFallback.thinkingLevel, "high", "SDK clamp preserves supported adaptive high effort");
@@ -207,7 +216,7 @@ const activeStateEntry = { type: "custom", customType: VIRTUAL_MODEL_STATE_ENTRY
 const quotaBranch = [
   { type: "message", id: "u1", message: { role: "user", content: "work" } },
   activeStateEntry,
-  { type: "message", id: "a1", message: { role: "assistant", provider: "openai-codex", model: "gpt-6-luna", stopReason: "error", errorMessage: "insufficient_quota" } },
+  { type: "message", id: "a1", message: { role: "assistant", provider: FALLBACK_CHAINS.builder[0].provider, model: FALLBACK_CHAINS.builder[0].model, stopReason: "error", errorMessage: "insufficient_quota" } },
 ];
 const settleResult = settle({ outcome: "error", context: {} }, {
   model: activeModel,
@@ -251,7 +260,7 @@ const repeated = settle({ outcome: "error", context: {} }, {
 assert.equal(repeated, undefined, "same chain step cannot advance twice in one run");
 assert.equal(settle({ outcome: "aborted", context: {} }, { model: activeModel, sessionManager: { getBranch: () => quotaBranch } }), undefined);
 for (const errorMessage of ["prompt context overflow", "tool execution failed"]) {
-  const branch = [...quotaBranch.slice(0, -1), { type: "message", message: { role: "assistant", provider: "openai-codex", model: "gpt-6-luna", stopReason: "error", errorMessage } }];
+  const branch = [...quotaBranch.slice(0, -1), { type: "message", message: { role: "assistant", provider: FALLBACK_CHAINS.builder[0].provider, model: FALLBACK_CHAINS.builder[0].model, stopReason: "error", errorMessage } }];
   assert.equal(settle({ outcome: "error", context: {} }, { model: activeModel, sessionManager: { getBranch: () => branch } }), undefined);
 }
 const builderLast = FALLBACK_CHAINS.builder.length - 1;
