@@ -40,6 +40,7 @@ export class GatewayError extends Error {
   readonly retryable?: boolean;
   readonly bindingRule?: string;
   readonly nativeCode?: string;
+  readonly nativeMessage?: string;
 
   constructor(message: string, options: {
     code: GatewayErrorCode;
@@ -49,6 +50,7 @@ export class GatewayError extends Error {
     retryable?: boolean;
     bindingRule?: string;
     nativeCode?: string;
+    nativeMessage?: string;
     cause?: unknown;
   }) {
     super(message, { cause: options.cause });
@@ -60,6 +62,7 @@ export class GatewayError extends Error {
     this.retryable = options.retryable;
     this.bindingRule = options.bindingRule;
     this.nativeCode = options.nativeCode;
+    this.nativeMessage = options.nativeMessage;
   }
 }
 
@@ -185,6 +188,19 @@ function statusCode(status: number, code?: string): GatewayErrorCode {
   if (status === 429) return code === "budget_exhausted" ? "budget_exhausted" : "rate_limited";
   if (status === 503) return "unavailable";
   return "http_error";
+}
+
+function statusMessage(code: GatewayErrorCode, status: number): string {
+  if (code === "unauthorized") return "Gateway rejected the device credential; reauthenticate.";
+  if (code === "forbidden") return "The device is not authorized for this Gateway operation.";
+  if (code === "not_found") return "The requested Gateway resource is unavailable.";
+  if (code === "idempotency_conflict") return "The request idempotency key conflicts with an earlier request.";
+  if (code === "stale_revision") return "The Gateway route is stale; refresh the model catalog.";
+  if (code === "invalid_request") return "The Gateway rejected the request contract.";
+  if (code === "budget_exhausted") return "The Gateway budget is exhausted.";
+  if (code === "rate_limited") return "The Gateway rate limit was reached.";
+  if (code === "unavailable") return "The Gateway is temporarily unavailable.";
+  return `Gateway request failed with HTTP ${status}.`;
 }
 
 export class GatewayClient {
@@ -328,10 +344,14 @@ export class GatewayClient {
       return { value: undefined, requestId, etag: response.headers.get("etag") ?? options.etag, notModified: true };
     }
     if (!response.ok) {
-      const parsed = await response.json().catch(() => undefined) as unknown;
+      const parsed = await response.json().catch((cause) => {
+        if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
+        if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
+        return undefined;
+      }) as unknown;
       const native = nativeError(parsed);
       const code = statusCode(response.status, native.code);
-      throw new GatewayError(native.message ?? `Gateway request failed with HTTP ${response.status}.`, {
+      throw new GatewayError(statusMessage(code, response.status), {
         code,
         status: response.status,
         requestId: native.requestId ?? response.headers.get("x-request-id") ?? requestId,
@@ -339,6 +359,7 @@ export class GatewayClient {
         retryable: native.retryable,
         bindingRule: native.bindingRule,
         nativeCode: native.code,
+        nativeMessage: native.message,
       });
     }
     if (options.stream) {
@@ -352,6 +373,8 @@ export class GatewayClient {
     try {
       parsed = await response.json();
     } catch (cause) {
+      if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
+      if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
       throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
     }
     return { value: decode(parsed), requestId: response.headers.get("x-request-id") ?? requestId, etag: response.headers.get("etag") ?? undefined };

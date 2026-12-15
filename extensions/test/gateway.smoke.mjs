@@ -61,6 +61,12 @@ try {
   await command.handler("profile", ctx);
   assert.match(notices.at(-1).message, /profile read completed/);
   assert.equal(fixture.requests().length, 1);
+  const nativeErrorText = "synthetic-private-error-detail";
+  globalThis.fetch = async () => Response.json({ error: { code: "unauthorized", message: nativeErrorText } }, { status: 401 });
+  await command.handler("profile", ctx);
+  assert.equal(notices.at(-1).message.includes(nativeErrorText), false);
+  assert.match(notices.at(-1).message, /rejected the device credential/);
+  globalThis.fetch = fixture.fetch;
   assert.equal(fixture.requests()[0].path, "/v1/me");
   assert.equal(fixture.requests()[0].hasAuthorization, true);
   assert.equal(fixture.requests()[0].hasBody, false);
@@ -137,6 +143,24 @@ try {
     }),
   });
   await assert.rejects(timeoutClient.readProfile(), (error) => error instanceof GatewayError && error.code === "timeout");
+  let responseBodyAborted = false;
+  const bodyTimeoutClient = new GatewayClient({
+    baseUrl: "https://gateway.synthetic.invalid",
+    credentials: { async resolve() { return "synthetic-key"; } },
+    timeoutMs: 5,
+    fetchImpl: async (_url, init) => new Response(new ReadableStream({
+      start(controller) {
+        const keepAlive = setTimeout(() => undefined, 20);
+        init.signal.addEventListener("abort", () => {
+          clearTimeout(keepAlive);
+          responseBodyAborted = true;
+          controller.error(init.signal.reason);
+        }, { once: true });
+      },
+    }), { headers: { "content-type": "application/json" } }),
+  });
+  await assert.rejects(bodyTimeoutClient.readProfile(), (error) => error instanceof GatewayError && error.code === "timeout");
+  assert.equal(responseBodyAborted, true);
 
   const left = new AbortController();
   const right = new AbortController();
