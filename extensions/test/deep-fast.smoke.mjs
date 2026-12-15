@@ -41,14 +41,19 @@ const { FALLBACK_CHAINS } = router;
 assert.equal(DEEP_FAST_SETTINGS_KEY, "deepFastMode");
 assert.equal(DEEP_FAST_TARGET, `${DEEP_FAST_PROVIDER}/${DEEP_FAST_MODEL}`);
 assert.deepEqual(Object.keys(DEEP_FAST_CHAINS).sort(), ["builder", "heavy", "luna"], "only the workhorse chains are accelerated");
-assert.equal(DEEP_FAST_CHAINS.luna.thinking, "low", "scouts run at low effort");
-assert.equal(DEEP_FAST_CHAINS.builder.thinking, "inherit", "builders keep the effort their agent declares");
+assert.equal(DEEP_FAST_CHAINS.luna.thinking, "low", "scout and general-purpose run at low effort");
+assert.equal(DEEP_FAST_CHAINS.builder.thinking, "inherit", "the builder keeps its configured effort");
 assert.equal(DEEP_FAST_CHAINS.heavy.thinking, "inherit");
 
 // The configured setup is untouched by the policy itself.
 assert.deepEqual(
-  FALLBACK_CHAINS.luna.slice(0, 2).map(({ provider, model }) => ({ provider, model })),
-  [{ provider: "openai", model: "gpt-6-luna" }, { provider: "refuseless", model: "deepseek-v4.1-flash-fast" }],
+  FALLBACK_CHAINS.luna.map(({ provider, model }) => ({ provider, model })),
+  [
+    { provider: "openai-codex", model: "gpt-6-luna" },
+    { provider: "openai", model: "gpt-6-luna" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214" },
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast" },
+  ],
   "the configured luna chain still starts on its primary",
 );
 
@@ -130,7 +135,8 @@ assert.deepEqual(served("luna", true), FALLBACK_CHAINS.luna, "off serves the con
 await command.handler("on", ctx(true));
 assert.equal(readDeepFast(settingsFile), true, "on persists the preference");
 assert.equal(served("luna", true)[0].model, DEEP_FAST_MODEL, "luna now starts on the fast model");
-assert.equal(served("luna", true)[0].level, "low", "the scout chain runs at low");
+assert.equal(served("luna", true)[0].level, "low", "the luna chain runs at low effort");
+assert.equal(served("builder", true)[0].level, "inherit", "the builder chain keeps its configured effort");
 assert.equal(served("builder", true)[0].model, DEEP_FAST_MODEL, "the builder chain swapped");
 assert.equal(served("heavy", true)[0].model, DEEP_FAST_MODEL, "the heavy chain swapped");
 assert.deepEqual(served("sol", true), FALLBACK_CHAINS.sol, "the sol chain is untouched");

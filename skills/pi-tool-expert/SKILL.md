@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: pi-tool-expert
 description: Expert in creating tools, extensions, and skills for the PI coding agent. Use when creating, modifying, or debugging TypeScript extensions, custom tools, skills, or MCP integrations in PI. Provides in-depth knowledge of the PI API, rigorous validation, and methodical step-by-step reasoning.
 ---

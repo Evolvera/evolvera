@@ -183,11 +183,9 @@ if (-not $sameRoot) {
 }
 
 if (-not $sameRoot) {
+    & node (Join-Path $SCRIPT_DIR "scripts\retire-managed-entrypoints.mjs") $SCRIPT_DIR $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao arquivar entrypoints gerenciados obsoletos." }
     # -- Agents -----------------------------------------------
-    $retiredAgents = @("planner-heavy.md", "builder-ultra.md", "builder-light-design.md", "scout-highspeed.md", "deep-research-finalizer.md", "deep-search-master.md")
-    foreach ($retired in $retiredAgents) {
-        Remove-Item (Join-Path $PI_DIR "agents\$retired") -Force -ErrorAction SilentlyContinue
-    }
     $agents = Get-ChildItem -Path (Join-Path $SCRIPT_DIR "agents") -Filter "*.md" -ErrorAction SilentlyContinue
     if ($agents) {
         $dest = Join-Path $PI_DIR "agents"
@@ -200,6 +198,7 @@ if (-not $sameRoot) {
     # -- Skills -----------------------------------------------
     $skillDirs = Get-ChildItem -Path (Join-Path $SCRIPT_DIR "skills") -Directory -ErrorAction SilentlyContinue
     foreach ($skillDir in $skillDirs) {
+        if (-not (Test-Path (Join-Path $skillDir.FullName "SKILL.md") -PathType Leaf)) { continue }
         $name = $skillDir.Name
         $dest = Join-Path $PI_DIR "skills\$name"
         if (-not (Test-Path $dest)) {

@@ -38,7 +38,7 @@ try {
   const faux = await import(sdkUrl("node_modules/@earendil-works/pi-ai/dist/providers/faux.js"));
   const sends = [];
   const wrapper = owned("worker-report-injected.ts");
-  fs.writeFileSync(wrapper, `import { createWorkerReportExtension } from ${JSON.stringify(path.join(repoRoot, "extensions/worker-report.ts"))};\nconst runner = async (file: string, args: string[]) => { if (file === "git") return { stdout: "" }; if (file !== "orca") throw new Error("unexpected executable: " + file); if (args[1] === "run-show") return { stdout: JSON.stringify({ ok: true, result: { run: { coordinator_handle: "term_conductor" } } }) }; globalThis.__workerReportCalls.push(args); if (globalThis.__workerReportCalls.length === 1) throw new Error("synthetic first-send failure"); return { stdout: JSON.stringify({ ok: true, result: { message: { id: "msg_synthetic", type: "status" } } }) }; };\nexport default createWorkerReportExtension(runner);\n`);
+  fs.writeFileSync(wrapper, `import { createWorkerReportExtension } from ${JSON.stringify(path.join(repoRoot, "extensions/worker-report.ts"))};\nconst runner = async (file: string, args: string[]) => { if (file === "git") return { stdout: "" }; if (file !== "orca") throw new Error("unexpected executable: " + file); if (args[1] === "run-show") return { stdout: JSON.stringify({ ok: true, result: { run: { coordinator_handle: "term_conductor" } } }) }; globalThis.__workerReportCalls.push(args); if (globalThis.__workerReportCalls.length === 1) throw new Error("synthetic first-send failure"); return { stdout: JSON.stringify({ ok: true, result: { message: { id: "msg_synthetic", type: args[0] === "orchestration" ? "handoff" : "status" } } }) }; };\nexport default createWorkerReportExtension(runner);\n`);
   globalThis.__workerReportCalls = sends;
   const modelCore = faux.createFauxCore({ models: [{ id: "worker-report-test", contextWindow: 32_000, maxTokens: 2_000 }] });
   const modelRuntime = await sdk.ModelRuntime.create({ authPath: owned("synthetic-auth.json"), modelsPath: null });
@@ -73,6 +73,25 @@ try {
     assert.deepEqual(sends[1], sends[0], "stable goal/outcome identity makes retry evidence recognizable");
   }
 
+  const nativeStart = command.handler("settle after native worker_done", session.extensionRunner.createCommandContext());
+  const nativeId = Array.from(manager.getBranch()).filter((entry) => entry.customType === "goal-state").at(-1)?.data?.goal?.id;
+  assert.equal(typeof nativeId, "string");
+  manager.appendCustomEntry("worker-report-native-done", { goal_id: nativeId });
+  const beforeNative = sends.length;
+  modelCore.setResponses([faux.fauxAssistantMessage(faux.fauxToolCall("goal_complete", { goal_id: nativeId, summary: "Already delivered by Orca." }))]);
+  await nativeStart;
+  await session.waitForIdle();
+  const notices = sends.slice(beforeNative);
+  assert.equal(notices.length, process.platform === "linux" ? 0 : 1, "one idle wake on platforms without the Linux relay");
+  for (const notice of notices) {
+    assert.deepEqual(notice.slice(0, 6), ["orchestration", "send", "--to", `run:${process.env.PI_REPORT_RUN}`, "--type", "handoff"]);
+    assert.match(notice.join(" "), new RegExp(`idle: goal_id=${nativeId}`));
+    assert.doesNotMatch(notice.join(" "), /worker_done|goal finished|Already delivered/);
+  }
+  await session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+  assert.equal(sends.length, beforeNative + notices.length, "later settlement does not repeat the notice");
+  const afterNative = sends.length;
+
   const blockedStart = command.handler("exercise the native blocked-goal tool", session.extensionRunner.createCommandContext());
   const secondState = Array.from(manager.getBranch()).filter((entry) => entry.customType === "goal-state").at(-1);
   const blockedGoalId = secondState?.data?.goal?.id;
@@ -82,7 +101,7 @@ try {
   await session.waitForIdle();
   const blockedEntries = Array.from(manager.getBranch());
   assert.ok(blockedEntries.some((entry) => entry.type === "custom" && entry.customType === "goal-state" && entry.data?.goal?.id === blockedGoalId && entry.data?.goal?.status === "blocked"), "native blocked tool persisted terminal canonical state");
-  assert.equal(sends.length, process.platform === "linux" ? 2 : 3, "accepted native blocked Goal produced one additional status report");
+  assert.equal(sends.length, afterNative + 1, "accepted native blocked Goal produced one additional status report");
   assert.match(sends.at(-1).join(" "), new RegExp(blockedGoalId));
 
   const staleStart = command.handler("resume", session.extensionRunner.createCommandContext());
@@ -94,7 +113,7 @@ try {
   await session.waitForIdle();
   const rejectedEntries = Array.from(manager.getBranch());
   assert.ok(rejectedEntries.some((entry) => entry.type === "message" && entry.message?.role === "toolResult" && entry.message.content?.some((part) => /Goal completion rejected/.test(part.text ?? ""))), `native Goal tool returned a stale-ID rejection through the actual pipeline: ${JSON.stringify(rejectedEntries.map((entry) => ({ type: entry.type, role: entry.message?.role, content: entry.message?.content })))}`);
-  assert.equal(sends.length, process.platform === "linux" ? 2 : 3, "rejected stale Goal call never generated a report");
+  assert.equal(sends.length, afterNative + 1, "rejected stale Goal call never generated a report");
   assert.equal(providerRequests >= 3, true, "faux provider served local synthetic responses for terminal and rejected calls");
   assert.equal(networkAttempts, 0, "fetch/http guards observed zero external requests");
   console.log(JSON.stringify({ result: "PASS", providerRequests, networkAttempts, sends: sends.length, resources: "DISPOSABLE_VERIFIED", scope: "real native Goal tool pipelines and direct delivery fallback" }));

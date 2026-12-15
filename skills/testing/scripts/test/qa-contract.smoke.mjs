@@ -61,7 +61,7 @@ try {
   assert(qaFm.model === "fallback/terra", "qa model mismatch");
   assert(qaFm.thinking === "medium", "qa thinking mismatch");
   assert(qaFm.display_name === "🧪 QA · GPT-6.1 Terra · medium", "qa display_name mismatch");
-  assert(qaFm.prompt_mode === "replace" && qaFm.inherit_context === "false" && qaFm.extensions === "false" && qaFm.skills === "false", "qa isolation frontmatter mismatch");
+  assert(qaFm.prompt_mode === "replace" && qaFm.inherit_context === "false" && qaFm.extensions === "[codex-fast-mode, write-guard, bash-timeout]" && qaFm.skills === "false", "qa isolation frontmatter mismatch");
   assert(qaFm.tools.split(/,\s*/).join(",") === "read,grep,find,ls,bash,write,edit", "qa tool contract mismatch");
 
   const agentIdentities = readdirSync(resolve(repo, "agents"))
@@ -103,21 +103,13 @@ try {
   assert(handoff.includes("never substitute a project-local skill"), "handoff permits project-local policy shadowing");
   assert(handoff.includes("`BUILD_ONLY`: no QA verdict"), "harness build output conflicts with QA verdict contract");
 
-  const routes = [
-    "SYSTEM.md", "config/SYSTEM.md", "skills/builder/SKILL.md",
-    "skills/planner/SKILL.md", "skills/agent-guide/SKILL.md",
-  ];
+  const routes = ["SYSTEM.md", "config/SYSTEM.md", "skills/testing/SKILL.md"];
   for (const path of routes) {
     const text = read(path);
     assert(text.includes("`qa`"), `${path}: qa route missing`);
     assert(text.includes("CORE") && text.includes("FULL"), `${path}: two-level route missing`);
   }
   assert(read("SYSTEM.md") === read("config/SYSTEM.md"), "SYSTEM mirrors differ");
-
-  const stale = /POST-BUILD TEST MODE|Post-build testing mode|fresh `builder` testing session|fresh builder tester|builder-heavy testing session/;
-  for (const path of ["SYSTEM.md", "config/SYSTEM.md", "agents/builder.md", ...routes.slice(2), "skills/testing/SKILL.md"]) {
-    assert(!stale.test(read(path)), `${path}: obsolete builder-testing route remains`);
-  }
 
   const scenarios = [
     {

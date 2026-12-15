@@ -25,9 +25,9 @@ You describe the outcome. The main agent chooses whether to act directly or dele
 | One foundation, multiple paths | What it offers |
 | :--- | :--- |
 | **Terminal first** | Work in the terminal or the VS Code integrated terminal. |
-| **Specialized agents** | Research, planning, implementation, design, and review with distinct responsibilities. |
-| **Configurable models** | Providers and models are configured explicitly; each agent can have its own route. |
-| **On-demand skills** | Procedures for specific tasks, loaded when needed. |
+| **Specialized agents** | The orchestrator plans and integrates; `builder` handles all implementation, with `scout`, `general-purpose`, `validator`, and `qa` for focused support. |
+| **Configurable models** | Five agent roles use explicit fallback routes; model overrides are not assumed. |
+| **On-demand skills** | Nine repository skills load automatically for their workflows; additional skills are available with `/skill:name`. |
 | **Extensions and MCP** | Commands, hooks, and tools to connect the agent to your workflow. |
 | **Orchestration with Orca** | Optional issues, worktrees, and workers workflow, with a conductor coordinating delivery. |
 
@@ -85,11 +85,11 @@ A request can be as simple as:
 Fix the authentication error and run the affected test.
 ```
 
-Or it can involve parallel work:
+For a larger change, the orchestrator handles planning and coordinates implementation and validation; no separate planner role or plan-artifact workflow is required.
 
-```text
-Plan the integration, split out independent work, and validate the delivery.
-```
+The five agent routes are `builder` (`fallback/builder`, high), `scout` (`fallback/luna`, medium), `general-purpose` (`fallback/luna`, high), `validator` (`fallback/terra`, low), and `qa` (`fallback/terra`, medium). `builder` owns all implementation; the other roles provide investigation, research, review, or independent QA.
+
+The nine automatically available skills are planning, design (including catalogs and deslop), website (including Home), testing, deep-research (including parallel general-purpose research), flow-orca, goal, self-update, and project-memory. Other skills are manual: `/skill:app-validator`, `/skill:grill-me`, `/skill:grilling`, `/skill:blender-mcp`, `/skill:code-audit`, `/skill:git-research`, `/skill:leak-hunt`, `/skill:llm-finetuning`, `/skill:pi-tool-expert`, `/skill:prompt-engineering`, `/skill:statechart`, `/skill:teach-me`, `/skill:unstuck`, and `/skill:windows-jobs`.
 
 Configuration is explicit. Explore [the agents](agents/), [the skills](skills/), and [the extensions](extensions/) to adapt the harness to your project. The main agent's rules are in [`SYSTEM.md`](SYSTEM.md).
 

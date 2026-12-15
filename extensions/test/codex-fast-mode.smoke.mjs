@@ -68,7 +68,7 @@ try {
   assert.equal(mod.effectiveDispatchModel(claude, routedSol), claude, "physical selections ignore routed state");
   assert.equal(mod.effectiveDispatchModel(undefined, routedSol), undefined);
   assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, routedSol)), true);
-  assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, { provider: "refuseless", modelId: "deepseek-v4.1-flash-fast" })), false);
+  assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, { provider: "refuseless", modelId: "deepseek-v4.1-flash-1214" })), false);
   assert.equal(mod.isFastEligibleModel(mod.effectiveDispatchModel(selectedFallback, { provider: "anthropic", modelId: "claude-haiku-5-5" })), false);
 
   function createEventBus() {
@@ -562,21 +562,15 @@ try {
   assert.equal(legacyPayload.service_tier, "priority");
   globalThis[sharedStateKey] = currentSharedState;
 
-  for (const agentName of [
-    "app-validator",
-    "builder-heavy",
-    "plan-briefer-gpt55",
-    "plan-briefer",
-    "planner",
-    "qa",
-    "validator",
-  ]) {
+  for (const agentName of ["builder", "scout", "general-purpose"]) {
+    const frontmatter = readFileSync(path.join(root, "agents", `${agentName}.md`), "utf8");
+    assert.doesNotMatch(frontmatter, /^extensions:/m, `${agentName} inherits the default extensions`);
+  }
+  for (const agentName of ["qa", "validator"]) {
     const frontmatter = readFileSync(path.join(root, "agents", `${agentName}.md`), "utf8");
     const extensions = frontmatter.match(/^extensions: \[([^\]]*)\]$/m)?.[1].split(", ") ?? [];
     assert.ok(extensions.includes("codex-fast-mode"), agentName);
   }
-  assert.match(readFileSync(path.join(root, "agents", "deep-research-auditor.md"), "utf8"), /^isolated: true$/m);
-  assert.match(readFileSync(path.join(root, "agents", "plan-briefer-fable.md"), "utf8"), /^extensions: false$/m);
 
   // A "fallback/*" selection must keep Fast/Ultrafast: the gate follows the routed physical model.
   const routed = createExtensionHarness();
@@ -608,7 +602,7 @@ try {
   );
   await routed.commandOptions.get("fast").handler("on", routedCtx);
   for (const notEligible of [
-    { provider: "refuseless", modelId: "deepseek-v4.1-flash-fast" },
+    { provider: "refuseless", modelId: "deepseek-v4.1-flash-1214" },
     { provider: "anthropic", modelId: "claude-haiku-5-5" },
   ]) {
     routed.events.emit("model-fallback:routed", notEligible);

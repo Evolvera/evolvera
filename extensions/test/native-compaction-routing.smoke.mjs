@@ -153,7 +153,7 @@ try {
   assert.deepEqual(mod.lastUsageSource(opusBranch), { provider: "anthropic", model: "claude-opus-5-5" }, "error/zero-usage messages are skipped like PI does");
   const virtual = { provider: "fallback", id: "heavy" };
   const codexRoute = { provider: "openai", modelId: "gpt-6.1-terra" };
-  const deepseekRoute = { provider: "refuseless", modelId: "deepseek-v4.1-flash-fast" };
+  const deepseekRoute = { provider: "refuseless", modelId: "deepseek-v4.1-flash-1214" };
   const haikuRoute = { provider: "anthropic", modelId: "claude-haiku-5-5" };
   assert.equal(mod.isStaleCrossProviderThreshold(guardEvent("threshold", 350_000), { model: virtual }, codexRoute), true, "virtual codex route gets the stale-tokenizer guard");
   assert.equal(mod.isStaleCrossProviderThreshold(guardEvent("threshold", 350_000), { model: virtual }, deepseekRoute), false, "virtual DeepSeek route is not treated as codex");

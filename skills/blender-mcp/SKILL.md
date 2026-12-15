@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: blender-mcp
 description: Bring up, repair, or use the Blender MCP integration. Use when the user asks to set up or fix Blender in PI, or to inspect, model, light, render, or import assets in a running Blender session through MCP.
 ---

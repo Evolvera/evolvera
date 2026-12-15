@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: code-audit
 description: Adaptive, user-gated, maximum-depth code audit in an isolated OS-temp mirror. Derives system-specific scout missions, proves candidates before publication, verifies the origin stayed unchanged, and emits one self-contained HTML report.
 ---

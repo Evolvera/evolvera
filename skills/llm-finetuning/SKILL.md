@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: llm-finetuning
 description: Evidence-first workflow for production LLM fine-tuning. Use for dataset/provenance and annotation design, leakage-resistant splits, synthetic-data policy, SFT, LoRA/QLoRA, structured-output training, model-capacity ladders, evaluation/statistics, experiment receipts, promotion, shadow, canary, and rollback. Grounds decisions in the bundled production guide while separating reusable scientific principles from its broker-specific case study.
 ---

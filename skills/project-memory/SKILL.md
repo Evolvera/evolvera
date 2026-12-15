@@ -9,8 +9,8 @@ description: "Persistent per-project memory with authoritative Markdown chunks, 
 All project memory is stored in: `{cwd}/.pi/memory/`
 
 > **Note**: The `.pi/` folder at the project root is the standard directory for **all** agent artifacts:
-> - `.pi/plans/` — persistent plans (planner, designer, content-writer, polisher)
-> - `.pi/build/` — temporary execution checklists (TILL-DO.md, TODO.md)
+> - `.pi/plans/` — persistent plans
+> - `.pi/build/` — temporary execution checklists
 > - `.pi/validate/` — validation artifacts (REVIEW.md, FIX_REQUIRED.md)
 > - `.pi/memory/` — persistent project memory (this skill)
 > - `.pi/flow/` — **optional**, read-only local delivery history owned by the `flow-orca` skill; nothing there is authoritative, and its absence never blocks resumption
