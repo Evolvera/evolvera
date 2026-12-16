@@ -251,7 +251,10 @@ assert.deepEqual(haiku55, {
   promptCache: { short: 300, long: 3600 },
 });
 for (const file of ["models.json", "config/models.json"]) {
-  const models = JSON.parse(read(file)).providers.refuseless.models;
+  const { models, modelOverrides } = JSON.parse(read(file)).providers.refuseless;
+  const flash = "deepseek-v4.1-flash-1214";
+  assert.equal(models.find(({ id }) => id === flash).maxTokens, 131_072);
+  assert.equal(modelOverrides[flash].contextWindow, 320_000);
   for (const id of ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-abliterated"]) {
     const model = models.find((entry) => entry.id === id);
     assert.equal(model.reasoning, true);

@@ -13,7 +13,7 @@ const PRIMARY_MODEL_METADATA: Record<string, { name: string; contextWindow: numb
   "gpt-6-luna": { name: "GPT-6 Luna", contextWindow: 271_000, maxTokens: 128_000, input: ["text", "image"] },
   "gpt-6.1-terra": { name: "GPT-6.1 Terra", contextWindow: 271_000, maxTokens: 128_000, input: ["text", "image"] },
   "gpt-6.2-sol": { name: "GPT-6.2 Sol", contextWindow: 271_000, maxTokens: 128_000, input: ["text", "image"] },
-  "deepseek-v4.1-flash-1214": { name: "DeepSeek V4.1 Flash 1214", contextWindow: 1_048_576, maxTokens: 262_144, input: ["text", "image"] },
+  "deepseek-v4.1-flash-1214": { name: "DeepSeek V4.1 Flash 1214", contextWindow: 320_000, maxTokens: 131_072, input: ["text", "image"] },
 };
 
 // Extensions that gate behaviour on the provider/model (codex-fast-mode gates its service tier)
