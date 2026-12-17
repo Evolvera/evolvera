@@ -9,6 +9,8 @@ Before admitting any issue — including in a new chat or when the user says **�
 5. **optional** local history `.pi/flow/<project-slug>/`, if it exists;
 6. `.pi/memory/` and chat context.
 
+On authorized campaign resume, reconcile all owned workspaces under `parallel-execution.md` §10, including released workers and closed issues absent from the active board. Informational requests remain read-only.
+
 Sources 5 and 6 are read-only hints with no authority. Re-entry must work **entirely without them**.
 
 Reconcile conflicts across sources; never erase them using whichever source seems convenient. A fresh read invalidates old facts. `.pi/flow` is rebuildable and is never a lock, claim, or reason to recreate a missing backlog. An Orca workspace missing from this host does not release a remote claim: the work may be on another host.
@@ -286,7 +288,7 @@ Do not ask for a summary of the previous chat. Do this yourself:
 8. rank all `ADMIT` candidates by the selection order below; layers are explanatory, never barriers;
 9. report what is already occupied, why recommendations are independent, planned base/workspace, and evidence that still limits confidence.
 
-An informational question (`what can run?`) does not mutate GitHub or create a workspace. In SUPERVISIONADO, each admission requires OK; in AUTÔNOMO and YOLO, the grant already covers admitting issues in the approved set — announce the issue/executor/base/workspace and repeat the check immediately before the claim. Takeover, destructive cleanup outside the **Reclaim finished children** class in `SYSTEM.md`, a higher ceiling, or new scope still require fresh approval.
+An informational question (`what can run?`) does not mutate GitHub or create a workspace. In SUPERVISIONADO, each admission requires OK; in AUTÔNOMO and YOLO, the grant already covers admitting issues in the approved set — announce the issue/executor/base/workspace and repeat the check immediately before the claim. Takeover, destructive cleanup outside `parallel-execution.md` §10, a higher ceiling, or new scope still require fresh approval.
 
 If no candidate is proven independent, say so and recommend the next serial one; never fabricate concurrency to satisfy the request.
 

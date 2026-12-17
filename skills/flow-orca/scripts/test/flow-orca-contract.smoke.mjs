@@ -299,7 +299,7 @@ has(SKILL, /`Blocked` is \*\*not\*\* a known Orca status[\s\S]{0,200}add a block
 has(SKILL, /check --wait --types worker_done,escalation,question --timeout-ms/, "bounded waiting must use the documented check form");
 has(SKILL, /process the \*\*entire\*\* FIFO batch[\s\S]*acknowledge the exact Delivery/, "the whole FIFO batch must be processed and acked");
 has(SKILL, /worker-release/, "terminal release must be documented");
-has(SKILL, /`release_pending`\/unknown is not clean and does not free a slot/, "release_pending must not count as settled");
+has(REFERENCE, /`release_pending`, `release_unknown`.*keep the slot and terminal/, "release_pending must not count as settled");
 has(SKILL, /An unknown `worktree create`\/`worker-start` result requires \*\*reconciliation\*\*/, "unknown outcomes must reconcile, never blind-retry");
 has(SKILL, /Never blindly retry or create a second workspace\/terminal for the same issue/, "no blind retry or duplicate workspace");
 has(SKILL, /run-create --objective|orchestration run-create/, "the campaign Run must use the documented command");
@@ -451,7 +451,7 @@ has(SKILL, /Never force-push, automatically rebase/, "no force push or automatic
 // ── 9. Incident, repair, and preservation ───────────────────────────────────
 has(SKILL, /at most two attempts, each with a new hypothesis; at most one retry when failure is proven transient/, "repairs are two attempts plus one proven transient retry");
 has(SKILL, /freezes affected resources[\s\S]{0,200}no restore, reseed, cleanup, retry, or recreation without fresh explicit authorization/, "incidents must freeze mutation, including cleanup and restore");
-has(SKILL, /Conditional cleanup of the issue worktree/, "post-merge cleanup must be conditional, not blanket-preserved");
+has(SKILL, /Mandatory workspace cleanup/, "post-merge cleanup must be conditional, not blanket-preserved");
 lacks(SKILL, /não existe deleção, arquivamento ou cleanup automático|Não há limpeza automática/, "blanket no-cleanup rules must be removed");
 lacks(REFERENCE, /There is no automatic cleanup|preserve\*\* the workspace and the branch/, "reference must drop the blanket preserve rule");
 has(SKILL, /unrelated to the campaign\*\* remain untouched/, "unrelated workspaces/terminals must be preserved");
@@ -537,7 +537,7 @@ for (const path of [SYSTEM, SYSTEM_MIRROR]) {
 has(SKILL, /Active worker WIP belongs to that worker until `worker_done`, a question, or escalation/, "coordinator must not shadow an active worker");
 // Child settlement: a report or user notice triggers triage of every child; merge asks once unless already authorized.
 for (const path of [SYSTEM, SYSTEM_MIRROR]) {
-  has(path, /Act on that work again only when the user asks or the worker reports, through that Run, that it finished, is blocked, or stopped; then settle it as the next bullet says/, "direct handoff must point to child settlement");
+  has(path, /Resume engineering only when the user asks or the worker reports, through that Run, that it finished, is blocked, or stopped; then settle it as the next bullet says/, "direct handoff must point to child settlement");
   has(path, /\*\*Settling child PIs you launched \(direct handoff or `flow-orca`\):\*\* a worker report through its Run, or the user saying children finished, stopped, or are idle, orders you to settle every child of this coordinator now; it is never a question/, "report or user notice triggers settlement of every child");
   has(path, /`COMPLETE`[^\n]*`INCOMPLETE`[^\n]*`BLOCKED`/, "children are classified complete, incomplete, or blocked");
   has(path, /merge without asking only if the user already authorized these merges in this conversation or the approved campaign grant covers merge \(a saved execution mode, YOLO included, does not\)/, "merge needs an existing explicit authorization");
@@ -603,17 +603,49 @@ has(REFERENCE, /Resolve lifecycle and Goal settlement \*\*before\*\* acknowledgi
 has(REFERENCE, /pointer is a wakeup \*\*only\*\*; it is neither `worker_done` nor GitHub `Done`/, "reference pointer is wakeup only");
 has(REFERENCE, /fallback only on explicit user request or when runtime push is genuinely unavailable/, "reference manual wait is fallback only");
 // Cleanup: authority, proof, content classification, recovery, exact command, incident freeze.
-has(SKILL, /ORCA worktree rm --worktree <exact selector> --json`, without `--force`\/`--run-hooks`/, "cleanup must use the exact supported command without force/hooks");
-has(REFERENCE, /^ORCA worktree rm --worktree <exact selector> --json$/m, "reference cleanup command");
-lacks(SKILL, /^\s*(?:ORCA\s+)?worktree rm\b[^\n]*--(?:force|run-hooks)/m, "no executable cleanup form may use force or hooks");
-has(SKILL, /neither YOLO, nor “ship it,” nor a generic mutable grant authorizes it/, "generic grants must not authorize cleanup");
-has(SKILL, /old grants are never silently expanded/, "old grants must not be silently expanded");
-has(SKILL, /explicit user request for that exact cleanup/, "explicit exact user request suffices");
-has(SKILL, /Classify \*\*all\*\* contents — including ignored files, history\/refs\/reflogs, or saved unpublished work/, "cleanup must classify ignored data, history, refs and unpublished work");
-has(SKILL, /No pre-cleanup with `git clean`\/`rm`/, "no pre-clean");
-has(SKILL, /`worker-release` alone does not preserve evidence after `worktree rm`/, "worker-release alone must not be treated as recovery");
-has(SKILL, /does not by itself hold the slot/, "retained worktree must not hold a settled slot");
-has(SKILL, /Failure or ambiguous post-state is an incident/, "failed removal is an incident");
+for (const file of [SYSTEM, SYSTEM_MIRROR, ...new Set(FLOW_SOURCES)]) {
+  has(file, /parallel-execution\.md` §10/, "route child lifecycle to one source");
+  lacks(file, /worktree rm --worktree/, "no duplicate removal procedure");
+}
+assert.equal(text.get(SYSTEM), text.get(SYSTEM_MIRROR));
+has(REFERENCE, /^orca worktree rm --worktree 'id:<identificador-exato>' --json$/m, "exact ID, no extra flags");
+lacks(REFERENCE, /^\s*(?:orca\s+)?worktree rm\b[^\n]*--(?:force|delete-branch|run-hooks|allow-failed-archive-hook)/im, "no destructive flags");
+for (const pattern of [
+  /same turn without asking again/, /old grants are never silently expanded/, /explicit user request for that exact cleanup/,
+  /worker-stop.*interrupts supervised execution/, /worker-release.*not the workspace/, /workspace-status completed.*metadata only/,
+  /release_pending.*release_unknown/, /branchDeleted.*branchDeleteOutcome/, /active workers and protected resources.*unchanged/,
+  /full instance ID/, /no unique unpushed work/, /ignored user data/, /failed or ambiguous removal.*incident/,
+  /all\*\* owned children this turn/, /No mouse, keyboard, screenshots/, /no batch barrier, cron, polling/,
+]) has(REFERENCE, pattern, `lifecycle proof: ${pattern.source}`);
+
+// Exercise the published first-match decision table, not a separate cleanup implementation.
+const decisionTable = text.get(REFERENCE).split("| Gate | Required action |")[1].split("\n\n")[0];
+const rules = [...decisionTable.matchAll(/^\| (.+?) \| (\w+) \|$/gm)].map(([, gate, action]) => [gate, action]);
+const finished = { owned: true, idle: true, openPR: false, integrated: true, investigation: false,
+  dirty: false, localOnly: false, externalTerminal: false, safe: true, settled: true };
+function decide(record) {
+  if (Object.keys(finished).some(key => typeof record[key] !== "boolean")) return "RETAIN";
+  for (const [gate, action] of rules) {
+    if (gate === "eligible" || gate.split(" & ").every(term => {
+      const key = term.replace(/^!/, "");
+      assert.ok(Object.hasOwn(finished, key), `unknown gate: ${key}`);
+      return record[key] === !term.startsWith("!");
+    })) return action;
+  }
+  assert.fail("missing disposition");
+}
+for (const [scenario, changes, expected] of [
+  ["integrated clean", {}, "REMOVE_VERIFY"], ["active", { idle: false }, "PROTECT"],
+  ["uncommitted", { dirty: true }, "RETAIN"], ["open PR", { openPR: true }, "RETAIN"],
+  ["no-change investigation", { integrated: false, investigation: true }, "REMOVE_VERIFY"],
+  ["unintegrated", { integrated: false }, "RETAIN"], ["released workspace remains", { settled: true }, "REMOVE_VERIFY"],
+  ["external terminal retained", { externalTerminal: true }, "RETAIN"], ["local commits", { localOnly: true }, "RETAIN"],
+  ["foreign coordinator", { owned: false }, "RETAIN"], ["pending release", { settled: false }, "RETAIN"],
+  ["ignored data", { safe: false }, "RETAIN"], ["unknown recovery", { safe: undefined }, "RETAIN"],
+]) assert.equal(decide({ ...finished, ...changes }), expected, scenario);
+const campaign = Array.from({ length: 52 }, (_, i) => decide({ ...finished, idle: i !== 0 && i !== 31 }));
+assert.equal(campaign.filter(action => action === "REMOVE_VERIFY").length, 50);
+assert.equal(campaign.filter(action => action === "PROTECT").length, 2);
 for (const pattern of [
   /Generic deliver\/YOLO\/mutable grants do not authorize destructive cleanup/,
   /Git registration, branch, PR with the exact pushed SHA, approved base, `mergedAt`, closed issue, and Project `Done`/,

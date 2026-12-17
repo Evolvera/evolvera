@@ -1,12 +1,13 @@
 ---
 name: flow-orca
-description: "Coordinate GitHub Projects, issue campaigns and Orca PI handoffs, re-entry and settlement."
+description: "Coordinate GitHub Projects, issue campaigns and Orca PI handoffs, re-entry, settlement and finished sub-PI workspace cleanup."
 ---
 
 # Flow Orca
 
 Read the applicable references before action. Paths below are relative to this skill root. Never infer authorization from a board or worker report.
 
+- Child events, integration, authorized resume or cleanup requests (including “limpa os sub-PIs”, “tira esses workers da lateral”): run `references/parallel-execution.md` §10, the sole PI-Orca lifecycle contract, this turn.
 - Standalone handoff or child event: `references/standalone.md`. Do not invent a campaign.
 - For every campaign use the repository's root `AGENTS.md` for stable context, the Project README for the grant and a link, and issue bodies for independent work. Never copy private context to a public repository. Priority is urgency, effort is size, neither is a dependency. Refill available slots on each settlement without a batch barrier.
 - New backlog or grant: `references/intake.md` (phases 0–5). Approval precedes publication.

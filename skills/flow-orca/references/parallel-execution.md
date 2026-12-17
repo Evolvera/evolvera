@@ -1,6 +1,6 @@
 # Flow Orca — Concurrent Execution Protocol
 
-Load this reference **before** proposing, admitting, dispatching, resuming, handing off, or settling more than one concurrent campaign issue. The main `SKILL.md` remains authoritative for Project, issue, PR, review, merge, campaign grant, and approval gates. This reference adds concurrency isolation; it never weakens those gates.
+Section 10 also governs a single child, standalone handoffs and cleanup requests without a campaign. Load this reference **before** proposing, admitting, dispatching, resuming, handing off, or settling more than one concurrent campaign issue. The main `SKILL.md` remains authoritative for Project, issue, PR, review, merge, campaign grant, and approval gates. This reference adds concurrency isolation; it never weakens those gates.
 
 ## 1. What can and cannot be known
 
@@ -14,7 +14,7 @@ Flow Orca reconciles five evidence planes:
 
 GitHub owns delivery. The scheduling graph is **derived in memory** from a fresh read of the grant and the issue bodies; it is never produced, reconciled, or read as a local plan, schedule, DAG, index, or state file. Plane 5 is a read-only hint with no authority, and its absence never blocks re-entry, admission, or settlement. Remote records are evidence of a prior explicit user approval, never a source that grants itself permission: no editable remote text expands operations, targets, methods, or mode, and none of it bypasses a safety gate.
 
-An Orca workspace proves that a checkout, branch link, and terminal exist. It does **not** prove that a worker is alive, that work landed, or that a dependency is satisfied. A workspace on another host is not locally discoverable. Cross-host coordination therefore depends on the remote branch plus the issue claim marker and GitHub state. Missing, duplicate, stale-looking, or contradictory evidence is an anomaly; never auto-reclaim based on age, silence, or an idle terminal.
+An Orca workspace record alone does not prove a terminal or Git checkout still exists. It does **not** prove that a worker is alive, that work landed, or that a dependency is satisfied. A workspace outside the CLI’s reported host coverage is not locally discoverable. Cross-host coordination therefore depends on the remote branch plus the issue claim marker and GitHub state. Missing, duplicate, stale-looking, or contradictory evidence is an anomaly; never auto-reclaim based on age, silence, or an idle terminal.
 
 No protocol makes separate GitHub and Orca mutations one transaction, and Orca does not schedule or guarantee cross-host GitHub claims. Orca chooses the actual branch name, so the retired deterministic create-ref reservation cannot be transplanted. What this protocol provides instead is honest and bounded:
 
@@ -286,26 +286,49 @@ A PR prepared against an older base is not automatically safe because its own CI
 
 ## 10. Settlement, preservation, and recovery
 
-After verified merge/`Done`, first settle the lifecycle:
+**PI-Orca lifecycle, campaign and standalone:** create → execute → validate → integrate → preserve evidence → settle → remove workspace → verify. The coordinator owns this whole sequence. Every handoff requires the worker to stop only its own disposable services, containers, emulators and sandboxes before reporting and identify anything left running.
 
-- release the terminal with `orchestration worker-release --dispatch <id> --json` only when it is owned and settled. `release_pending` or an unknown state is not clean, and there is no terminal-close fallback. Its retained output is **not** a recovery copy once the worktree is removed;
-- **retain** reused, preexisting, or unproven terminals and say so explicitly in the report;
-- the Goal is finalized, with no continuation, pending ask, Delivery, or reuse;
-- only after this settlement does the slot return to the scheduler. A worktree kept because cleanup is unauthorized or unproven does not hold an otherwise settled worker's slot.
+On `worker_done`, `goal_finished`, any child exit or settlement wake, integration, authorized campaign resume or cleanup request, reconcile **all** owned children this turn. Join the complete `orca worktree list --json` inventory (check limits, all relevant hosts/repos; increase `--limit` for truncated pages, never infer absence from `not covered`) to creator/parent, Run, Dispatch where present and delivery evidence. Include previously released, stopped and retained children, not just visible tasks. Events trigger verification, never approval. Read-only questions stay read-only. “Limpa os agentes que terminaram”, “limpa os worktrees” and “remove essa bagunça dos agentes” mean actual eligible removal, not folding the sidebar, inspection, status changes, release alone or a global purge. A cleanup request does not authorize stopping active workers or merging PRs.
 
-**Conditional cleanup of the issue worktree.** Only the exact campaign-created, disposable **issue** worktree may be removed, with one target per call and no `--force` or `--run-hooks`:
+**CLI only.** Use the resolved Orca CLI on the verified host for all management, including branches and terminals. Check installed `--help` and version-matched documentation before declaring a capability missing. No mouse, keyboard, screenshots, menus or GUI automation. Git/filesystem reads below corroborate the CLI; they are not mutation paths.
+
+- `orchestration worker-stop` fences a Dispatch and interrupts supervised execution; not routine cleanup or proof of completion.
+- `orchestration worker-release --dispatch <id> --json` releases a settled supervised terminal, not the workspace. Its retained output is **not** a recovery copy once the worktree is removed.
+- `worktree set --workspace-status completed` changes board metadata only.
+- Only `worktree rm` removes the Git workspace from Orca, disk and Git registration. Folder entries have different semantics and are excluded.
+
+**Settlement.** Preserve results outside the target before release, including before scheduled auto-release. Before removal require validated acceptance, settled Task/Dispatch where applicable, final Goal if used, no active work, continuation, ask, reuse or outstanding Delivery. Follow §8 FIFO ordering: resolve terminal release/retention before ack, then recheck after ack before removal. For an owned settled supervised terminal release once if needed; inspect `worker-show` and the receipt, not exit 0 or `autoReleaseAt`. `retained` is not release: verify why and protect any external terminal. `released`/`already_released` still require workspace checks; `release_pending`, `release_unknown`, unresolved setup or unproven settlement keep the slot and terminal. Never close an external, reused, kept or unproven terminal; record explicit retention and protect its workspace. For standalone children without Dispatch, verify the owned PI is finished and quiescent via CLI; never invent a release. No terminal-close workaround.
+
+Refill independently ready slots immediately after safe settlement; a retained workspace does not hold an otherwise settled worker's slot. Interleave dispatch with cleanup; no batch barrier, cron, polling, disk-pressure threshold or campaign-end delay. Never close the operational cycle while an eligible workspace remains.
+
+1. **Authority.** The standing user instruction in `SYSTEM.md` is specific authority for this coordinator's own disposable children passing every gate below, including completed no-change investigations. Remove them in the same turn without asking again. Generic deliver/YOLO/mutable grants do not authorize destructive cleanup; old grants are never silently expanded. An explicit user request for that exact cleanup with unchanged inherent effects need not be repeated. Record the exact effect manifest, method semantics, recovery and approval provenance before removal. Changed scope, non-disposable or ambiguous effects retain the target under the Consequential Action Gate, including independent review for alias/cascade risk where required.
+2. **Fresh identity proof.** Recheck creator, parent lineage, repository, host, canonical path, full instance ID, Git registration, branch, PR with the exact pushed SHA, approved base, `mergedAt`, closed issue, and Project `Done` for campaign delivery. Standalone changes still require proven publication and integration into the approved base; check PR/issue records when applicable. Only for a finished read-only investigation outside issue delivery, verify unchanged starting SHA, no new commits or open PR, findings delivered and preserved independently, no continuation; do not manufacture a merge. Stale, orphan, reused, preexisting, folder-root, unproven, or non-disposable worktrees are never auto-removed.
+3. **Classify all contents.** No uncommitted changes, unclassified untracked files, or ignored user data, no unique unpushed work, and no historical refs/reflogs or unreferenced saved work that is not fully published or independently recoverable. Git status does not include ignored data by default — clean is never proof. Run-owned disposable generated caches/transient artifacts may be discarded only with provenance and exact whole-removal authority covering them. Do not pre-clean with `git clean` or raw `rm`.
+4. **Prove nothing else is affected.** Aliases, symlinks/hardlinks, shared linked paths, children, nested worktrees, running processes, setup terminals, default tabs, and controller namespaces. Anything unknown blocks only this cleanup.
+5. **Independent recovery.** Removal stops target PTYs, deletes the directory, Git registration, workspace metadata **and terminal history**, can unlink shared paths and affect push-target remote configuration. Verify these effects are bounded; it never deletes the remote branch, PR, or issue. Preserve validation, review, findings and required exact commits outside the target first; verify published recovery refs (the merged base alone is not enough for a squashed branch head). A backup in the same worktree/controller is not rollback. No unique local commit, personal data, shared environment, needed service, dataset or checkpoint may be sacrificed. Record protected active workers and resources for comparison.
+
+**Decision order** (first match, fresh evidence per child; unknown or missing proof fails closed; require explicit absence of open PR, dirty files, local-only commits and external terminals). `owned` includes disposable Git identity; `idle` requires no active execution or pending continuation (never inferred from a quiet terminal); `integrated` includes publication and acceptance; `investigation` is the narrow exception in step 2; `safe` includes contents, recovery, effects and resources; `settled` includes terminal and inbox proof above.
+
+| Gate | Required action |
+|---|---|
+| !owned | RETAIN |
+| !idle | PROTECT |
+| openPR | RETAIN |
+| !integrated & !investigation | RETAIN |
+| dirty | RETAIN |
+| localOnly | RETAIN |
+| externalTerminal | RETAIN |
+| !safe | RETAIN |
+| !settled | RETAIN |
+| eligible | REMOVE_VERIFY |
+
+**One eligible target per call.** Revalidate immediately before acting; use the full ID from the matching live inventory, not a path, display name, branch or current selection. Never add `--force`, `--delete-branch`, `--run-hooks` or `--allow-failed-archive-hook`; never use `rm -rf`, `git worktree remove` or prune. If a recipe requires unsupported teardown, retain it.
 
 ```text
-ORCA worktree rm --worktree <exact selector> --json
+orca worktree rm --worktree 'id:<identificador-exato>' --json
 ```
 
-1. **Authority.** Generic deliver/YOLO/mutable grants do not authorize destructive cleanup. Needed: a narrowly scoped cleanup operation with approval provenance in the existing Campaign grant that the **user** approved (an old grant is never silently expanded), the standing user instruction **Reclaim finished children** in `SYSTEM.md` (covers exactly: a child this coordinator launched, work merged, lifecycle settled), or an explicit user request for that exact cleanup whose only effects are the inherent expected ones — sufficient under the existing Consequential Action Gate, without re-asking for unchanged approval. Present the exact effect manifest, independent recovery, method semantics, and approval provenance after the evidence is known. Non-disposable or ambiguous effects stay blocked pending explicit confirmation; use an independent read-only manifest review when alias/cascade risk merits it. This is policy, not a review or deletion by itself.
-2. **Fresh identity proof.** Owner, repository, host, canonical path, worktree ID, Git registration, branch, PR with the exact pushed SHA, approved base, `mergedAt`, closed issue, and Project `Done`. Stale, orphan, reused, preexisting, folder-root, unproven, or non-disposable worktrees are never auto-removed.
-3. **Classify all contents.** No tracked-dirty, untracked, or ignored user data, no unique unpushed work, and no historical refs/reflogs or unreferenced saved work that is not fully published or independently recoverable. Git status does not include ignored data by default — clean is never proof. Run-owned disposable generated caches/transient artifacts may be discarded only with provenance and exact whole-removal authority covering them. Do not pre-clean with `git clean` or raw `rm`.
-4. **Prove nothing else is affected.** Aliases, symlinks/hardlinks, shared linked paths, children, nested worktrees, running processes, setup terminals, default tabs, and controller namespaces. Anything unknown blocks only this cleanup.
-5. **Recovery outside the removed namespace first.** The removal stops all PTYs in the target, deletes the directory, Git registration, workspace metadata **and terminal history**, unlinks configured shared paths, may clean push-target Git remote config, and attempts **local** branch deletion (a preexisting or not-proven-merged branch can come back as `preservedBranch`). It never deletes the remote branch, PR, or issue. Preserve needed result/validation/review/commit evidence beforehand — e.g. a sanitized existing issue/PR result plus a published commit recoverable on the verified remote; the merged base alone is not enough for a squashed branch head. External user data is never sacrificed because its bytes were copied. A backup in the same worktree/controller is not rollback.
-6. **Post-check.** The exact ID, path, and Git registration are absent; the returned local-branch state matches the receipt; protected other resources, the remote, base, and recovery evidence are unchanged. Record the removal — or the retention and its reason — in the existing issue comment.
-7. **Without authority or proof**, retain the worktree with a named reason.
+**Verify separately after each call**, before counting removal: the exact ID, path, and Git registration are absent (fresh complete Orca list, filesystem absence on the same host, `git worktree list --porcelain` from the surviving repository). Compare the actual local ref and SHA with `result.branchDeleted` and `result.branchDeleteOutcome` using read-only Git evidence. New hosts keep the branch by default; for older hosts prove branch policy beforehand, inspect `preservedBranch` and verify actual state; missing fields never prove deletion. Verify active workers and protected resources, base, remote and recovery evidence are unchanged. Record verified removals or retention reasons in the existing issue comment when tracked. Report counts removed, active, and retained with IDs and concrete reasons, including pending settlement. Never count CLI success alone.
 
 A failed or ambiguous removal/post-state is an **incident**: read-only freeze; no retry, raw `git worktree`/`rm`/prune, terminal close, or force-delete-branch workaround. Cleanup is never a recovery method, and the preserve/delete boundary above governs it.
 

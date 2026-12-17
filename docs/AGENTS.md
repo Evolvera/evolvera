@@ -6,6 +6,8 @@ This document defines the roles, responsibilities, and orchestration rules for t
 
 ## Orchestrator Agent (Global Parent)
 
+For PI-Orca children, follow the [mandatory lifecycle](../skills/flow-orca/references/parallel-execution.md#10-settlement-preservation-and-recovery) on completion, authorized resume and cleanup requests. Terminal release does not remove the workspace.
+
 The orchestrator owns scope reconciliation, integration, and final
 verification. Follow `config/SYSTEM.md` as the source of truth for workflow
 selection:

@@ -20,8 +20,7 @@ All orchestration commands (`run-create`, `run-use`, `task-create`, `worker-star
 | Completion event (default) | Native Orca pointer to idle coordinator PI; then `ORCA orchestration check --run <verified run-id> --json` (**without** `--wait`) and `ORCA orchestration check --run <verified run-id> --ack <delivery-id> --json` | No polling, monitor, extension, or new file. The pointer only wakes the coordinator; see 7.4. Timeout/idle/empty `check` is not failure, completion, or a free slot |
 | Manual wait (explicit fallback) | `orchestration check --wait --types worker_done,escalation,question --timeout-ms <n> --json` (Task/Dispatch) or `orchestration check --run <verified run-id> --wait --timeout-ms <n> --json` without `--types` (children `PI_REPORT_RUN` without Task/Dispatch) | Only on explicit user request, when runtime push is proven unavailable or unverified, or after a confirmed missed wake; report the gap and arm the fallback instead of abandoning supervised work; never silently substitute for active monitoring. Returns a bounded FIFO batch: process **all** items and acknowledge the exact Delivery only after decisions; re-arm after timeout while workers remain pending (7.4) |
 | Communication | `orchestration send --to dispatch:<id>` for guidance; `orchestration ask`/`orchestration reply` for questions | No impersonated `--from`, no lifecycle broadcast, no writing capabilities to GitHub/cache |
-| Close terminal | `orchestration worker-release --dispatch <id> --json` | Only on an **owned, settled** terminal; preserves output while the workspace exists (does not survive `worktree rm`). `release_pending`/unknown is not clean and does not free a slot. No fallback that closes the terminal. A reused/pre-existing/unproven terminal is retained |
-| Remove issue worktree | `worktree rm --worktree <exact selector> --json` | Only after merge/`Done` and settlement, with authority and proof from 7.6; **one** worktree per call; no `--force` or `--run-hooks`. Without authority/proof: retain it with a reason |
+| Release supervised terminal | `orchestration worker-release --dispatch <id> --json` | Follow `parallel-execution.md` §10; never count release as workspace removal |
 
 An unknown `worktree create`/`worker-start` result requires **reconciliation**: reread `worktree ps`, `terminal list`, and the dispatch before any new call. Never blindly retry or create a second workspace/terminal for the same issue.
 
@@ -52,7 +51,7 @@ Orca requires Run/Task/Dispatch to start a supervised worker. This is an interfa
 | Dirty state | Dirty state belongs to the workspace where it was observed; another executor never stashes/commits/discards it |
 | Preservation | Workspaces, branches, terminals, and reservations **unrelated to the campaign** remain untouched (including WIP, orphaned, stale, reused, pre-existing, or unproven); do not delete, archive, rename, or reassign them |
 | Reuse | Only with exact proof of issue, repository, real branch, base, PR, and owner; a similar name, age, or idle terminal is not proof |
-| Cleanup | Only a disposable issue worktree created by the campaign, with proven merge/`Done`, settlement, and specific authority, may be removed (7.6); otherwise retain it with a reason. Release terminals only when settled; never delete the remote branch, PR, or issue |
+| Cleanup | Mandatory lifecycle in `parallel-execution.md` §10, including retention reasons |
 
 Before the claim, complete Phase 6, inventory existing workspaces/terminals, and classify **all** remote branches, looking for a claim marker, a branch linked to the issue by PR/comment, or a PR whose head represents the same work. A nonconforming branch without a link does not become a claim by assumption. If a linked branch/PR/workspace already exists, reconcile and resume; do not create another. Do not admit if another login/marker owns it, if there are multiple assignees/markers, or if the proposed `FLOW_EXECUTOR_ID` already has WIP.
 
@@ -192,9 +191,9 @@ flow_project_items
 
 These are never `Done`: `worker_done`, green exit, task `completed`, open PR, PR closed with `mergedAt=null`, deployment/migration required by ACs still incomplete, or pending user acceptance when required by the ACs.
 
-Final issue settlement: record the outcome in an issue comment and in the reread Project Status; release the terminal with `worker-release` **only** if it is owned and settled (otherwise retain it and say why). The slot returns to the scheduler only after this settlement; retaining a worktree for lack of authority/proof does not hold it. Return to Phase 6 before admitting the next issue.
+Final issue settlement: preserve the outcome in an issue comment and reread Project Status. Resolve terminal disposition and FIFO acknowledgment before removal. Return to Phase 6 before admitting the next issue.
 
-**Conditional cleanup of the issue worktree.** The sole detailed procedure is `references/parallel-execution.md`, section 10. In brief: after merge/`Done` are proven **and** the lifecycle has settled (Goal finished, no pending continuation/question/Delivery/reuse), the coordinator may remove **one** campaign-created disposable issue worktree with `ORCA worktree rm --worktree <exact selector> --json`, without `--force`/`--run-hooks`, only with specific authority (4.1, including the standing **Reclaim finished children** instruction in `SYSTEM.md`) and fresh proof of owner, repository, host, canonical path, ID, Git record, branch, published PR/SHA, base, `mergedAt`, issue closure, and `Done`. Classify **all** contents — including ignored files, history/refs/reflogs, or saved unpublished work — and preserve anything important outside it; unknown content, aliases/links/children/shared processes/terminals block only this cleanup. No pre-cleanup with `git clean`/`rm`. `worker-release` alone does not preserve evidence after `worktree rm`: it terminates PTYs and deletes the directory, record, metadata, and terminal history. Failure or ambiguous post-state is an incident (read-only freeze, no retry/workaround). Record removal or retention and the reason on the issue. Cleanup is never recovery or authorization to remove orphaned/stale/reused/pre-existing/unproven worktrees.
+**Mandatory workspace cleanup.** Apply `parallel-execution.md` §10 this turn. A settled slot can be refilled independently; the workspace still needs verified removal or explicit retention.
 
 If only blocked or in-review work remains and no workers are active, end the campaign with a report: delivered work, open PRs, pending user actions, blocked issues, and worktrees removed or retained with reasons.
 ---
@@ -390,7 +389,7 @@ Stop / educate / ask when:
 4. Approval according to the recorded mode (do not repeat an unchanged grant)
 5. Verified admission: marker + assignee + reread `In progress` → `worktree create` with the repo base → real branch/terminal → `worker-start` on the exact terminal → activate and prove `/goal` for the same Task, with no prompt file
 6. Implement → validate → PR on the chosen base → `In review` → authorized serial merge → `mergedAt` + issue closed → reread `Done`
-7. Settle safely (terminal released or retained), record the outcome on GitHub, free the slot, and remove the worktree only if authorized and proven (7.6); otherwise retain it with a reason
+7. Record delivery on GitHub and apply `parallel-execution.md` §10; refill settled slots without waiting for unrelated cleanup.
 
 ### C) New chat → discover concurrent work without repeated context
 1. Resolve the repo from cwd and run full re-entry: a new chat never uses delta or the single-issue fast path
