@@ -28,6 +28,8 @@ const sandbox = sandboxRoot();
 const ptyDriverPath = path.join(repoRoot, "extensions/test/lib/pty-session.py");
 const defaultExtensionPath = path.join(repoRoot, "extensions/gateway/index.ts");
 const vaultExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway-test-vault-extension.ts");
+// The fixture enables the test-only allowLoopback override for the synthetic
+// HTTPS simulator on 127.0.0.1; production gatewayExtension never enables it.
 const piCliPath = path.join(resolvePiSdkRoot(import.meta.url), "dist/bundle/cli.js");
 const { createJiti } = await loadJiti(import.meta.url);
 const jiti = createJiti(import.meta.url, { fsCache: false });
@@ -178,9 +180,23 @@ function startupSteps(extra = []) {
   ];
 }
 
+function destinationLabel() {
+  const url = new URL(origin);
+  return `${url.hostname}:${url.port || "443"}`;
+}
+
+function destinationConfirmSteps() {
+  return [
+    { waitFor: "Confirm Gateway destination?", timeoutMs: 8_000 },
+    { waitFor: `Send the device credential over HTTPS to ${destinationLabel()}?`, timeoutMs: 4_000 },
+    { send: "\r", pauseMs: 300 },
+  ];
+}
+
 function loginSteps(token, { ephemeral = false, switchConfirm = false } = {}) {
   const steps = [
     { send: ephemeral ? "/gateway login --ephemeral\r" : "/gateway login\r" },
+    ...destinationConfirmSteps(),
     { waitFor: "Gateway device credential", timeoutMs: 8_000 },
     { send: token, pauseMs: 350 },
     { waitFor: "•", timeoutMs: 4_000 },
@@ -291,13 +307,19 @@ function expectNewOriginRequests(start, expected) {
 }
 
 try {
-  await runTui({
+  const baselineRun = await runTui({
     extensionPath: defaultExtensionPath,
     args: ["--session-id", "synthetic-session-baseline"],
     env: piEnv(),
     label: "baseline-startup",
-    steps: startupSteps([]),
+    steps: startupSteps([
+      { send: "/gateway login --ephemeral\r" },
+      { waitFor: "IP literals and localhost are not allowed", timeoutMs: 8_000 },
+    ]),
   });
+  assert.equal(baselineRun.transcript.includes("Credential: "), false);
+  assert.equal(baselineRun.transcript.includes("Confirm Gateway destination?"), false);
+  assert.equal(originServer.requests.length, 0);
   assert.equal(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8"), seededAuth);
   assert.equal(JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")).theme, "dark");
   const settingsSnapshot = markGatewaySettingsSnapshot(sandbox);
@@ -397,6 +419,7 @@ try {
     label: "login-invalid",
     steps: startupSteps([
       { send: "/gateway login\r" },
+      ...destinationConfirmSteps(),
       { waitFor: "Gateway device credential", timeoutMs: 8_000 },
       { send: wrongToken, pauseMs: 350 },
       { waitFor: "•", timeoutMs: 4_000 },
@@ -452,6 +475,48 @@ try {
   assert.equal(vaultFailRun.transcript.includes(tokenA), false);
   assert.equal(fs.readFileSync(vaultFile, "utf8"), vaultAfterInvalid, "failed vault write left a partial profile");
   expectNewOriginRequests(start, [{ path: "/v1/me", auth: tokenA }]);
+  guard.assertNoViolations();
+
+  start = originServer.requests.length;
+  const vaultBeforeNotAllowed = fs.readFileSync(vaultFile, "utf8");
+  const notAllowedRun = await runTui({
+    extensionPath: vaultExtensionPath,
+    args: ["--session-id", "synthetic-session-not-allowed"],
+    env: piEnv({ PI_GATEWAY_ALLOWED_ORIGINS: "https://other.synthetic.invalid" }),
+    label: "login-not-allowed",
+    steps: startupSteps([
+      { send: "/gateway login\r" },
+      { waitFor: "is not listed in PI_GATEWAY_ALLOWED_ORIGINS", timeoutMs: 8_000 },
+    ]),
+  });
+  assert.equal(notAllowedRun.transcript.includes("Credential: "), false);
+  assert.equal(notAllowedRun.transcript.includes("Confirm Gateway destination?"), false);
+  assert.match(notAllowedRun.transcript, /\[configuration\]/);
+  assert.equal(originServer.requests.length, start);
+  assert.equal(fs.readFileSync(vaultFile, "utf8"), vaultBeforeNotAllowed);
+  guard.assertNoViolations();
+
+  start = originServer.requests.length;
+  const declinedRun = await runTui({
+    extensionPath: vaultExtensionPath,
+    args: ["--session-id", "synthetic-session-declined"],
+    env: piEnv(),
+    label: "login-destination-declined",
+    steps: startupSteps([
+      { send: "/gateway login\r" },
+      { waitFor: "Confirm Gateway destination?", timeoutMs: 8_000 },
+      { waitFor: `Send the device credential over HTTPS to ${destinationLabel()}?`, timeoutMs: 4_000 },
+      { send: "\u001b[B", pauseMs: 250 },
+      { send: "\r", pauseMs: 300 },
+      { sleepMs: 300 },
+      { send: "/gateway status\r" },
+      { waitFor: "Configure a Gateway device credential", timeoutMs: 8_000 },
+    ]),
+  });
+  assert.equal(declinedRun.transcript.includes("Credential: "), false);
+  assert.equal(declinedRun.transcript.includes("•"), false);
+  assert.equal(originServer.requests.length, start);
+  assert.equal(fs.readFileSync(vaultFile, "utf8"), vaultBeforeNotAllowed);
   guard.assertNoViolations();
 
   start = originServer.requests.length;
@@ -641,14 +706,15 @@ try {
 
   start = originServer.requests.length;
   const ephemeralRun = await runTui({
-    extensionPath: defaultExtensionPath,
+    extensionPath: vaultExtensionPath,
     args: ["--session-id", "synthetic-session-ephemeral"],
-    env: piEnv(),
-    label: "ephemeral-default-extension",
+    env: piEnv({ PI_GATEWAY_TEST_VAULT_KIND: "native" }),
+    label: "ephemeral-native-vault",
     steps: startupSteps([
       { send: "/gateway login\r" },
       { waitFor: "Native Gateway credential storage is unavailable", timeoutMs: 8_000 },
       { send: "/gateway login --ephemeral\r" },
+      ...destinationConfirmSteps(),
       { waitFor: "Gateway device credential", timeoutMs: 8_000 },
       { send: tokenE, pauseMs: 350 },
       { waitFor: "•", timeoutMs: 4_000 },

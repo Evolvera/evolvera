@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import { createGatewayExtension } from "../../gateway/index.js";
-import { GatewayVaultUnavailableError, type GatewayVault } from "../../gateway/vault.js";
+import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "../../gateway/vault.js";
 
 type Store = Record<string, Record<string, string>>;
 
@@ -54,5 +54,8 @@ class TestFileVault implements GatewayVault {
 }
 
 export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
-  createGatewayExtension({ vault: new TestFileVault() })(pi);
+  // Test-only override: the synthetic HTTPS simulator listens on loopback
+  // 127.0.0.1. The production entry point never enables allowLoopback.
+  const vault = process.env.PI_GATEWAY_TEST_VAULT_KIND === "native" ? new NativeGatewayVault() : new TestFileVault();
+  createGatewayExtension({ vault, allowLoopback: true })(pi);
 }

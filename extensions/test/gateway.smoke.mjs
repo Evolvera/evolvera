@@ -9,6 +9,7 @@ await establishIsolation(import.meta.url);
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const sandbox = sandboxRoot();
 const originalGatewayUrl = process.env.PI_GATEWAY_URL;
+const originalAllowed = process.env.PI_GATEWAY_ALLOWED_ORIGINS;
 
 const sdkRoot = resolvePiSdkRoot(import.meta.url);
 const sdk = await import(pathToFileURL(path.join(sdkRoot, "dist/index.js")).href);
@@ -20,6 +21,7 @@ const { GatewayClient, GatewayError } = await jiti.import(path.join(repoRoot, "e
 const { createGatewayExtension } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
 const { GatewayVaultUnavailableError, NativeGatewayVault } = await jiti.import(path.join(repoRoot, "extensions/gateway/vault.ts"));
 const { gatewayCredentialAccount, maskGatewayIdentity, readGatewayIdentity } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
+const { parseGatewayOrigin } = await jiti.import(path.join(repoRoot, "extensions/gateway/origin.ts"));
 
 function createMemoryVault() {
   const store = new Map();
@@ -47,13 +49,13 @@ function createMemoryVault() {
   };
 }
 
-function createExtension(vault, fetchImpl) {
+function createExtension(vault, fetchImpl, options = {}) {
   const handlers = new Map();
   const api = {
     registerCommand(name, command) { handlers.set(`command:${name}`, command); },
     on(name, handler) { handlers.set(`event:${name}`, handler); },
   };
-  createGatewayExtension({ vault, fetchImpl })(api);
+  createGatewayExtension({ vault, fetchImpl, ...options })(api);
   assert.equal(handlers.has("command:gateway"), true);
   assert.equal(handlers.has("event:session_start"), true);
   assert.equal(handlers.has("event:session_shutdown"), true);
@@ -64,7 +66,9 @@ function makeContext(options = {}) {
   const state = {
     secret: options.secret ?? "synthetic-device-credential",
     confirmAnswers: [...(options.confirmAnswers ?? [])],
+    destinationAnswers: [...(options.destinationAnswers ?? [])],
     inputs: [...(options.inputs ?? [])],
+    events: [],
   };
   const notices = [];
   const confirmCalls = [];
@@ -87,6 +91,7 @@ function makeContext(options = {}) {
       },
       async custom(factory) {
         customCalls.push(true);
+        state.events.push("secret-prompt");
         let result;
         const component = factory({}, { fg(_color, value) { return value; } }, {
           matches(data, action) {
@@ -103,6 +108,10 @@ function makeContext(options = {}) {
       },
       async confirm(title, message) {
         confirmCalls.push({ title, message });
+        state.events.push(`confirm:${title}`);
+        if (title === "Confirm Gateway destination?") {
+          return state.destinationAnswers.length ? state.destinationAnswers.shift() : true;
+        }
         return state.confirmAnswers.length ? state.confirmAnswers.shift() : true;
       },
       notify(message, type) { notices.push({ message, type }); },
@@ -143,6 +152,7 @@ try {
   assert.equal(typeof handlers.get("command:gateway").getHelp, "function");
   await handlers.get("command:gateway").handler("help", ctx);
   assert.match(ctx.notices.at(-1).message, /\/gateway login/);
+  assert.match(ctx.notices.at(-1).message, /remove the local credential for this device without revoking the device/);
   await handlers.get("command:gateway").handler("status", ctx);
   assert.match(ctx.notices.at(-1).message, /Configure a Gateway device credential/);
   assert.equal(authFixture.requests().length, 0);
@@ -437,6 +447,145 @@ try {
   }
   assert.equal(fs.existsSync(path.join(sandbox, "home", ".pi")), false, "gateway tests touched the real PI home");
 
+  // Destination confirmation guards the secret before any network send.
+  const confirmVault = createMemoryVault();
+  activeFetch = authFixture.fetch;
+  const confirmHandlers = createExtension(confirmVault, fetchImpl);
+  const confirmContext = makeContext({ sessionId: "synthetic-session-confirm", secret: "synthetic-device-credential" });
+  await start(confirmHandlers, confirmContext);
+  await confirmHandlers.get("command:gateway").handler("login", confirmContext);
+  assert.match(confirmContext.notices.at(-1).message, /Connected to https:\/\/gateway\.synthetic\.invalid/);
+  assert.equal(confirmContext.confirmCalls[0].title, "Confirm Gateway destination?");
+  assert.match(confirmContext.confirmCalls[0].message, /Send the device credential over HTTPS to gateway\.synthetic\.invalid:443\?/);
+  assert.equal(confirmContext.state.events.indexOf("confirm:Confirm Gateway destination?") < confirmContext.state.events.indexOf("secret-prompt"), true);
+
+  const requestsBeforeDecline = authFixture.requests().length;
+  const vaultBeforeDecline = JSON.stringify([...confirmVault.store]);
+  const customBeforeDecline = confirmContext.customCalls.length;
+  confirmContext.state.destinationAnswers.push(false);
+  confirmContext.state.secret = "synthetic-device-credential-b";
+  await confirmHandlers.get("command:gateway").handler("login", confirmContext);
+  assert.equal(authFixture.requests().length, requestsBeforeDecline);
+  assert.equal(JSON.stringify([...confirmVault.store]), vaultBeforeDecline);
+  assert.equal(confirmContext.customCalls.length, customBeforeDecline);
+  await confirmHandlers.get("command:gateway").handler("status", confirmContext);
+  assert.match(confirmContext.notices.at(-1).message, /as s\*\*\*@example\.invalid \(synthetic-organization\); providers: synthetic-provider/);
+  await confirmHandlers.get("event:session_shutdown")();
+
+  const cancelVault = createMemoryVault();
+  const cancelContext = makeContext({ sessionId: "synthetic-session-cancel", destinationAnswers: [false] });
+  const cancelHandlers = createExtension(cancelVault, fetchImpl);
+  await start(cancelHandlers, cancelContext);
+  const requestsBeforeCancel = authFixture.requests().length;
+  await cancelHandlers.get("command:gateway").handler("login", cancelContext);
+  assert.equal(authFixture.requests().length, requestsBeforeCancel);
+  assert.equal(cancelVault.store.size, 0);
+  assert.equal(cancelContext.customCalls.length, 0);
+  assert.equal(cancelContext.confirmCalls.length, 1);
+  await cancelHandlers.get("event:session_shutdown")();
+
+  // Optional configured allowlist rejects origins before prompting for the secret.
+  const allowedContext = makeContext({ sessionId: "synthetic-session-allowed" });
+  const allowedVault = createMemoryVault();
+  const allowedHandlers = createExtension(allowedVault, fetchImpl);
+  await start(allowedHandlers, allowedContext);
+  process.env.PI_GATEWAY_ALLOWED_ORIGINS = "https://allowed.synthetic.invalid";
+  const requestsBeforeAllowed = authFixture.requests().length;
+  await allowedHandlers.get("command:gateway").handler("login", allowedContext);
+  assert.match(allowedContext.notices.at(-1).message, /not listed in PI_GATEWAY_ALLOWED_ORIGINS/);
+  assert.match(allowedContext.notices.at(-1).message, /\[configuration\]/);
+  assert.equal(allowedContext.customCalls.length, 0);
+  assert.equal(allowedContext.confirmCalls.length, 0);
+  assert.equal(authFixture.requests().length, requestsBeforeAllowed);
+  process.env.PI_GATEWAY_ALLOWED_ORIGINS = "http://gateway.synthetic.invalid";
+  await allowedHandlers.get("command:gateway").handler("login", allowedContext);
+  assert.match(allowedContext.notices.at(-1).message, /contains an invalid origin/);
+  assert.equal(allowedContext.customCalls.length, 0);
+  assert.equal(authFixture.requests().length, requestsBeforeAllowed);
+  process.env.PI_GATEWAY_ALLOWED_ORIGINS = "https://allowed.synthetic.invalid, https://gateway.synthetic.invalid";
+  await allowedHandlers.get("command:gateway").handler("login", allowedContext);
+  assert.match(allowedContext.notices.at(-1).message, /Connected to https:\/\/gateway\.synthetic\.invalid/);
+  assert.equal(authFixture.requests().length, requestsBeforeAllowed + 1);
+  await allowedHandlers.get("event:session_shutdown")();
+  if (originalAllowed === undefined) delete process.env.PI_GATEWAY_ALLOWED_ORIGINS;
+  else process.env.PI_GATEWAY_ALLOWED_ORIGINS = originalAllowed;
+
+  // IP literals and localhost are rejected unless the test override enables loopback only.
+  const destinationError = /IP literals and localhost are not allowed/;
+  for (const literal of ["https://127.0.0.1:4443", "https://[::1]:4443", "https://localhost:4443", "https://sub.localhost:4443", "https://192.168.1.10"]) {
+    assert.throws(() => parseGatewayOrigin(literal), destinationError);
+  }
+  assert.equal(parseGatewayOrigin("https://127.0.0.1:4443", { allowLoopback: true }).origin, "https://127.0.0.1:4443");
+  assert.equal(parseGatewayOrigin("https://[::1]:4443", { allowLoopback: true }).origin, "https://[::1]:4443");
+  assert.throws(() => parseGatewayOrigin("https://192.168.1.10", { allowLoopback: true }), destinationError);
+
+  const savedUrl = process.env.PI_GATEWAY_URL;
+  process.env.PI_GATEWAY_URL = "https://127.0.0.1:4443";
+  const literalContext = makeContext({ sessionId: "synthetic-session-literal" });
+  const literalHandlers = createExtension(createMemoryVault(), fetchImpl);
+  await start(literalHandlers, literalContext);
+  const requestsBeforeLiteral = authFixture.requests().length;
+  await literalHandlers.get("command:gateway").handler("login", literalContext);
+  assert.match(literalContext.notices.at(-1).message, destinationError);
+  assert.equal(literalContext.customCalls.length, 0);
+  assert.equal(literalContext.confirmCalls.length, 0);
+  assert.equal(authFixture.requests().length, requestsBeforeLiteral);
+  await literalHandlers.get("event:session_shutdown")();
+
+  let loopbackFetches = 0;
+  const loopbackFetch = async (_url, init) => {
+    loopbackFetches += 1;
+    return authFixture.fetch("https://gateway.synthetic.invalid/v1/me", init);
+  };
+  const overrideContext = makeContext({ sessionId: "synthetic-session-loopback-override", secret: "synthetic-device-credential" });
+  const overrideHandlers = createExtension(createMemoryVault(), loopbackFetch, { allowLoopback: true });
+  await start(overrideHandlers, overrideContext);
+  await overrideHandlers.get("command:gateway").handler("login", overrideContext);
+  assert.match(overrideContext.notices.at(-1).message, /Connected to https:\/\/127\.0\.0\.1:4443/);
+  assert.match(overrideContext.confirmCalls[0].message, /127\.0\.0\.1:4443/);
+  assert.equal(loopbackFetches, 1);
+  await overrideHandlers.get("event:session_shutdown")();
+  process.env.PI_GATEWAY_URL = savedUrl;
+
+  // Same device, two sessions share the local credential entry; logout in one removes it.
+  // Another device in the same vault remains functional.
+  const sharedVault = createMemoryVault();
+  activeFetch = authFixture.fetch;
+  const shared1 = createExtension(sharedVault, fetchImpl);
+  const sharedCtx1 = makeContext({ sessionId: "synthetic-session-same-device-1", secret: "synthetic-device-credential" });
+  await start(shared1, sharedCtx1);
+  await shared1.get("command:gateway").handler("login", sharedCtx1);
+  assert.match(sharedCtx1.notices.at(-1).message, /Connected to .*s\*\*\*@example\.invalid/);
+  const shared2 = createExtension(sharedVault, fetchImpl);
+  const sharedCtx2 = makeContext({ sessionId: "synthetic-session-same-device-2", secret: "synthetic-device-credential" });
+  await start(shared2, sharedCtx2);
+  await shared2.get("command:gateway").handler("login", sharedCtx2);
+  assert.match(sharedCtx2.notices.at(-1).message, /Connected to .*s\*\*\*@example\.invalid/);
+  assert.equal([...sharedVault.store.keys()].filter((key) => key.endsWith(`credential:${account}`)).length, 1);
+  activeFetch = fixtureB.fetch;
+  const sharedDeviceB = createExtension(sharedVault, fetchImpl);
+  const sharedCtxB = makeContext({ sessionId: "synthetic-session-same-device-b", secret: "synthetic-device-credential-b" });
+  await start(sharedDeviceB, sharedCtxB);
+  await sharedDeviceB.get("command:gateway").handler("login", sharedCtxB);
+  assert.match(sharedCtxB.notices.at(-1).message, /Connected to .*b\*\*\*@example\.invalid/);
+  activeFetch = authFixture.fetch;
+  await shared1.get("command:gateway").handler("logout", sharedCtx1);
+  assert.match(sharedCtx1.notices.at(-1).message, /Gateway disconnected from this PI session; the device credential was not revoked/);
+  assert.equal([...sharedVault.store.keys()].some((key) => key.endsWith(`credential:${account}`)), false);
+  const shared2Restarted = createExtension(sharedVault, fetchImpl);
+  const sharedCtx2Restarted = makeContext({ sessionId: "synthetic-session-same-device-2", secret: "ignored-after-logout" });
+  await start(shared2Restarted, sharedCtx2Restarted);
+  const requestsBeforeSharedStatus = authFixture.requests().length;
+  await shared2Restarted.get("command:gateway").handler("status", sharedCtx2Restarted);
+  assert.match(sharedCtx2Restarted.notices.at(-1).message, /Configure a Gateway device credential/);
+  assert.equal(authFixture.requests().length, requestsBeforeSharedStatus);
+  activeFetch = fixtureB.fetch;
+  const sharedBRestarted = createExtension(sharedVault, fetchImpl);
+  const sharedCtxBRestarted = makeContext({ sessionId: "synthetic-session-same-device-b", secret: "ignored" });
+  await start(sharedBRestarted, sharedCtxBRestarted);
+  await sharedBRestarted.get("command:gateway").handler("status", sharedCtxBRestarted);
+  assert.match(sharedCtxBRestarted.notices.at(-1).message, /providers: provider-b/);
+
   const fixture = createGatewaySimulator();
   let fetchCount = 0;
   assert.throws(() => new GatewayClient({
@@ -618,4 +767,6 @@ try {
 } finally {
   if (originalGatewayUrl === undefined) delete process.env.PI_GATEWAY_URL;
   else process.env.PI_GATEWAY_URL = originalGatewayUrl;
+  if (originalAllowed === undefined) delete process.env.PI_GATEWAY_ALLOWED_ORIGINS;
+  else process.env.PI_GATEWAY_ALLOWED_ORIGINS = originalAllowed;
 }
