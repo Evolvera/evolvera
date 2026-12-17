@@ -1,0 +1,58 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import fs from "node:fs";
+import { createGatewayExtension } from "../../gateway/index.js";
+import { GatewayVaultUnavailableError, type GatewayVault } from "../../gateway/vault.js";
+
+type Store = Record<string, Record<string, string>>;
+
+function storePath(): string {
+  const file = process.env.PI_GATEWAY_TEST_VAULT_FILE;
+  if (!file) throw new Error("PI_GATEWAY_TEST_VAULT_FILE is required for the test vault.");
+  return file;
+}
+
+function readStore(): Store {
+  const file = storePath();
+  if (!fs.existsSync(file)) return {};
+  return JSON.parse(fs.readFileSync(file, "utf8")) as Store;
+}
+
+function writeStore(store: Store): void {
+  const file = storePath();
+  fs.writeFileSync(file, JSON.stringify(store), { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+}
+
+class TestFileVault implements GatewayVault {
+  private fail(action: "read" | "write" | "remove"): void {
+    const mode = process.env.PI_GATEWAY_TEST_VAULT_FAIL;
+    if (mode === "unavailable" && action === "read") throw new GatewayVaultUnavailableError();
+    if (mode === action) throw new Error(`Test vault ${action} failure.`);
+  }
+
+  async read(service: string, account: string): Promise<string | undefined> {
+    this.fail("read");
+    return readStore()[service]?.[account];
+  }
+
+  async write(service: string, account: string, value: string): Promise<void> {
+    this.fail("write");
+    const store = readStore();
+    store[service] = { ...store[service], [account]: value };
+    writeStore(store);
+  }
+
+  async remove(service: string, account: string): Promise<void> {
+    this.fail("remove");
+    const store = readStore();
+    if (store[service]) {
+      delete store[service][account];
+      if (Object.keys(store[service]).length === 0) delete store[service];
+    }
+    writeStore(store);
+  }
+}
+
+export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
+  createGatewayExtension({ vault: new TestFileVault() })(pi);
+}
