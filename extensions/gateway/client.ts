@@ -12,6 +12,7 @@ import {
   type GatewayRoute,
   type GatewayUsage,
 } from "./contract.js";
+import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
 
 export type GatewayErrorCode =
   | "configuration"
@@ -73,16 +74,11 @@ function isRecord(value: unknown): value is JsonRecord {
 }
 
 function parseBaseUrl(value: string): URL {
-  let url: URL;
   try {
-    url = new URL(value);
+    return parseGatewayOrigin(value);
   } catch (cause) {
-    throw new GatewayError("Gateway URL must be an absolute HTTPS origin.", { code: "configuration", cause });
+    throw new GatewayError(GATEWAY_ORIGIN_ERROR, { code: "configuration", cause });
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-    throw new GatewayError("Gateway URL must be an HTTPS origin without path, query, or credentials.", { code: "configuration" });
-  }
-  return url;
 }
 
 function validOperation(value: unknown): value is GatewayOperation {

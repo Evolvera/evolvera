@@ -52,8 +52,10 @@ export function readGatewayIdentity(profile: GatewayProfile): GatewayIdentity {
   return identity as GatewayIdentity;
 }
 
-export function gatewayCredentialAccount(origin: string, identity: GatewayIdentity, sessionId: string): string {
-  return createHash("sha256").update(JSON.stringify([origin, identity.issuer, identity.identity, identity.organization, identity.device, sessionId])).digest("hex");
+export function gatewayCredentialAccount(origin: string, identity: GatewayIdentity): string {
+  return createHash("sha256")
+    .update(JSON.stringify(["pi.gateway.device.v1", origin, identity.issuer, identity.identity, identity.organization, identity.device]))
+    .digest("hex");
 }
 
 export function gatewayProfileAccount(sessionId: string): string {

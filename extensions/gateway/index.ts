@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GatewayClient, GatewayError } from "./client.js";
 import { createGatewaySimulator } from "./simulator.js";
 import { GATEWAY_COMMAND, GATEWAY_ENV_URL, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
+import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
 import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, readGatewayIdentity } from "./identity.js";
 import { requestSecret } from "./secret-input.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
@@ -24,6 +25,7 @@ interface SessionState {
 
 interface CommandContext {
   hasUI: boolean;
+  mode?: string;
   sessionManager: { getSessionId(): string };
   ui: {
     input(title: string, placeholder?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
@@ -40,19 +42,32 @@ interface GatewayDependencies {
 
 const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
 
+function parseGatewayOriginValue(value: string): string {
+  try {
+    return parseGatewayOrigin(value).origin;
+  } catch (cause) {
+    throw new GatewayError(GATEWAY_ORIGIN_ERROR, { code: "configuration", cause });
+  }
+}
+
 function configuredOrigin(): string {
   const value = process.env[GATEWAY_ENV_URL];
   if (!value) throw new GatewayError("Set PI_GATEWAY_URL to an HTTPS origin before logging in.", { code: "configuration" });
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch (cause) {
-    throw new GatewayError("Gateway URL must be an absolute HTTPS origin.", { code: "configuration", cause });
-  }
-  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-    throw new GatewayError("Gateway URL must be an HTTPS origin without path, query, or credentials.", { code: "configuration" });
-  }
-  return url.origin;
+  return parseGatewayOriginValue(value);
+}
+
+async function resolveOrigin(ctx: CommandContext, signal: AbortSignal): Promise<string | undefined> {
+  if (process.env[GATEWAY_ENV_URL]) return configuredOrigin();
+  const entered = await ctx.ui.input("Gateway origin", "https://gateway.example.invalid", { signal });
+  if (entered === undefined || !entered.trim()) return undefined;
+  return parseGatewayOriginValue(entered.trim());
+}
+
+function vaultUnavailableError(): GatewayError {
+  return new GatewayError(
+    "Native Gateway credential storage is unavailable. Use /gateway login --ephemeral to opt in to a session-only credential.",
+    { code: "configuration" },
+  );
 }
 
 function createClient(origin: string, credential: string, fetchImpl?: typeof fetch): GatewayClient {
@@ -164,17 +179,19 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             ctx.ui.notify("Do not pass the Gateway credential as a command argument; use the secure prompt.", "error");
             return;
           }
-          if (!ctx.hasUI) {
+          if (ctx.mode !== "tui" || !ctx.hasUI) {
             ctx.ui.notify("Run Gateway login from an interactive PI TUI; credentials are never accepted as command arguments.", "error");
             return;
           }
           try {
-            const origin = configuredOrigin();
+            const origin = await resolveOrigin(ctx, state.controller.signal);
+            if (!origin) return;
             if (!state.credential) {
               try {
                 await restoreProfile(state, dependencies.vault);
               } catch (error) {
-                if (!(option === "--ephemeral" && error instanceof GatewayVaultUnavailableError)) throw error;
+                if (!(error instanceof GatewayVaultUnavailableError)) throw error;
+                if (option !== "--ephemeral") throw vaultUnavailableError();
               }
             }
             const candidate = await requestSecret(ctx.ui, state.controller.signal);
@@ -182,7 +199,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             const result = await createClient(origin, candidate, dependencies.fetchImpl).readProfile(state.controller.signal);
             if (!result.value) throw new GatewayError("Gateway did not return an authenticated profile.", { code: "invalid_contract" });
             const identity = readGatewayIdentity(result.value);
-            const account = gatewayCredentialAccount(origin, identity, state.sessionId);
+            const account = gatewayCredentialAccount(origin, identity);
             if (state.credential && !await ctx.ui.confirm("Switch Gateway profile?", `Switch to ${origin} as ${maskGatewayIdentity(identity)}?`)) return;
             if (option === "--ephemeral") {
               if (!await ctx.ui.confirm("Use an ephemeral Gateway session?", "The credential will not survive a PI restart.")) return;
@@ -198,13 +215,16 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
               state.ephemeral = true;
             } else {
               const previous = state.reference;
-              const previousCredential = previous ? await dependencies.vault.read(CREDENTIAL_SERVICE, `credential:${previous.account}`) : undefined;
+              const existingTargetCredential = await dependencies.vault.read(CREDENTIAL_SERVICE, `credential:${account}`);
               try {
                 await dependencies.vault.write(CREDENTIAL_SERVICE, `credential:${account}`, candidate);
                 await dependencies.vault.write(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId), JSON.stringify({ origin, account } satisfies ProfileReference));
               } catch (error) {
-                if (previousCredential !== undefined && previous) await dependencies.vault.write(CREDENTIAL_SERVICE, `credential:${previous.account}`, previousCredential).catch(() => undefined);
-                else if (!previous || previous.account !== account) await dependencies.vault.remove(CREDENTIAL_SERVICE, `credential:${account}`).catch(() => undefined);
+                if (existingTargetCredential !== undefined) {
+                  await dependencies.vault.write(CREDENTIAL_SERVICE, `credential:${account}`, existingTargetCredential).catch(() => undefined);
+                } else {
+                  await dependencies.vault.remove(CREDENTIAL_SERVICE, `credential:${account}`).catch(() => undefined);
+                }
                 throw error;
               }
               invalidateRequests(state);
@@ -224,7 +244,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             }
             ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)}.`, "info");
           } catch (error) {
-            reportError(ctx, error);
+            reportError(ctx, error instanceof GatewayVaultUnavailableError ? vaultUnavailableError() : error);
           }
           return;
         }
@@ -259,7 +279,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             state.profile = profile.value;
             state.providers = providers.value;
             const identity = readGatewayIdentity(profile.value);
-            ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)}; providers: ${providers.value.map((provider) => provider.id).join(", ")}.`, "info");
+            ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)} (${identity.organization}); providers: ${providers.value.map((provider) => provider.id).join(", ")}.`, "info");
           } catch (error) {
             if (error instanceof GatewayError && error.code === "unauthorized") {
               try {
