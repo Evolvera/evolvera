@@ -73,11 +73,11 @@ function isRecord(value: unknown): value is JsonRecord {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseBaseUrl(value: string): URL {
+function parseBaseUrl(value: string, allowLoopback: boolean): URL {
   try {
-    return parseGatewayOrigin(value);
+    return parseGatewayOrigin(value, { allowLoopback });
   } catch (cause) {
-    throw new GatewayError(GATEWAY_ORIGIN_ERROR, { code: "configuration", cause });
+    throw new GatewayError(cause instanceof Error && cause.message ? cause.message : GATEWAY_ORIGIN_ERROR, { code: "configuration", cause });
   }
 }
 
@@ -208,7 +208,7 @@ export class GatewayClient {
   private readonly authorizedRoutes = new Map<string, Pick<GatewayRoute, "provider" | "operation">>();
 
   constructor(options: GatewayClientOptions) {
-    const url = parseBaseUrl(options.baseUrl);
+    const url = parseBaseUrl(options.baseUrl, options.allowLoopback ?? false);
     this.origin = url.origin;
     this.credentials = options.credentials;
     this.timeoutMs = options.timeoutMs ?? GATEWAY_TIMEOUT_MS;

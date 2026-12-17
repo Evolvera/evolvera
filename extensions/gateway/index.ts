@@ -2,7 +2,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GatewayClient, GatewayError } from "./client.js";
 import { createGatewaySimulator } from "./simulator.js";
 import { GATEWAY_COMMAND, GATEWAY_ENV_URL, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
-import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
+import {
+  GATEWAY_ALLOWED_ORIGINS_ENV,
+  GATEWAY_ORIGIN_ERROR,
+  gatewayDestinationLabel,
+  parseAllowedGatewayOrigins,
+  parseGatewayOrigin,
+} from "./origin.js";
 import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, readGatewayIdentity } from "./identity.js";
 import { requestSecret } from "./secret-input.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
@@ -38,29 +44,45 @@ interface CommandContext {
 interface GatewayDependencies {
   vault: GatewayVault;
   fetchImpl?: typeof fetch;
+  allowLoopback?: boolean;
 }
 
 const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
 
-function parseGatewayOriginValue(value: string): string {
+function parseGatewayOriginValue(value: string, allowLoopback: boolean): string {
   try {
-    return parseGatewayOrigin(value).origin;
+    return parseGatewayOrigin(value, { allowLoopback }).origin;
   } catch (cause) {
-    throw new GatewayError(GATEWAY_ORIGIN_ERROR, { code: "configuration", cause });
+    const message = cause instanceof Error && cause.message ? cause.message : GATEWAY_ORIGIN_ERROR;
+    throw new GatewayError(message, { code: "configuration", cause });
   }
 }
 
-function configuredOrigin(): string {
-  const value = process.env[GATEWAY_ENV_URL];
-  if (!value) throw new GatewayError("Set PI_GATEWAY_URL to an HTTPS origin before logging in.", { code: "configuration" });
-  return parseGatewayOriginValue(value);
+function assertAllowedGatewayOrigin(origin: string, allowLoopback: boolean): string {
+  let allowed: Set<string> | undefined;
+  try {
+    allowed = parseAllowedGatewayOrigins(process.env[GATEWAY_ALLOWED_ORIGINS_ENV], { allowLoopback });
+  } catch (cause) {
+    const message = cause instanceof Error && cause.message ? cause.message : "Invalid Gateway allowed-origin configuration.";
+    throw new GatewayError(message, { code: "configuration", cause });
+  }
+  if (allowed && !allowed.has(origin)) {
+    throw new GatewayError(`Gateway origin ${origin} is not listed in ${GATEWAY_ALLOWED_ORIGINS_ENV}.`, { code: "configuration" });
+  }
+  return origin;
 }
 
-async function resolveOrigin(ctx: CommandContext, signal: AbortSignal): Promise<string | undefined> {
-  if (process.env[GATEWAY_ENV_URL]) return configuredOrigin();
+function configuredOrigin(allowLoopback: boolean): string {
+  const value = process.env[GATEWAY_ENV_URL];
+  if (!value) throw new GatewayError("Set PI_GATEWAY_URL to an HTTPS origin before logging in.", { code: "configuration" });
+  return assertAllowedGatewayOrigin(parseGatewayOriginValue(value, allowLoopback), allowLoopback);
+}
+
+async function resolveOrigin(ctx: CommandContext, signal: AbortSignal, allowLoopback: boolean): Promise<string | undefined> {
+  if (process.env[GATEWAY_ENV_URL]) return configuredOrigin(allowLoopback);
   const entered = await ctx.ui.input("Gateway origin", "https://gateway.example.invalid", { signal });
   if (entered === undefined || !entered.trim()) return undefined;
-  return parseGatewayOriginValue(entered.trim());
+  return assertAllowedGatewayOrigin(parseGatewayOriginValue(entered.trim(), allowLoopback), allowLoopback);
 }
 
 function vaultUnavailableError(): GatewayError {
@@ -70,8 +92,9 @@ function vaultUnavailableError(): GatewayError {
   );
 }
 
-function createClient(origin: string, credential: string, fetchImpl?: typeof fetch): GatewayClient {
-  return new GatewayClient({ baseUrl: origin, credentials: { async resolve() { return credential; } }, fetchImpl });
+function createClient(origin: string, credential: string, fetchImpl: typeof fetch | undefined, allowLoopback: boolean): GatewayClient {
+  assertAllowedGatewayOrigin(origin, allowLoopback);
+  return new GatewayClient({ baseUrl: origin, allowLoopback, credentials: { async resolve() { return credential; } }, fetchImpl });
 }
 
 function invalidateRequests(state: SessionState): void {
@@ -140,7 +163,7 @@ function helpText(): string {
   return [
     "/gateway login — authenticate and save this PI session in the native credential store.",
     "/gateway login --ephemeral — opt in to a session-only credential if native storage is unavailable.",
-    "/gateway logout — disconnect this PI session without revoking the device.",
+    "/gateway logout — remove the local credential for this device without revoking the device.",
     "/gateway status — read the authenticated profile and provider catalog.",
     "/gateway profile — read the authenticated device profile.",
     "/gateway test — read the bundled synthetic profile fixture without network access.",
@@ -184,7 +207,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             return;
           }
           try {
-            const origin = await resolveOrigin(ctx, state.controller.signal);
+            const allowLoopback = dependencies.allowLoopback ?? false;
+            const origin = await resolveOrigin(ctx, state.controller.signal, allowLoopback);
             if (!origin) return;
             if (!state.credential) {
               try {
@@ -194,9 +218,11 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
                 if (option !== "--ephemeral") throw vaultUnavailableError();
               }
             }
+            const destination = gatewayDestinationLabel(origin);
+            if (!await ctx.ui.confirm("Confirm Gateway destination?", `Send the device credential over HTTPS to ${destination}?`)) return;
             const candidate = await requestSecret(ctx.ui, state.controller.signal);
             if (!candidate) return;
-            const result = await createClient(origin, candidate, dependencies.fetchImpl).readProfile(state.controller.signal);
+            const result = await createClient(origin, candidate, dependencies.fetchImpl, allowLoopback).readProfile(state.controller.signal);
             if (!result.value) throw new GatewayError("Gateway did not return an authenticated profile.", { code: "invalid_contract" });
             const identity = readGatewayIdentity(result.value);
             const account = gatewayCredentialAccount(origin, identity);
@@ -260,15 +286,16 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         }
         if (command === "status" || command === "profile") {
           try {
+            const allowLoopback = dependencies.allowLoopback ?? false;
             if (!await restoreProfile(state, dependencies.vault)) {
               if (state.ephemeral && state.credential) {
-                state.origin = state.origin ?? configuredOrigin();
+                state.origin = state.origin ?? configuredOrigin(allowLoopback);
               } else {
                 throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
               }
             }
-            const origin = state.reference?.origin ?? state.origin ?? configuredOrigin();
-            const client = createClient(origin, state.credential!, dependencies.fetchImpl);
+            const origin = state.reference?.origin ?? state.origin ?? configuredOrigin(allowLoopback);
+            const client = createClient(origin, state.credential!, dependencies.fetchImpl, allowLoopback);
             const profile = await client.readProfile(state.controller.signal);
             if (command === "profile") {
               state.profile = profile.value;

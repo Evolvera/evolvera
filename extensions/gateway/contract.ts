@@ -53,6 +53,8 @@ export interface GatewayClientOptions {
   credentials: GatewayCredentialSource;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Test-harness-only loopback override; production callers must leave it unset. */
+  allowLoopback?: boolean;
 }
 
 export interface GatewayHttpResult<T> {
