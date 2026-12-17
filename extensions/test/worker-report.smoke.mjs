@@ -68,7 +68,7 @@ assert.deepEqual(calls.find(({ file, args }) => file === "orca" && args[1] === "
 ]);
 assert.equal(calls.every(({ options }) => options.timeout === 10_000), true);
 
-{
+if (process.platform === "linux") {
   const agentDir = process.env.PI_CODING_AGENT_DIR;
   const childEvents = path.join(agentDir, "child-events");
   mkdirSync(childEvents, { recursive: true });
@@ -96,7 +96,7 @@ assert.equal(calls.every(({ options }) => options.timeout === 10_000), true);
   unlinkSync(path.join(childEvents, "relay.pid.json"));
 }
 
-{
+if (process.platform === "linux") {
   const agentDir = process.env.PI_CODING_AGENT_DIR;
   const childEvents = path.join(agentDir, "child-events");
   const queue = path.join(childEvents, "queue");
@@ -324,15 +324,17 @@ assert.equal(recoveryAttempts, 2, "positive retry acknowledgment marks the goal/
   assert.equal(sends[0].file, "orca-ide", "uses ORCA_CLI_COMMAND");
   assert.deepEqual(sends[0].args.slice(0, 4), ["terminal", "send", "--terminal", "term_direct-1"], "no run-show; direct terminal");
   const childEvents = path.join(process.env.PI_CODING_AGENT_DIR, "child-events");
-  const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
-  const startTime = stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
-  writeFileSync(path.join(childEvents, "relay.pid.json"), JSON.stringify({ pid: process.pid, startTime }));
+  if (process.platform === "linux") {
+    const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+    const startTime = stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
+    writeFileSync(path.join(childEvents, "relay.pid.json"), JSON.stringify({ pid: process.pid, startTime }));
+  }
   const bothCalls = [];
   const both = setup("run_direct", async (file, args) => { bothCalls.push({ file, args }); return { stdout: file === "git" ? "" : '{"ok":true}' }; });
   both.handlers.get("tool_call")({ toolCallId: "d2", toolName: "goal_complete", input: { goal_id: "goal-both", summary: "Done." } });
   await both.finishGoal({ toolCallId: "d2", toolName: "goal_complete", isError: false }, "complete");
   assert.deepEqual(bothCalls.filter(({ file }) => file !== "git").map(({ file, args }) => [file, ...args.slice(0, 4)]), [["orca-ide", "terminal", "send", "--terminal", "term_direct-1"]], "explicit terminal takes precedence over Run and running relay");
-  unlinkSync(path.join(childEvents, "relay.pid.json"));
+  if (process.platform === "linux") unlinkSync(path.join(childEvents, "relay.pid.json"));
   delete process.env.PI_REPORT_TERMINAL;
   delete process.env.ORCA_CLI_COMMAND;
 }

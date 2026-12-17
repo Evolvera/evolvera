@@ -32,12 +32,11 @@ function fixture({ tasks = [{ id: 1, status: "pending", subject: "HOSTILE title 
 }
 
 {
-  // builder-heavy runs a long multi-runtime task and now carries the todo list; every other
-  // specialist agent keeps its own prompt and never receives the hint.
-  const heavy = fixture();
-  await heavy.start();
-  await heavy.handlers.get("before_agent_start")({ prompt: "long task", systemPromptOptions: { customPrompt: "# Builder Heavy — Correctness and Integration Executor\n" } }, heavy.ctx);
-  assert.equal(await heavy.context(), undefined, "subagents never receive the bookkeeping advisory");
+  // A specialist agent keeps its own prompt and never receives the hint.
+  const specialist = fixture();
+  await specialist.start();
+  await specialist.handlers.get("before_agent_start")({ prompt: "task", systemPromptOptions: { customPrompt: "# Validator — Bounded Independent Review\n" } }, specialist.ctx);
+  assert.equal(await specialist.context(), undefined, "subagents never receive the bookkeeping advisory");
 }
 {
   const specialist = fixture();

@@ -2,7 +2,7 @@
 
 A standardized [PI Coding Agent](https://github.com/badlogic/pi) harness for working in the terminal and VS Code with agents, skills, extensions, and tools shared by the team.
 
-The main PI remains responsible for the outcome. It reads the request and harness rules, decides whether to act directly or delegate, gathers repository evidence, implements the smallest sufficient change, and validates the result.
+The orchestrator remains responsible for the outcome: it plans the work, chooses direct action or delegation, integrates changes, and verifies the result. `builder` owns all implementation; focused agents provide investigation, research, review, and independent QA.
 
 ```text
 User
@@ -158,7 +158,7 @@ The installers run `scripts/patch-pi-ultra-thinking.mjs` immediately after the c
 
 In the TUI, `ultra` uses two optional colors, `thinkingUltra` and `thinkingUltraAlt`, alternating every 350 ms. Older themes remain valid: both fall back to `thinkingMax` and then `thinkingXhigh`. Built-in themes use colors more intense than `max` and close to each other.
 
-The runtime patch `scripts/patch-pi-subagents-bounded-waits.mjs` limits each subagent's total execution to 30 minutes, or 60 minutes when its exact type is `planner`; briefers and other planner types get 30 minutes. The deadline starts when work actually begins, does not count queue time, applies to new and resumed executions (including nested ones), and cancels the session through `AbortSignal`. A timeout preserves the partial result and worktree for manual resumption; there is no automatic restart or environment option to raise the limits. `bash` remains limited to 300 seconds by default and up to 1800 seconds when explicitly set; `get_subagent_result(wait: true)` continues waiting for at most 60 seconds without stopping the work. These are independent limits. The patch is installed with the other package patches; restart PI after applying it to load the updated runtime.
+The runtime patch `scripts/patch-pi-subagents-bounded-waits.mjs` limits each ordinary subagent execution to 30 minutes. The deadline starts when work actually begins, does not count queue time, applies to new and resumed executions (including nested ones), and cancels the session through `AbortSignal`. A timeout preserves the partial result and worktree for manual resumption; there is no automatic restart or environment option to raise the limit. `bash` remains limited to 300 seconds by default and up to 1800 seconds when explicitly set; `get_subagent_result(wait: true)` continues waiting for at most 60 seconds without stopping the work. These are independent limits. The patch is installed with the other package patches; restart PI after applying it to load the updated runtime.
 
 Changes fail closed by name/version/cardinality, are idempotent and atomic per file, and are prepared with rollback. Validation without stateful resources:
 
@@ -321,11 +321,11 @@ PI should be able to use the `vscode_*` tools provided by the extension.
 | `config/mcp.json` | Initial MCP configuration; declares the Blender server (`uvx mcp-for-blender`). |
 | `.pi/` inside a project | Plans, memory, previews, recovery, and other local artifacts for that project. |
 
-There is no `config/AGENTS.md` in this harness. Active routing is distributed across `SYSTEM.md`, skills, and agent definitions.
+`docs/AGENTS.md` documents orchestration and skill usage; its purpose is unchanged. The active routing and operating rules are also reflected in `SYSTEM.md` and the agent definitions.
 
 ### Home Preview Screenshots and Browser Engines
 
-The harness has no native browser tool. The only automated browser surface is `skills/website-home-preview/scripts/capture-home-screenshots.mjs`, which captures the portrait (390x844) and landscape (1440x900) full-page screenshots that `website-polisher-home` and `validator-home` read. Every other browser claim (FULL QA, page reading) has no shared harness behind it: `jina_read` returns text without executing JavaScript, and the configured MCP servers do not expose page automation.
+The harness has no native browser tool. The automated screenshot workflow is `skills/website/references/website-home-preview/scripts/capture-home-screenshots.mjs`; it captures portrait (390x844) and landscape (1440x900) full-page images for the website workflow's visual checks. Other browser claims (FULL QA, page reading) have no shared harness behind them: `jina_read` returns text without executing JavaScript, and the configured MCP servers do not expose page automation.
 
 The script selects an engine and records it in `VISUAL_SNAPSHOT.md`:
 
@@ -350,7 +350,7 @@ Engine authority: Obscura is not Chromium. It documents divergence in long-tail 
 Playwright is pinned in the script. A floating tag resolves a new browser build on each upstream release, which silently re-downloads ~100 MB per drift and can change captured pixels between two runs of the same page. Pinning to the build already cached keeps the Chromium path download-free. Validate without touching a real preview:
 
 ```bash
-node skills/website-home-preview/scripts/test/capture-engine.smoke.mjs
+node skills/website/references/website-home-preview/scripts/test/capture-engine.smoke.mjs
 ```
 
 ### Agent, Skill, Extension, and MCP
@@ -403,21 +403,27 @@ trivial change with a known target
 codebase investigation
   → scout
 
-complex or cross-cutting change
-  → planner → builder(s)
+complex research or multi-step investigation
+  → general-purpose
 
-bounded implementation
-  → builder suited to the work
+implementation, bounded or cross-cutting
+  → builder (all implementation)
 
-independent evidence required
-  → post-build test and/or validator
+independent review / validation
+  → validator; use qa for independent behavioral or integration evidence
 
 app evidence on an emulator/simulator
-  → app-validator skill: scout investigates → builder maintains harness → app-validator validates device
+  → `/skill:app-validator` with independent `qa`: investigation → builder maintains harness → device validation
 
-website
-  → dedicated website workflow or Home Preview
+website or Home Page work
+  → website skill workflow
 ```
+
+The orchestrator does planning; there is no planner agent, implementation tier, or mandatory plan-artifact workflow. Agent routing is: `builder` (`fallback/builder`, high), `scout` (`fallback/luna`, medium), `general-purpose` (`fallback/luna`, high), `validator` (`fallback/terra`, low), and `qa` (`fallback/terra`, medium). `builder` owns all implementation.
+
+The nine repository skills available automatically are planning, design (including catalogs and deslop), website (including Home), testing, deep-research (including parallel general-purpose research), flow-orca, goal, self-update, and project-memory. These workflows use the relevant agents; they are not additional agent roles or mandatory plan artifacts.
+
+Other skills are manual: `/skill:app-validator`, `/skill:grill-me`, `/skill:grilling`, `/skill:blender-mcp`, `/skill:code-audit`, `/skill:git-research`, `/skill:leak-hunt`, `/skill:llm-finetuning`, `/skill:pi-tool-expert`, `/skill:prompt-engineering`, `/skill:statechart`, `/skill:teach-me`, `/skill:unstuck`, and `/skill:windows-jobs`.
 
 Agents do not replace the main PI: the orchestrator remains responsible for scope, integration, diff review, validation, and delivery.
 
@@ -427,22 +433,15 @@ In the default context mode, native Anthropic models with a 1M window are capped
 
 `/context-mode` opens the **Default / High** selector. It also accepts `/context-mode high`, `/context-mode default`, and `/context-mode status`. The `extensions/context-mode.ts` extension is the sole owner of this policy:
 
-- **Default:** preserves each model's effective normal window and the Anthropic 450K cap.
+- **Default:** caps GPT models on `openai` and `openai-codex` at **271K** without enlarging smaller windows. GPT-primary fallback chains advertise 271K. The Anthropic 450K cap is unchanged.
 - **High:** uses **800K** for GPT ≥ 6 and Claude ≥ 5 from providers `openai` and `anthropic`; other models retain their normal window.
-- **Conductor:** reduces the normal post-policy or High window by 30%, rounding down. Thus, 300K becomes 210K, native Claude 1M (normally 450K) becomes 315K, and High 800K becomes 560K. `standard` restores the normal window; reductions do not stack.
+- **Conductor:** reduces the normal post-policy or High window by 30%, rounding down. Thus, GPT 271K becomes 189,700 tokens, native Claude 1M (normally 450K) becomes 315K, and High 800K becomes 560K. `standard` restores the normal window; reductions do not stack.
 - The `contextMode` preference is saved in global `settings.json`; conductor mode applies only to the current session, determined by the `/orchestration` session entry, and is not inferred in workers, subagents, or new sessions. Mode changes update the active window immediately.
 - The window controls compaction and the footer `ctx` meter; status shows effective capacity (for example, `◈315K` or `◈560K`), not a nominal High value. Conductor mode also appears as compact `CONDUCTOR` in the footer. The compaction reserve still applies, so the entire window is not available for history.
 
 High does not increase the provider's actual capacity or guarantee that every route accepts 800K. More context can increase cost and latency; output limits remain unchanged.
 
-The heavy design route uses `anthropic/claude-sonnet-5-5` at `xhigh`.
-
-Approved routes for Opus 5.5 are:
-
-- `agents/builder-design.md` — `anthropic/claude-opus-5-5`, `medium`;
-
-- `agents/website-designer.md` — `anthropic/claude-opus-5-5`, `xhigh`;
-- `agents/plan-briefer-fable.md` — `anthropic/claude-opus-5-5`, `high`.
+Other model routes shown in this guide describe existing provider/model configuration and are not claims about agent overrides. The five agent roles and fallback routes are listed in [Routing](#routing).
 
 ### Discover the Active Configuration
 
@@ -523,7 +522,9 @@ At campaign intake, the already-resolved global mode is reused (without a separa
 
 **GitHub is the source of truth.** The campaign grant (scope, bases, mode, ceiling, named operations, and approval provenance) lives in a `## Campaign grant` section of the GitHub Project's own README, preserving its other text; acceptance criteria, scopes, and dependencies (always a full issue URL plus gate) live in each issue body; progress, blockers, and results live in comments. This remote record is evidence of approval you already gave—it does not authorize itself or disable any security gate. There is no control issue, parallel backlog, or local delivery plan/DAG/state: execution order is derived in memory at each GitHub reread, and an old `.pi/flow/` folder is optional history only, with no authority.
 
-During the campaign, each issue gets an Orca workspace, a real branch created by Orca, and a PI session. Orca Run/Task/Dispatch records supervise **one attempt** for an admitted issue; they are never a second work queue. The scheduler runs continuously with a ceiling of **twelve** simultaneous PI issue workers; a slot returns only when that worker settles safely—timeouts or idle terminals do not free it. The board uses `Backlog`, `Ready`, `In progress`, `In review`, `Blocked`, and `Done`; `Blocked` is additive on existing boards and receives issues with external dependencies (credentials, access, human decisions) and their dependents. Every status is updated **and reread**, and `Done` requires a PR with a real `mergedAt` on the selected base, checks/review, a closed issue, and a reread status—`worker_done`, an open PR, or a closed PR without a merge is not `Done`. Completion arrives through the Run inbox and Orca's native notification to the idle coordinator: no polling or monitoring loop. The notice only wakes PI, which reads the full batch, reconciles IDs, and confirms Delivery; without proven support, automatic return remains unverified and the manual alternative must be explicit. After verified merge/`Done` and Task/Goal/terminal settlement, the coordinator removes the disposable issue worktree only when specific authority and identity, content, and recovery gates are proven; otherwise it retains it with a reason. Removal may also delete the **local** branch, ends workspace terminals, and removes its history: required results and recoverable commits must be outside it first. No `--force`, archive hooks, user data, unrelated resources, or cleanup as incident recovery.
+Keep stable, shareable instructions in the repository’s `AGENTS.md`; link it from the Project README alongside the grant. Each issue owns its acceptance, P0–P3 priority, S/M/L/XL effort, direct dependency gates, owned paths and isolated validation resources. Split XL before dispatch. Consider every ready issue when a slot opens: prefer urgency, immediate unblock value, then smaller effort. Never wait for unrelated work to finish. Launch new child PIs on normal Refuseless DeepSeek Flash 1214 with OpenAI Terra fallback using `--provider fallback --model child --thinking medium` unless explicitly overridden, and verify the selection before dispatch. This does not change the main session.
+
+During the campaign, each issue gets an Orca workspace, a real branch created by Orca, and a PI session. Orca Run/Task/Dispatch records supervise **one attempt** for an admitted issue; they are never a second work queue. The scheduler runs continuously with a ceiling of **twelve** simultaneous PI issue workers; a slot returns only when that worker settles safely—timeouts or idle terminals do not free it. The board uses `Backlog`, `Ready`, `In progress`, `In review`, `Blocked`, and `Done`; `Blocked` is additive on existing boards and receives issues with external dependencies (credentials, access, human decisions) and their dependents. Every status is updated **and reread**, and `Done` requires a PR with a real `mergedAt` on the selected base, checks/review, a closed issue, and a reread status—`worker_done`, an open PR, or a closed PR without a merge is not `Done`. Completion arrives through the Run inbox and Orca's native notification to the idle coordinator: no polling or monitoring loop. The notice only wakes PI, which reads the full batch, reconciles IDs, and confirms Delivery; without proven support, automatic return remains unverified and the manual alternative must be explicit. After verified merge/`Done` and Task/Goal/terminal settlement, the coordinator removes the disposable issue worktree only when specific authority and identity, content, and recovery gates are proven; otherwise it retains it with a reason. This is mandatory in the same turn, not a second approval. See [PI-Orca lifecycle and branch receipts](../skills/flow-orca/references/parallel-execution.md#10-settlement-preservation-and-recovery), also for standalone children.
 
 This harness version includes the skill and policy verified **statically** (skill validation, contract smokes, mirrors, and architecture). No live campaign, Orca operation, GitHub mutation, or deployment was performed here; this is not live campaign certification.
 
@@ -540,7 +541,7 @@ This harness version includes the skill and policy verified **statically** (skil
 | `PI_REPORT_RUN` | In an Orca worker, set the conductor's `run_…` ID to enable [child events](#conductor-child-events). Without a valid ID the worker emits nothing. |
 | `/attention` | Manage idle notifications for the main agent. |
 | `/fast on` / `/fast eco` / `/fast ultra` / `/fast ultra-eco` / `/fast off` / `/fast eco default on\|off` | Fast is disabled by default; `eco` enables Fast only for eligible OpenAI Codex subagents (`service_tier: "priority"`) in the current session. `eco default on\|off` saves the global preference in `settings.json`, applied only to future TUI launches; the default is `off`. `on` enables Fast for the main agent and eligible subagents; `ultra`/`ultra-eco` do the same as `on`/`eco` but request `service_tier: "ultrafast"` for `gpt-6.2-astra` or `gpt-6.2-sol` (subject to account eligibility and [OpenAI Ultrafast pricing](https://developers.openai.com/api/docs/guides/ultrafast-mode)) and Fast for other models; `off` disables Fast for all. The selected mode survives model changes: with a model that lacks Fast for the main agent (e.g. Claude), `on`/`ultra` still apply to eligible subagents (status `⚡SUB`/`🚀SUB`). The explicit mode continues into the new root chat created by `/new`; isolated subagents remain on the default tier. |
-| `/deep-fast on` / `off` / `status` | Speed mode for delegation, saved as `deepFastMode` in `settings.json` and off by default. It does not rewrite the configured model setup: the chains keep their primaries, and while the mode is on the fallback router serves a fast primary for the three workhorse chains — `luna` (scout, general-purpose, deep-research-*) at `low` effort, `builder` and `heavy` keeping the effort their agent declares — pointing them at `opengateway/deepseek/deepseek-v4.1-flash-ultrafast`, with the configured attempts kept as fallbacks in their own order. The `sol`/`terra`/`conductor` chains are untouched because they serve judgment work. It requires an OpenGateway key entitled to that model: when the provider, model or credential is missing the router serves the configured chains unchanged. An agent declaration outranks a per-call `model` in `pi-subagents` (`agentConfig?.model ?? params.model`), so this mode works at the chain level; the Agent result label still shows the virtual model's configured name. |
+| `/deep-fast on` / `off` / `status` | Speed mode for delegation, saved as `deepFastMode` in `settings.json` and off by default. It does not rewrite the configured model setup: the chains keep their primaries, and while the mode is on the fallback router serves a fast primary for the three workhorse chains — `luna` (scout, general-purpose, deep-research-*) at `low` effort, `builder` and `heavy` keeping the effort their agent declares — pointing them at `refuseless/deepseek-v4.1-flash-1214`, with the configured attempts kept as fallbacks in their own order. The `sol`/`terra`/`conductor` chains are untouched because they serve judgment work. It requires a Refuseless key entitled to that model: when the provider, model or credential is missing the router serves the configured chains unchanged. An agent declaration outranks a per-call `model` in `pi-subagents` (`agentConfig?.model ?? params.model`), so this mode works at the chain level; the Agent result label still shows the virtual model's configured name. |
 | `/goal <criterion>` | Maintain a completion criterion across turns. |
 | `/goal status` | View Goal Mode status. |
 | `/goal clear` | End Goal Mode. |

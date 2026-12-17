@@ -1,7 +1,7 @@
 ---
+disable-model-invocation: true
 name: unstuck
 description: Last-resort workflow for a genuinely stuck problem. Invoke manually or activate automatically when normal attempts stop producing new evidence, especially after two failed attempts without a new evidence-backed hypothesis. Treats internal knowledge as hypothesis, performs an epistemic reset, and keeps a compact Markdown scientific notebook. Forbids repeating failed causal paths without new evidence and uses falsifiable predictions graded by external or deterministic feedback. Escalates framing, upstream evidence, independent context, and disposable reproduction only as uncertainty requires. Automatic activation stays inside existing scope, authorization, budget, and safety gates; never substitutes for a user decision or missing permission.
-disable-model-invocation: false
 ---
 
 # Unstuck

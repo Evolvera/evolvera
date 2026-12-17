@@ -109,6 +109,7 @@ export function createWorkerReportExtension(run: Runner = execFile) {
     if (!runId && !directTerminal) return;
     const orcaCli = process.env.ORCA_CLI_COMMAND?.trim() || "orca";
 
+    let settledGoal: string | undefined;
     const pending = new Map<string, { toolName: string; args: GoalArgs; statesBeforeCall: number }>();
     const pendingBash = new Map<string, string | undefined>();
     const retryAtAgentEnd = new Map<string, { goalId: string; outcome: string; body: string; cwd: string }>();
@@ -117,12 +118,26 @@ export function createWorkerReportExtension(run: Runner = execFile) {
     const inFlight = new Set<string>();
 
     const send = async (report: { goalId: string; outcome: string; body: string; cwd: string }) => {
-      let branch = "";
-      try {
-        branch = (await run("git", ["-C", report.cwd, "rev-parse", "--abbrev-ref", "HEAD"], { cwd: report.cwd, timeout: 10_000, encoding: "utf8" })).stdout.trim();
-      } catch {}
-      const line = [`[child ${path.basename(report.cwd)}] goal ${report.outcome}`, `goal_id=${report.goalId}`, ...(branch ? [`branch=${branch}`] : []), report.body]
-        .join(" | ").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 1500);
+      const idle = report.outcome === "idle";
+      const child = `[child ${path.basename(report.cwd)}]`;
+      const parts = idle
+        ? [`AVISO DE FILHOS (evento automático): ${child} idle: goal_id=${report.goalId}. Verify pending settlement and refill eligible slots.`]
+        : [`${child} goal ${report.outcome}`, `goal_id=${report.goalId}`];
+      if (!idle) {
+        try {
+          const branch = (await run("git", ["-C", report.cwd, "rev-parse", "--abbrev-ref", "HEAD"], { cwd: report.cwd, timeout: 10_000, encoding: "utf8" })).stdout.trim();
+          if (branch) parts.push(`branch=${branch}`);
+        } catch {}
+        parts.push(report.body);
+      }
+      const line = parts.join(" | ").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 1500);
+      if (idle && runId) {
+        try {
+          const result = await run(orcaCli, ["orchestration", "send", "--to", `run:${runId}`, "--type", "handoff", "--subject", "Verify worker settlement", "--body", line, "--json", "--full"], { timeout: 10_000, encoding: "utf8" });
+          const receipt = JSON.parse(result.stdout);
+          return receipt?.ok === true && receipt.result?.message?.type === "handoff";
+        } catch { return false; }
+      }
       let handle = directTerminal ?? (runId ? readReportRoute(runId) : undefined);
       if (!directTerminal && runId) {
         try {
@@ -191,7 +206,10 @@ export function createWorkerReportExtension(run: Runner = execFile) {
       const outcome = call.toolName === "goal_complete" ? "finished" : "blocked";
       const terminalStatus = outcome === "finished" ? "complete" : "blocked";
       if (canonicalGoalStatus(ctx, call.args.goal_id, call.statesBeforeCall) !== terminalStatus) return;
-      if (hasNativeDoneReceipt(ctx, call.args.goal_id)) return;
+      if (hasNativeDoneReceipt(ctx, call.args.goal_id)) {
+        if (runId && !directTerminal && process.platform !== "linux" && outcome === "finished") settledGoal = call.args.goal_id;
+        return;
+      }
       const key = `${call.args.goal_id}\0${outcome}`;
       if (reported.has(key) || retryAtAgentEnd.has(key)) return;
       const report = makeReport(call, ctx.cwd, outcome);
@@ -226,6 +244,18 @@ export function createWorkerReportExtension(run: Runner = execFile) {
         else warn(ctx, key, goal.id);
       } finally { inFlight.delete(key); }
     };
+
+    pi.on("session_shutdown", () => { settledGoal = undefined; });
+    pi.on("agent_settled", async (_event, ctx) => {
+      const goalId = settledGoal;
+      settledGoal = undefined;
+      if (!goalId || activeCanonicalGoalId(ctx) || ctx.hasPendingMessages()) return;
+      const key = `${goalId}\0idle`;
+      if (reported.has(key)) return;
+      reported.add(key);
+      const notice = { goalId, outcome: "idle", body: "", cwd: ctx.cwd };
+      if (!await send(notice) && !await send(notice)) warn(ctx, key, goalId);
+    });
 
     pi.on("agent_end", async (event, ctx) => {
       for (const [key, report] of retryAtAgentEnd) {

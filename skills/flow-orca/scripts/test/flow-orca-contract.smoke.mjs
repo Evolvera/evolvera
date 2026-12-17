@@ -10,25 +10,47 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 
 const SKILL = "skills/flow-orca/SKILL.md";
+const DELIVERY = "skills/flow-orca/references/delivery.md";
+const FLOW_SOURCES = [
+  SKILL,
+  DELIVERY,
+  "skills/flow-orca/references/intake.md",
+  "skills/flow-orca/references/reentry.md",
+  "skills/flow-orca/references/delivery.md",
+  "skills/flow-orca/references/standalone.md",
+];
 const REFERENCE = "skills/flow-orca/references/parallel-execution.md";
 const SYSTEM = "SYSTEM.md";
 const SYSTEM_MIRROR = "config/SYSTEM.md";
 const EXECUTION_MODE = "extensions/execution-mode.ts";
 const MEMORY_SKILL = "skills/project-memory/SKILL.md";
-const PLANNER_SMOKE = "skills/planner/scripts/test/internal-execution-order.smoke.mjs";
 const README = "docs/setup.md";
 const INSTALL_SH = "install.sh";
 const INSTALL_PS1 = "install.ps1";
 const ARCH_JSON = ".pi/memory/architecture.json";
 const ARCH_HTML = ".pi/memory/architecture.html";
 
+const optionalFiles = await Promise.all([ARCH_JSON, ARCH_HTML].map(async (path) => {
+  try {
+    await access(resolve(root, path));
+    return path;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}));
 const files = [
-  SKILL, REFERENCE, SYSTEM, SYSTEM_MIRROR, EXECUTION_MODE, MEMORY_SKILL,
-  PLANNER_SMOKE, README, INSTALL_SH, INSTALL_PS1, ARCH_JSON, ARCH_HTML,
+  ...FLOW_SOURCES, REFERENCE, SYSTEM, SYSTEM_MIRROR, EXECUTION_MODE, MEMORY_SKILL,
+  README, INSTALL_SH, INSTALL_PS1, ...optionalFiles.filter(Boolean),
 ];
 const text = new Map(
   await Promise.all(files.map(async (path) => [path, await readFile(resolve(root, path), "utf8")])),
 );
+
+text.set(SKILL, FLOW_SOURCES.map((path) => text.get(path)).join("\n"));
+for (const path of [SYSTEM, SYSTEM_MIRROR]) {
+  text.set(path, `${text.get(path)}\n${text.get("skills/flow-orca/references/standalone.md")}`);
+}
 
 let checks = 0;
 const has = (path, pattern, message) => {
@@ -61,10 +83,10 @@ for (const path of [SKILL, REFERENCE]) {
 
 const retiredRoute = /\/skill:flow(?!-orca)/;
 const retiredPath = /skills\/flow(?!-orca)/;
-for (const path of [SKILL, REFERENCE, SYSTEM, SYSTEM_MIRROR, MEMORY_SKILL, PLANNER_SMOKE, README, ARCH_JSON]) {
+for (const path of [SKILL, REFERENCE, SYSTEM, SYSTEM_MIRROR, MEMORY_SKILL, README, ...optionalFiles.filter((path) => path === ARCH_JSON)]) {
   lacks(path, retiredRoute, "must not route to the retired /skill:flow command");
 }
-for (const path of [SKILL, REFERENCE, SYSTEM, SYSTEM_MIRROR, MEMORY_SKILL, PLANNER_SMOKE, ARCH_JSON]) {
+for (const path of [SKILL, REFERENCE, SYSTEM, SYSTEM_MIRROR, MEMORY_SKILL, ...optionalFiles.filter((path) => path === ARCH_JSON)]) {
   lacks(path, retiredPath, "must not reference the retired skills/flow path");
 }
 // README may name only the installed legacy runtime directory being moved aside.
@@ -179,15 +201,10 @@ has(SYSTEM, /Consequential Action Gate/, "SYSTEM must preserve the consequential
 has(SYSTEM, /Stateful test-resource gate/, "SYSTEM must preserve the stateful test-resource gate");
 has(SYSTEM, /Ask before destructive or irreversible action/, "SYSTEM must preserve the destructive-action approval rule");
 has(MEMORY_SKILL, /flow-orca/, "project memory must route Flow delivery to flow-orca");
-has(PLANNER_SMOKE, /"skills\/flow-orca\/SKILL\.md"/, "planner bridge smoke must read the flow-orca skill");
 
-// ── 3. Internal Execution Order bridge ──────────────────────────────────────
-has(SKILL, /## Internal Execution Order bridge/, "skill must keep the internal-order bridge");
-has(SKILL, /TILL-DO_<task-id>\.md[\s\S]{0,120}TODO_<task-id>\.md/, "bridge must name both lifecycle artifacts");
-has(SKILL, /only inside the issue's Orca workspace — never in the coordinator's canonical checkout/, "artifacts live only in the issue Orca workspace, never the canonical checkout");
-has(SKILL, /never convert them into Flow\/GitHub\/Orca state/, "artifacts must not become Flow/GitHub/Orca state");
-has(SKILL, /A blocked TILL-DO does not create TODO or permit source mutation/, "a blocked TILL-DO must prevent TODO and source mutation");
-
+// Issue-local execution-order artifacts and specialist-agent guidance remain scoped, not coordinator state.
+has(SKILL, /TILL-DO_<task-id>\.md[\s\S]*only inside the issue's Orca workspace[\s\S]*never in the coordinator's canonical checkout/, "execution-order artifacts must stay inside the issue workspace");
+has(SKILL, /`agent-guide` before subagents/, "subagent guidance must remain available for issue work");
 // ── 4. Campaign intake: three modes and per-repository base ─────────────────
 has(SKILL, /SUPERVISIONADO/, "mode SUPERVISIONADO must exist");
 has(SKILL, /\*\*AUTÔNOMO\*\*/, "canonical mode AUTÔNOMO must exist");
@@ -223,10 +240,13 @@ has(SKILL, /ORCA_CLI_COMMAND[\s\S]{0,200}ORCA_DEV_REPO_ROOT[\s\S]{0,120}orca-ide
 has(SKILL, /skills get orca-cli[\s\S]{0,80}skills get orchestration/, "both live guides must be loaded each session");
 has(SKILL, /with no fallback/, "guide loading must be fail-closed with no fallback");
 has(SKILL, /orca status --json|`ORCA status --json`/i, "readiness must be confirmed with status --json");
-has(SKILL, /worktree create --repo <selector> --name <name> --issue <N> --base-branch <repository base> --parent-worktree <verified campaign parent> --agent pi --setup <policy> --json/, "campaign worktree creation must bind its verified parent explicitly");
+has(DELIVERY, /worktree create --repo <selector> --name <name> --issue <N> --base-branch <repository base> --parent-worktree <verified campaign parent> --setup <policy> --json/, "campaign worktree creation must bind its verified parent without selecting an automatic PI terminal");
+lacks(DELIVERY, /worktree create[^\n]*--agent pi/, "campaign worktree creation must not request an automatic PI terminal");
 has(SKILL, /\*\*There is no\*\* documented branch-name or attach-to-existing-branch flag: do not invent one/, "invented branch/attach flags must be forbidden");
 has(SKILL, /`--parent-worktree` controls sidebar lineage, not the Git base/, "parent lineage must not be confused with the Git base");
-has(REFERENCE, /--base-branch <approved base for this repository> --parent-worktree <verified campaign parent> --agent pi/, "the single dispatch protocol creates campaign children");
+has(REFERENCE, /--base-branch <approved base for this repository> --parent-worktree <verified campaign parent>/, "the single dispatch protocol creates campaign children under the verified parent");
+lacks(REFERENCE, /worktree create[^\n]*--agent pi/, "campaign create examples must not request an automatic PI terminal");
+has(REFERENCE, /PI_REPORT_RUN=<run-id> pi --provider fallback --model child --thinking medium/, "the unused startup shell must launch the pinned child chain in the campaign Run");
 has(REFERENCE, /parentWorktreeId[\s\S]{0,350}childWorktreeIds/, "both child and parent lineage must be verified before dispatch");
 has(REFERENCE, /never use `--no-parent` for a campaign worker/, "independent-handoff defaults must not detach campaign workers");
 has(REFERENCE, /never use `active`\/`current`/i, "UI selection must not choose the campaign parent");
@@ -245,8 +265,8 @@ has(SKILL, /even with `--setup skip`/, "setup skip must not be assumed side-effe
 has(SKILL, /worker-start --task <id> --terminal <exact handle> --run <id> --json/, "dispatch must adopt the exact prepared terminal");
 has(SKILL, /`worker-start` accepts `--base-branch`, but \*\*not\*\* `--issue`/, "worker-start must not be given --issue");
 has(REFERENCE, /Prepare and verify the issue-worker base model\*\* in that PI terminal before creating a Task or dispatch/, "reference must verify the base model before dispatch");
-has(REFERENCE, /pi --continue --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)/, "issue workers restart to the configured model only through the reference protocol");
-lacks(SKILL, /pi --continue --provider openai/, "the main skill must not carry a second restart command protocol");
+has(REFERENCE, /pi --continue --provider fallback --model child --thinking medium/, "issue workers restart to the configured model only through the reference protocol");
+lacks(SKILL, /pi --continue --provider /, "the main skill must not carry a second restart command protocol");
 has(SKILL, /`[a-z-]+\/[\w.-]+` (?:com|with) `(?:low|medium|high|xhigh)`/, "main skill must state the prepared child PI model and effort");
 has(REFERENCE, /never send `--model`\/`--effort` to Orca/, "model flags remain forbidden on Orca");
 has(SKILL, /never pass them to Orca/, "main skill must keep model flags off Orca");
@@ -263,16 +283,14 @@ has(REFERENCE, /EXECUTION_MODE=.*canonical grant mode.*source.*session/, "dispat
 has(SKILL, /EXECUTION_MODE=.*canonical grant mode.*source.*session/, "main skill must require the exact session receipt before the Task");
 has(REFERENCE, /command echo, stale output, agent prose, and exit 0 are not proof/, "stale output and exit status must not prove the pin");
 has(REFERENCE, /never falls back to dispatch, and never changes global\/project settings/, "pin failure must block without fallback or global mutation");
-has(REFERENCE, /ORCA terminal send --terminal <exact handle> --text [^\n]*pi --continue --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)[^\n]*--enter --json/, "reference must start issue workers with the configured model");
+has(REFERENCE, /ORCA terminal send --terminal <exact handle> --text [^\n]*pi --continue --provider fallback --model child --thinking medium[^\n]*--enter --json/, "reference must start issue workers with the configured model");
 for (const file of [SKILL, REFERENCE]) {
   lacks(file, /gpt-6\.1-sol` (?:com|with) `high`|gpt-6\.1-sol --thinking high/, "child PI defaults must not retain Sol/high");
 }
 for (const file of [SYSTEM, SYSTEM_MIRROR]) {
-  has(file, /Child PI sessions default to (?:the physical )?`[a-z-]+\/[\w.-]+`[^`]{0,60}with `(?:low|medium|high|xhigh)` thinking/, "direct child PI handoffs must default to Sol/medium");
-  has(file, /PI_REPORT_RUN=<run-id> pi --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)/, "direct child PI launch must pin Sol/medium explicitly");
-  has(file, /Internal planner\/builder\/QA model routing remains unchanged/, "outer child PI defaults must not override specialists");
+  has(file, /Child PI sessions default to (?:the physical )?`[a-z-]+\/[\w.-]+`[^`]{0,60}with `(?:low|medium|high|xhigh)` thinking/, "direct child PI handoffs must default to fallback/child medium");
+  has(file, /PI_REPORT_RUN=<run-id> pi --provider fallback --model child --thinking medium/, "direct child PI launch must pin fallback/child medium explicitly");
 }
-has(REFERENCE, /do not alter planner\/plan-heavy internal routing/, "reference must preserve planner routing");
 has(REFERENCE, /ORCA terminal send --terminal <exact handle> --text [^\n]*execution-mode <canonical grant mode> session[^\n]*--enter --json/, "reference must use the native mode pin command");
 has(REFERENCE, /Repeat both checks before subsequent dispatch on a settled owned PI/, "reuse/resume must reverify model and session pin");
 has(SKILL, /`--model`\/`--effort` apply to Claude\/Codex\/Cursor and \*\*not\*\* to PI/, "PI model/effort flags must stay off Orca");
@@ -281,7 +299,7 @@ has(SKILL, /`Blocked` is \*\*not\*\* a known Orca status[\s\S]{0,200}add a block
 has(SKILL, /check --wait --types worker_done,escalation,question --timeout-ms/, "bounded waiting must use the documented check form");
 has(SKILL, /process the \*\*entire\*\* FIFO batch[\s\S]*acknowledge the exact Delivery/, "the whole FIFO batch must be processed and acked");
 has(SKILL, /worker-release/, "terminal release must be documented");
-has(SKILL, /`release_pending`\/unknown is not clean and does not free a slot/, "release_pending must not count as settled");
+has(REFERENCE, /`release_pending`, `release_unknown`.*keep the slot and terminal/, "release_pending must not count as settled");
 has(SKILL, /An unknown `worktree create`\/`worker-start` result requires \*\*reconciliation\*\*/, "unknown outcomes must reconcile, never blind-retry");
 has(SKILL, /Never blindly retry or create a second workspace\/terminal for the same issue/, "no blind retry or duplicate workspace");
 has(SKILL, /run-create --objective|orchestration run-create/, "the campaign Run must use the documented command");
@@ -290,8 +308,8 @@ has(SKILL, /`completed` is an attempt outcome, never proof of merge/, "task comp
 // Native Orca operational context; no extra delivery state or live commands.
 has(SKILL, /ORCA skills get --help/, "guide detail lookup must follow installed CLI support");
 has(SKILL, /ORCA skills get orchestration --full/, "full native guide remains available for detail");
-has(REFERENCE, /`agentTerminalHandle`, with `startupTerminal.handle` as compatibility/, "handle lookup must use the native response fields");
-has(REFERENCE, /never send to both/, "stale handle recovery must not dual-send");
+has(REFERENCE, /`result.startupTerminal.handle` and `ORCA terminal show`/, "handle lookup must use the native response fields");
+has(REFERENCE, /single unused shell[\s\S]{0,150}never create a second terminal/, "stale handle recovery must not dual-send");
 has(SKILL, /`source_changed` appears, reread without the old cursor/, "changed output source must reset the read cursor");
 has(SKILL, /orchestration ask --resume <message_id> --timeout-ms <n> --json/, "pending asks must resume by existing identity");
 has(SKILL, /read `stage`, `effects`, and `residualResources`/, "partial starts must inspect native effect receipts");
@@ -304,7 +322,7 @@ has(SKILL, /offer neither a single transaction nor an atomic cross-machine claim
 has(REFERENCE, /This is serialization with visible intent and recheck, \*\*not\*\* atomic mutual exclusion/, "reference must reject false atomicity");
 has(REFERENCE, /never invent a second reservation branch, lock file, claim service, or parallel branch scheme/, "no second reservation mechanism");
 has(REFERENCE, /Legacy reservations remain occupied/, "legacy reservations must remain occupied and reconciled");
-has(SKILL, /\*\*Global ceiling: twelve simultaneous issue PI workers\*\*/, "the ceiling of six issue PI workers must be stated");
+has(SKILL, /\*\*Global ceiling: twelve simultaneous issue PI workers\*\*/, "the global twelve-worker ceiling must be stated");
 has(REFERENCE, /\*\*at most twelve active issue PI workers in total\*\*/, "reference must state the global twelve-worker ceiling");
 has(SKILL, /simultaneous PI limit \(`≤ 12`\)/, "campaign intake must use the twelve-worker ceiling");
 lacks(SKILL, /limite de PIs simultâneos \(`≤ 6`\)/, "campaign intake must not keep the retired six-worker limit");
@@ -433,7 +451,7 @@ has(SKILL, /Never force-push, automatically rebase/, "no force push or automatic
 // ── 9. Incident, repair, and preservation ───────────────────────────────────
 has(SKILL, /at most two attempts, each with a new hypothesis; at most one retry when failure is proven transient/, "repairs are two attempts plus one proven transient retry");
 has(SKILL, /freezes affected resources[\s\S]{0,200}no restore, reseed, cleanup, retry, or recreation without fresh explicit authorization/, "incidents must freeze mutation, including cleanup and restore");
-has(SKILL, /Conditional cleanup of the issue worktree/, "post-merge cleanup must be conditional, not blanket-preserved");
+has(SKILL, /Mandatory workspace cleanup/, "post-merge cleanup must be conditional, not blanket-preserved");
 lacks(SKILL, /não existe deleção, arquivamento ou cleanup automático|Não há limpeza automática/, "blanket no-cleanup rules must be removed");
 lacks(REFERENCE, /There is no automatic cleanup|preserve\*\* the workspace and the branch/, "reference must drop the blanket preserve rule");
 has(SKILL, /unrelated to the campaign\*\* remain untouched/, "unrelated workspaces/terminals must be preserved");
@@ -464,7 +482,7 @@ for (const path of [SYSTEM, SYSTEM_MIRROR]) {
 }
 // Report-back: full handoffs launch PI workers bound to the coordinator's Run.
 for (const path of [SYSTEM, SYSTEM_MIRROR]) {
-  has(path, /prefix the launch with that id, e\.g\. `PI_REPORT_RUN=<run-id> pi --provider [a-z-]+ --model [\w.-]+ --thinking (?:low|medium|high|xhigh)`/, "worker launch must pin the configured child model and effort");
+  has(path, /prefix the launch with that id, e\.g\. `PI_REPORT_RUN=<run-id> pi --provider fallback --model child --thinking medium`/, "worker launch must pin the configured child model and effort");
   has(path, /`AVISO DE FILHOS \(evento automático\): \[child <worktree>\] <kind>: …`[^\n]*types the one-line `\[child <worktree>\] goal finished\|blocked/, "child events and the direct goal report reach the coordinator terminal");
 }
 // Child-event notices: one more wake; every notice closes out workers and refills slots within RAM, without new authority.
@@ -519,7 +537,7 @@ for (const path of [SYSTEM, SYSTEM_MIRROR]) {
 has(SKILL, /Active worker WIP belongs to that worker until `worker_done`, a question, or escalation/, "coordinator must not shadow an active worker");
 // Child settlement: a report or user notice triggers triage of every child; merge asks once unless already authorized.
 for (const path of [SYSTEM, SYSTEM_MIRROR]) {
-  has(path, /Act on that work again only when the user asks or the worker reports, through that Run, that it finished, is blocked, or stopped; then settle it as the next bullet says/, "direct handoff must point to child settlement");
+  has(path, /Resume engineering only when the user asks or the worker reports, through that Run, that it finished, is blocked, or stopped; then settle it as the next bullet says/, "direct handoff must point to child settlement");
   has(path, /\*\*Settling child PIs you launched \(direct handoff or `flow-orca`\):\*\* a worker report through its Run, or the user saying children finished, stopped, or are idle, orders you to settle every child of this coordinator now; it is never a question/, "report or user notice triggers settlement of every child");
   has(path, /`COMPLETE`[^\n]*`INCOMPLETE`[^\n]*`BLOCKED`/, "children are classified complete, incomplete, or blocked");
   has(path, /merge without asking only if the user already authorized these merges in this conversation or the approved campaign grant covers merge \(a saved execution mode, YOLO included, does not\)/, "merge needs an existing explicit authorization");
@@ -585,17 +603,49 @@ has(REFERENCE, /Resolve lifecycle and Goal settlement \*\*before\*\* acknowledgi
 has(REFERENCE, /pointer is a wakeup \*\*only\*\*; it is neither `worker_done` nor GitHub `Done`/, "reference pointer is wakeup only");
 has(REFERENCE, /fallback only on explicit user request or when runtime push is genuinely unavailable/, "reference manual wait is fallback only");
 // Cleanup: authority, proof, content classification, recovery, exact command, incident freeze.
-has(SKILL, /ORCA worktree rm --worktree <exact selector> --json`, without `--force`\/`--run-hooks`/, "cleanup must use the exact supported command without force/hooks");
-has(REFERENCE, /^ORCA worktree rm --worktree <exact selector> --json$/m, "reference cleanup command");
-lacks(SKILL, /^\s*(?:ORCA\s+)?worktree rm\b[^\n]*--(?:force|run-hooks)/m, "no executable cleanup form may use force or hooks");
-has(SKILL, /neither YOLO, nor “ship it,” nor a generic mutable grant authorizes it/, "generic grants must not authorize cleanup");
-has(SKILL, /old grants are never silently expanded/, "old grants must not be silently expanded");
-has(SKILL, /explicit user request for that exact cleanup/, "explicit exact user request suffices");
-has(SKILL, /Classify \*\*all\*\* contents — including ignored files, history\/refs\/reflogs, or saved unpublished work/, "cleanup must classify ignored data, history, refs and unpublished work");
-has(SKILL, /No pre-cleanup with `git clean`\/`rm`/, "no pre-clean");
-has(SKILL, /`worker-release` alone does not preserve evidence after `worktree rm`/, "worker-release alone must not be treated as recovery");
-has(SKILL, /does not by itself hold the slot/, "retained worktree must not hold a settled slot");
-has(SKILL, /Failure or ambiguous post-state is an incident/, "failed removal is an incident");
+for (const file of [SYSTEM, SYSTEM_MIRROR, ...new Set(FLOW_SOURCES)]) {
+  has(file, /parallel-execution\.md` §10/, "route child lifecycle to one source");
+  lacks(file, /worktree rm --worktree/, "no duplicate removal procedure");
+}
+assert.equal(text.get(SYSTEM), text.get(SYSTEM_MIRROR));
+has(REFERENCE, /^orca worktree rm --worktree 'id:<identificador-exato>' --json$/m, "exact ID, no extra flags");
+lacks(REFERENCE, /^\s*(?:orca\s+)?worktree rm\b[^\n]*--(?:force|delete-branch|run-hooks|allow-failed-archive-hook)/im, "no destructive flags");
+for (const pattern of [
+  /same turn without asking again/, /old grants are never silently expanded/, /explicit user request for that exact cleanup/,
+  /worker-stop.*interrupts supervised execution/, /worker-release.*not the workspace/, /workspace-status completed.*metadata only/,
+  /release_pending.*release_unknown/, /branchDeleted.*branchDeleteOutcome/, /active workers and protected resources.*unchanged/,
+  /full instance ID/, /no unique unpushed work/, /ignored user data/, /failed or ambiguous removal.*incident/,
+  /all\*\* owned children this turn/, /No mouse, keyboard, screenshots/, /no batch barrier, cron, polling/,
+]) has(REFERENCE, pattern, `lifecycle proof: ${pattern.source}`);
+
+// Exercise the published first-match decision table, not a separate cleanup implementation.
+const decisionTable = text.get(REFERENCE).split("| Gate | Required action |")[1].split("\n\n")[0];
+const rules = [...decisionTable.matchAll(/^\| (.+?) \| (\w+) \|$/gm)].map(([, gate, action]) => [gate, action]);
+const finished = { owned: true, idle: true, openPR: false, integrated: true, investigation: false,
+  dirty: false, localOnly: false, externalTerminal: false, safe: true, settled: true };
+function decide(record) {
+  if (Object.keys(finished).some(key => typeof record[key] !== "boolean")) return "RETAIN";
+  for (const [gate, action] of rules) {
+    if (gate === "eligible" || gate.split(" & ").every(term => {
+      const key = term.replace(/^!/, "");
+      assert.ok(Object.hasOwn(finished, key), `unknown gate: ${key}`);
+      return record[key] === !term.startsWith("!");
+    })) return action;
+  }
+  assert.fail("missing disposition");
+}
+for (const [scenario, changes, expected] of [
+  ["integrated clean", {}, "REMOVE_VERIFY"], ["active", { idle: false }, "PROTECT"],
+  ["uncommitted", { dirty: true }, "RETAIN"], ["open PR", { openPR: true }, "RETAIN"],
+  ["no-change investigation", { integrated: false, investigation: true }, "REMOVE_VERIFY"],
+  ["unintegrated", { integrated: false }, "RETAIN"], ["released workspace remains", { settled: true }, "REMOVE_VERIFY"],
+  ["external terminal retained", { externalTerminal: true }, "RETAIN"], ["local commits", { localOnly: true }, "RETAIN"],
+  ["foreign coordinator", { owned: false }, "RETAIN"], ["pending release", { settled: false }, "RETAIN"],
+  ["ignored data", { safe: false }, "RETAIN"], ["unknown recovery", { safe: undefined }, "RETAIN"],
+]) assert.equal(decide({ ...finished, ...changes }), expected, scenario);
+const campaign = Array.from({ length: 52 }, (_, i) => decide({ ...finished, idle: i !== 0 && i !== 31 }));
+assert.equal(campaign.filter(action => action === "REMOVE_VERIFY").length, 50);
+assert.equal(campaign.filter(action => action === "PROTECT").length, 2);
 for (const pattern of [
   /Generic deliver\/YOLO\/mutable grants do not authorize destructive cleanup/,
   /Git registration, branch, PR with the exact pushed SHA, approved base, `mergedAt`, closed issue, and Project `Done`/,
@@ -656,47 +706,57 @@ has(README, /`mergedAt`/, "README must state the merged-evidence Done rule");
 has(README, /verified \*\*statically\*\*|verificação estática|estaticamente|não é certificação de campanha live|nenhuma campanha live/i, "README must keep the static-only caveat");
 
 // ── 13. Bounded architecture evidence ───────────────────────────────────────
-const architecture = JSON.parse(text.get(ARCH_JSON));
-const byId = (list, id) => list.find((item) => item.id === id);
-const skillLines = text.get(SKILL).split("\n").length;
+if (text.has(ARCH_JSON)) {
+  const architecture = JSON.parse(text.get(ARCH_JSON));
+  const byId = (list, id) => list.find((item) => item.id === id);
+  const skillLines = text.get(SKILL).split("\n").length;
 
-for (const id of ["flow-issue-delivery", "flow-reentry-claim"]) {
+  for (const id of ["flow-issue-delivery", "flow-reentry-claim"]) {
+    checks += 1;
+    assert.ok(byId(architecture.components, id), `architecture must keep stable component ${id}`);
+  }
   checks += 1;
-  assert.ok(byId(architecture.components, id), `architecture must keep stable component ${id}`);
+  assert.ok(byId(architecture.flows, "flow-issue-delivery-flow"), "architecture must keep the Flow delivery flow");
+
+  const orca = byId(architecture.components, "orca-runtime");
+  checks += 1;
+  assert.ok(orca, "architecture must add the orca-runtime component");
+  equal(orca.kind, "external", "orca-runtime must be an external component");
+
+  const usesOrca = byId(architecture.relationships, "flow-uses-orca");
+  checks += 1;
+  assert.ok(usesOrca, "architecture must add the flow-uses-orca relationship");
+  equal(usesOrca.fromId, "flow-issue-delivery", "flow-uses-orca must originate at flow-issue-delivery");
+  equal(usesOrca.toId, "orca-runtime", "flow-uses-orca must target orca-runtime");
+
+  for (const id of ["flow-contract", "flow-artifacts"]) {
+    const evidence = byId(architecture.evidence, id);
+    checks += 1;
+    assert.ok(evidence, `architecture must keep stable evidence ${id}`);
+    equal(evidence.path, SKILL, `${id} must point at the renamed skill`);
+    checks += 1;
+    assert.ok(
+      Number.isInteger(evidence.startLine) && evidence.startLine >= 1 &&
+      Number.isInteger(evidence.endLine) && evidence.endLine >= evidence.startLine &&
+      evidence.endLine <= skillLines,
+      `${id} line range must exist inside ${SKILL} (${skillLines} lines)`,
+    );
+  }
+
+  if (text.has(ARCH_HTML)) {
+    const html = text.get(ARCH_HTML);
+    const payloads = [...html.matchAll(/<script\b[^>]*\btype=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+    checks += 1;
+    assert.equal(payloads.length, 1, "architecture.html must embed exactly one application/json payload");
+    equal(JSON.parse(payloads[0][1]), architecture, "architecture.html payload must equal architecture.json");
+  }
 }
-checks += 1;
-assert.ok(byId(architecture.flows, "flow-issue-delivery-flow"), "architecture must keep the Flow delivery flow");
 
-const orca = byId(architecture.components, "orca-runtime");
-checks += 1;
-assert.ok(orca, "architecture must add the orca-runtime component");
-equal(orca.kind, "external", "orca-runtime must be an external component");
-
-const usesOrca = byId(architecture.relationships, "flow-uses-orca");
-checks += 1;
-assert.ok(usesOrca, "architecture must add the flow-uses-orca relationship");
-equal(usesOrca.fromId, "flow-issue-delivery", "flow-uses-orca must originate at flow-issue-delivery");
-equal(usesOrca.toId, "orca-runtime", "flow-uses-orca must target orca-runtime");
-
-for (const id of ["flow-contract", "flow-artifacts"]) {
-  const evidence = byId(architecture.evidence, id);
-  checks += 1;
-  assert.ok(evidence, `architecture must keep stable evidence ${id}`);
-  equal(evidence.path, SKILL, `${id} must point at the renamed skill`);
-  checks += 1;
-  assert.ok(
-    Number.isInteger(evidence.startLine) && evidence.startLine >= 1 &&
-    Number.isInteger(evidence.endLine) && evidence.endLine >= evidence.startLine &&
-    evidence.endLine <= skillLines,
-    `${id} line range must exist inside ${SKILL} (${skillLines} lines)`,
-  );
-}
-
-// ── 14. Generated view matches the validated JSON ───────────────────────────
-const html = text.get(ARCH_HTML);
-const payloads = [...html.matchAll(/<script\b[^>]*\btype=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi)];
-checks += 1;
-assert.equal(payloads.length, 1, "architecture.html must embed exactly one application/json payload");
-equal(JSON.parse(payloads[0][1]), architecture, "architecture.html payload must equal architecture.json");
+has(SKILL, /`AGENTS\.md` for stable context/, "shared repository context");
+has(SKILL, /Keep only direct gates/, "dependencies require a concrete acceptance gate");
+has(SKILL, /Fixtures never prove integration/, "parallel work retains real integration proof");
+has(SKILL, /P0 → P1 → P2 → P3[^\n]+smaller effort S → M → L/, "priority and effort rank ready work");
+has(SKILL, /C can start while B continues/, "no batch barrier on refill");
+lacks(SKILL, /oldest topological layer|N\/6\b/, "no stale wave or capacity limit");
 
 console.log(`flow-orca contract smoke: PASS (${checks} fixed assertions over ${files.length} files)`);

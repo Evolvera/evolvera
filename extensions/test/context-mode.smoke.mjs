@@ -19,7 +19,7 @@ assert.equal(isHighContextDispatchModel(virtual, { provider: "openai", modelId: 
 const rewritten = { ...terra, contextWindow: 300_000 };
 assert.equal(applyContextMode(rewritten, "high"), true);
 assert.equal(rewritten.contextWindow, 800_000);
-for (const [provider, id] of [["refuseless", "deepseek-v4.1-flash-fast"], ["anthropic", "claude-haiku-5-5"]]) {
+for (const [provider, id] of [["refuseless", "deepseek-v4.1-flash-1214"], ["anthropic", "claude-haiku-5-5"]]) {
   const model = routed(provider, id);
   assert.equal(isHighContextDispatchModel(virtual, { provider, modelId: id }), false, `${provider}/${id} is not high-context eligible`);
 }

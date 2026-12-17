@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: git-research
 description: Helper skill for cloning git repositories temporarily for research, with automatic cleanup.
 ---

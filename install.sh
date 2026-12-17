@@ -131,13 +131,14 @@ fi
 fi
 
 if [ "$same_root" = false ]; then
+node "$SCRIPT_DIR/scripts/retire-managed-entrypoints.mjs" "$SCRIPT_DIR" "$PI_DIR"
 # ── Agents ────────────────────────────────────
 cp "$SCRIPT_DIR"/agents/*.md "$PI_DIR/agents/" 2>/dev/null
 info "$(ls "$SCRIPT_DIR"/agents/*.md 2>/dev/null | wc -l | tr -d ' ') agentes"
 
 # ── Skills ────────────────────────────────────
 for skill_dir in "$SCRIPT_DIR"/skills/*/; do
-    [ -d "$skill_dir" ] || continue
+    [ -f "${skill_dir}SKILL.md" ] || continue
     name="$(basename "$skill_dir")"
     mkdir -p "$PI_DIR/skills/$name"
     cp -r "$skill_dir"* "$PI_DIR/skills/$name/"
@@ -152,9 +153,6 @@ rm -f "$PI_DIR/extensions/goal-mode.ts"
 rm -f "$PI_DIR/extensions/delivery-closure.ts" "$PI_DIR/extensions/continuation-reviewer.ts" "$PI_DIR/continuation-reviewer.json"
 # anthropic-context-limit became context-mode (same default 450K cap plus /context-mode high).
 rm -f "$PI_DIR/extensions/anthropic-context-limit.ts" "$PI_DIR/extensions/qwen-context-limit.ts"
-
-# Remove retired agents so updates do not leave stale routes.
-rm -f "$PI_DIR"/agents/{planner-heavy,builder-ultra,builder-light-design,scout-highspeed,deep-research-finalizer,deep-search-master}.md
 
 if ls "$SCRIPT_DIR"/extensions/*.ts &>/dev/null; then
     cp "$SCRIPT_DIR"/extensions/*.ts "$PI_DIR/extensions/"
