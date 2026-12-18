@@ -15,9 +15,21 @@ import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, r
 import { requestSecret } from "./secret-input.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
 import { createGatewayInferenceLedger, type GatewayInferenceLedger, type GatewayInferenceLimits } from "./inference.js";
-import { gatewayDelegationAncestors } from "./delegation.js";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import {
+  GATEWAY_DELEGATION_ENV,
+  clearGatewaySessionPolicy,
+  gatewayProfileReferenceGeneration,
+  gatewayPolicyActive,
+  isValidDelegationToken,
+  issueDelegationGrant,
+  readDelegationGrant,
+  readGatewaySessionPolicy,
+  registerDelegationBroker,
+  revokeDelegationGrantsForParent,
+  unregisterDelegationBroker,
+  writeGatewaySessionPolicy,
+  type GatewayDelegationBrokerEntry,
+} from "./delegation.js";
 
 interface ProfileReference {
   origin: string;
@@ -46,6 +58,10 @@ interface SessionState {
   parentSessionFile?: string;
   parentSessionId?: string;
   delegated?: boolean;
+  delegationToken?: string;
+  delegationError?: string;
+  delegationWatch?: ReturnType<typeof setInterval>;
+  brokerEntry?: GatewayDelegationBrokerEntry;
   notify?: (message: string, type?: "info" | "warning" | "error") => void;
   pendingRefresh?: Promise<void>;
   catalogError?: GatewayError;
@@ -73,6 +89,8 @@ export interface GatewayDependencies {
 
 const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
 const SHARED_PROVIDER_SYMBOL = Symbol.for("pi.gateway.runtimeProvider");
+const DELEGATION_WATCH_MS = 100;
+const DELEGATION_INVALID_MESSAGE = "Gateway delegation for this session is no longer valid; request a new delegation or run /gateway login.";
 
 function parseGatewayOriginValue(value: string, allowLoopback: boolean): string {
   try {
@@ -128,6 +146,7 @@ function invalidateRequests(state: SessionState): void {
 }
 
 function clearSession(state: SessionState): void {
+  stopDelegationWatch(state);
   delete state.credential;
   delete state.reference;
   delete state.origin;
@@ -136,6 +155,26 @@ function clearSession(state: SessionState): void {
   delete state.providers;
   delete state.ephemeral;
   delete state.parentSessionFile;
+  delete state.parentSessionId;
+  delete state.delegated;
+  delete state.delegationToken;
+  delete state.delegationError;
+}
+
+function stopDelegationWatch(state: SessionState): void {
+  if (!state.delegationWatch) return;
+  clearInterval(state.delegationWatch);
+  state.delegationWatch = undefined;
+}
+
+function clearDelegatedCredential(state: SessionState): void {
+  delete state.credential;
+  delete state.reference;
+  delete state.origin;
+  delete state.account;
+  delete state.profile;
+  delete state.providers;
+  delete state.ephemeral;
   delete state.parentSessionId;
   delete state.delegated;
 }
@@ -165,22 +204,6 @@ function runtimeProviderSlots(): WeakMap<object, SharedProviderSlot> {
   return slots;
 }
 
-function expandHome(value: string): string {
-  const home = homedir();
-  if (value === "~") return home;
-  if (value.startsWith("~/")) return join(home, value.slice(2));
-  return value;
-}
-
-function gatewaySessionsRoots(): readonly string[] {
-  const configured = process.env.PI_CODING_AGENT_DIR?.trim();
-  const agentDir = configured ? expandHome(configured) : join(homedir(), ".pi", "agent");
-  const roots = [join(agentDir, "sessions")];
-  const sessionDir = process.env.PI_CODING_AGENT_SESSION_DIR?.trim();
-  if (sessionDir) roots.push(expandHome(sessionDir));
-  return roots;
-}
-
 function reportError(ctx: CommandContext, error: unknown): void {
   const message = error instanceof GatewayError ? `${error.message} [${error.code}]`
     : error instanceof Error ? error.message
@@ -188,53 +211,94 @@ function reportError(ctx: CommandContext, error: unknown): void {
   ctx.ui.notify(message, "error");
 }
 
-async function delegatedProfile(state: SessionState, vault: GatewayVault): Promise<{ reference: ProfileReference; parentSessionId: string; credential: string } | undefined> {
-  if (!state.parentSessionFile) return undefined;
-  for (const ancestor of gatewayDelegationAncestors(state.parentSessionFile, gatewaySessionsRoots())) {
-    const reference = parseProfileReference(await vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(ancestor.sessionId)));
-    if (!reference) continue;
-    const credential = await vault.read(CREDENTIAL_SERVICE, `credential:${reference.account}`);
-    if (!credential) return undefined;
-    return { reference, parentSessionId: ancestor.sessionId, credential };
+function startDelegationWatch(state: SessionState): void {
+  if (state.delegationWatch || !state.delegationToken) return;
+  const timer = setInterval(() => {
+    if (!state.delegationToken) {
+      stopDelegationWatch(state);
+      return;
+    }
+    const grant = readDelegationGrant(state.delegationToken);
+    if (grant && grant.revokedAt === null) return;
+    stopDelegationWatch(state);
+    state.delegationError = DELEGATION_INVALID_MESSAGE;
+    clearDelegatedCredential(state);
+    invalidateRequests(state);
+    state.notify?.("Gateway delegation is no longer valid; delegated access stopped.", "error");
+  }, DELEGATION_WATCH_MS);
+  timer.unref?.();
+  state.delegationWatch = timer;
+}
+
+async function validatedDelegationProfile(state: SessionState, vault: GatewayVault): Promise<GatewayCatalogProfile | undefined> {
+  const token = state.delegationToken;
+  if (!token) return undefined;
+  const invalid = (): undefined => {
+    state.delegationError = DELEGATION_INVALID_MESSAGE;
+    clearDelegatedCredential(state);
+    return undefined;
+  };
+  const grant = readDelegationGrant(token);
+  if (!grant || grant.revokedAt !== null) return invalid();
+  let rawParent: string | undefined;
+  try {
+    rawParent = await vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(grant.parentSessionId));
+  } catch {
+    return invalid();
   }
-  return undefined;
+  const parentReference = parseProfileReference(rawParent);
+  if (!rawParent || !parentReference) return invalid();
+  if (parentReference.origin !== grant.reference.origin || parentReference.account !== grant.reference.account) return invalid();
+  if (gatewayProfileReferenceGeneration(rawParent) !== grant.parentGeneration) return invalid();
+  const credential = await vault.read(CREDENTIAL_SERVICE, `credential:${grant.reference.account}`);
+  if (!credential) return invalid();
+  state.credential = credential;
+  state.reference = { origin: grant.reference.origin, account: grant.reference.account };
+  state.origin = grant.reference.origin;
+  state.account = grant.reference.account;
+  state.ephemeral = false;
+  state.parentSessionId = grant.parentSessionId;
+  state.delegated = true;
+  state.delegationError = undefined;
+  writeGatewaySessionPolicy(state.sessionId);
+  startDelegationWatch(state);
+  return { origin: grant.reference.origin, account: grant.reference.account, credential };
 }
 
 async function restoreProfile(state: SessionState, vault: GatewayVault): Promise<boolean> {
+  if (state.delegationToken) {
+    return (await validatedDelegationProfile(state, vault)) !== undefined;
+  }
   if (state.credential && (state.reference || state.ephemeral && state.origin)) return true;
   const reference = parseProfileReference(await vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId)));
-  if (reference) {
-    const credential = await vault.read(CREDENTIAL_SERVICE, `credential:${reference.account}`);
-    if (!credential) return false;
-    state.credential = credential;
-    state.reference = reference;
-    state.account = reference.account;
-    state.origin = reference.origin;
-    state.ephemeral = false;
-    return true;
-  }
-  const delegated = await delegatedProfile(state, vault);
-  if (!delegated) return false;
-  state.credential = delegated.credential;
-  state.reference = delegated.reference;
-  state.account = delegated.reference.account;
-  state.origin = delegated.reference.origin;
+  if (!reference) return false;
+  const credential = await vault.read(CREDENTIAL_SERVICE, `credential:${reference.account}`);
+  if (!credential) return false;
+  state.credential = credential;
+  state.reference = reference;
+  state.account = reference.account;
+  state.origin = reference.origin;
   state.ephemeral = false;
-  state.parentSessionId = delegated.parentSessionId;
-  state.delegated = true;
+  writeGatewaySessionPolicy(state.sessionId);
   return true;
 }
 
 async function clearStoredProfile(state: SessionState, vault: GatewayVault): Promise<void> {
+  const sessionId = state.sessionId;
   const reference = state.reference;
   const ephemeral = state.ephemeral;
   const delegated = state.delegated === true;
   invalidateRequests(state);
   clearSession(state);
-  if (ephemeral || delegated || !reference) return;
+  if (delegated) {
+    state.delegationError = DELEGATION_INVALID_MESSAGE;
+    return;
+  }
+  revokeDelegationGrantsForParent(sessionId);
+  if (ephemeral || !reference) return;
   let failure: unknown;
   try {
-    await vault.remove(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId));
+    await vault.remove(CREDENTIAL_SERVICE, gatewayProfileAccount(sessionId));
   } catch (error) {
     failure = error;
   }
@@ -285,7 +349,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
 
     async function activeProfileFor(state: SessionState): Promise<GatewayCatalogProfile | undefined> {
       try {
-        if (!state.credential) {
+        if (state.delegationToken || !state.credential) {
           if (!(await restoreProfile(state, dependencies.vault))) return undefined;
         }
       } catch {
@@ -407,6 +471,45 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       }
     }
 
+    async function issueDelegationForState(state: SessionState): Promise<{ token: string } | undefined> {
+      if (state.delegated || state.delegationToken || !state.credential) return undefined;
+      let raw: string | undefined;
+      try {
+        raw = await dependencies.vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId));
+      } catch {
+        return undefined;
+      }
+      const reference = parseProfileReference(raw);
+      if (!raw || !reference) return undefined;
+      const origin = state.reference?.origin ?? state.origin;
+      const account = state.reference?.account ?? state.account;
+      if (origin !== reference.origin || account !== reference.account) return undefined;
+      let storedCredential: string | undefined;
+      try {
+        storedCredential = await dependencies.vault.read(CREDENTIAL_SERVICE, `credential:${reference.account}`);
+      } catch {
+        return undefined;
+      }
+      if (!storedCredential || storedCredential !== state.credential) return undefined;
+      try {
+        const issued = issueDelegationGrant({
+          parentSessionId: state.sessionId,
+          reference,
+          parentGeneration: gatewayProfileReferenceGeneration(raw),
+        });
+        return { token: issued.token };
+      } catch {
+        return undefined;
+      }
+    }
+
+    function inheritGatewayPolicy(state: SessionState): void {
+      if (readGatewaySessionPolicy(state.sessionId)) return;
+      if (!state.parentSessionFile) return;
+      if (!gatewayPolicyActive(undefined, state.parentSessionFile)) return;
+      writeGatewaySessionPolicy(state.sessionId);
+    }
+
     function sessionInitialState(ctx: CommandContext): SessionState {
       const state: SessionState = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
       let header: { parentSession?: unknown } | null | undefined;
@@ -416,6 +519,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         header = undefined;
       }
       if (typeof header?.parentSession === "string" && header.parentSession) state.parentSessionFile = header.parentSession;
+      const token = process.env[GATEWAY_DELEGATION_ENV];
+      if (isValidDelegationToken(token)) state.delegationToken = token;
       return state;
     }
 
@@ -427,6 +532,10 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       state.notify = (message, type) => ctx.ui.notify(message, type);
       session = state;
       shareRuntimeProvider(ctx);
+      inheritGatewayPolicy(state);
+      const brokerEntry: GatewayDelegationBrokerEntry = { issue: () => issueDelegationForState(state) };
+      state.brokerEntry = brokerEntry;
+      registerDelegationBroker(state.sessionId, brokerEntry);
       if (ctx.modelRegistry?.refresh) {
         state.pendingRefresh = (async () => {
           try {
@@ -437,18 +546,15 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             // Resume refresh failures surface on the next explicit command.
           }
         })();
-        if (state.parentSessionFile) return state.pendingRefresh;
+        if (state.delegationToken) return state.pendingRefresh;
       }
     });
 
     pi.on("session_shutdown", () => {
       const state = session;
       state?.controller.abort();
-      if (state?.delegated) {
-        state.controller = new AbortController();
-        state.notify = () => undefined;
-        return;
-      }
+      stopDelegationWatch(state);
+      if (state?.brokerEntry) unregisterDelegationBroker(state.sessionId, state.brokerEntry);
       if (boundRuntime) {
         const slots = runtimeProviderSlots();
         if (slots.get(boundRuntime)?.provider === provider) slots.delete(boundRuntime);
@@ -468,6 +574,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       clientFor: clientForProfile,
       onUnauthorized: handleCatalogUnauthorized,
       onForbidden: handleCatalogForbidden,
+      authenticationError: () => session?.delegationError,
       inference: {
         ledger: inferenceLedger,
         session: () => session
@@ -578,6 +685,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
                 }
               }
             }
+            revokeDelegationGrantsForParent(state.sessionId);
+            writeGatewaySessionPolicy(state.sessionId);
             ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)}.`, "info");
             if (ctx.modelRegistry?.refresh) {
               try {
@@ -598,6 +707,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             const previousOrigin = state.reference?.origin ?? state.origin;
             catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
             await clearStoredProfile(state, dependencies.vault);
+            clearGatewaySessionPolicy(state.sessionId);
             await clearCatalogFromRegistry(ctx, state);
             ctx.ui.notify("Gateway disconnected from this PI session; the device credential was not revoked.", "info");
           } catch (error) {

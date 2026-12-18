@@ -89,6 +89,7 @@ export interface GatewayInferenceHosts {
   isProfileActive(profile: GatewayCatalogProfile): boolean;
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   onForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
+  authenticationError?(): string | undefined;
   readonly inference: GatewayInferenceHost;
 }
 
@@ -536,7 +537,13 @@ export function createGatewayInferenceStream(
       profile = undefined;
     }
     if (!profile) {
-      failLocal("authentication", "Gateway has no active profile; run /gateway login.", "reauthenticate");
+      let reason = "Gateway has no active profile; run /gateway login.";
+      try {
+        reason = hosts.authenticationError?.() ?? reason;
+      } catch {
+        // The default message stays when the host cannot describe the denial.
+      }
+      failLocal("authentication", reason, "reauthenticate");
       return;
     }
     if (typeof model.baseUrl === "string" && model.baseUrl !== profile.origin) {
