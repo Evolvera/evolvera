@@ -57,5 +57,7 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
   // Test-only override: the synthetic HTTPS simulator listens on loopback
   // 127.0.0.1. The production entry point never enables allowLoopback.
   const vault = process.env.PI_GATEWAY_TEST_VAULT_KIND === "native" ? new NativeGatewayVault() : new TestFileVault();
-  createGatewayExtension({ vault, allowLoopback: true })(pi);
+  const timeoutMs = Number(process.env.PI_GATEWAY_TEST_INFERENCE_TIMEOUT_MS);
+  const inference = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : undefined;
+  createGatewayExtension({ vault, allowLoopback: true, ...(inference ? { inference } : {}) })(pi);
 }

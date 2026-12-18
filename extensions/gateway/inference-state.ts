@@ -41,12 +41,13 @@ export interface GatewayInferenceUsageInfo {
 
 export interface GatewayInferenceRecoveryInfo {
   readonly retryable: boolean;
+  readonly automatic: boolean;
   readonly decision: GatewayInferenceRecoveryDecision;
   readonly reason: string;
 }
 
 export type GatewayInferenceRecoveryDecision =
-  | "safe-retry"
+  | "manual-retry"
   | "no-retry"
   | "reauthenticate"
   | "review-access"
@@ -60,6 +61,7 @@ export interface GatewayInferenceDiagnostic {
   readonly status?: number;
   readonly requestId?: string;
   readonly logicalId?: string;
+  readonly cursor?: string;
   readonly idempotencyKey?: string;
   readonly nativeCode?: string;
   readonly nativeMessage?: string;
@@ -72,6 +74,7 @@ export interface GatewayInferenceDiagnostic {
 
 export interface GatewayInferenceRecord {
   readonly id: string;
+  readonly stepId: string;
   readonly requestId: string;
   readonly logicalId?: string;
   readonly idempotencyKey: string;
@@ -102,6 +105,7 @@ export interface GatewayInferenceRegisterInput {
 export interface GatewayInferencePatch {
   readonly requestId?: string;
   readonly logicalId?: string;
+  readonly cursor?: string;
   readonly idempotencyKey?: string;
   readonly cursor?: string;
   readonly responseId?: string;
@@ -139,6 +143,7 @@ export class GatewayInferenceLedger {
     const now = Date.now();
     const record: GatewayInferenceRecord = {
       id: input.id,
+      stepId: input.id,
       requestId: input.requestId,
       idempotencyKey: input.idempotencyKey ?? "",
       route: { ...input.route },

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { cleanEnvironment, establishIsolation, networkGuardEnvironment, sandboxRoot } from "./lib/isolated-test.mjs";
 import { createSdkJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
 import { assertGatewaySettingsUnchanged, createTestCertificate, markGatewaySettingsSnapshot, seedSyntheticSession, startSimulatorOrigin } from "./lib/gateway-harness.mjs";
@@ -13,6 +14,8 @@ const ptyDriverPath = path.join(repoRoot, "extensions/test/lib/pty-session.py");
 const vaultExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway-test-vault-extension.ts");
 const piCliPath = path.join(resolvePiSdkRoot(import.meta.url), "dist/bundle/cli.js");
 const jiti = await createSdkJiti(import.meta.url);
+const retryModule = await import(pathToFileURL(path.join(resolvePiSdkRoot(import.meta.url), "node_modules/@earendil-works/pi-ai/dist/utils/retry.js")).href);
+const isRetryableAssistantError = retryModule.isRetryableAssistantError;
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
 
@@ -48,7 +51,7 @@ const origin = originServer.origin;
 const vaultFile = path.join(sandbox, "test-vault.json");
 const agentDir = path.join(sandbox, "agent");
 const account = gatewayCredentialAccount(origin, IDENTITY_A);
-const SESSIONS = ["inf-session-stream", "inf-session-tool", "inf-session-errors", "inf-session-cache", "inf-session-local", "inf-tui-session"];
+const SESSIONS = ["inf-session-stream", "inf-session-tool", "inf-session-errors", "inf-session-cache", "inf-session-local", "inf-session-retry", "inf-tui-session"];
 for (const session of SESSIONS) seedSyntheticSession(sandbox, session, "Seed conversation message.");
 function seedVault(sessionIds) {
   const service = {};
@@ -88,6 +91,7 @@ function piEnv(overrides = {}) {
     PI_GATEWAY_URL: origin,
     NODE_EXTRA_CA_CERTS: certificate.certPath,
     PI_GATEWAY_TEST_VAULT_FILE: vaultFile,
+    PI_GATEWAY_TEST_INFERENCE_TIMEOUT_MS: "500",
     ...guard.env,
     ...overrides,
   };
@@ -711,6 +715,110 @@ console.log("gateway inference real PI: local rejection sends no inference reque
     assert.equal(simulator.inferenceRequests().length - mark, 0, "local rejection reached the inference origin");
     await rpc.close();
     console.log("  real PI local rejection ok");
+  } catch (error) {
+    originServer.clearIntercept();
+    await rpc.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway inference real PI: transient Gateway failures never trigger PI auto-retry");
+{
+  const rpc = createRpcSession({ sessionId: "inf-session-retry", env: piEnv(), label: "inference-rpc-retry" });
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    const originInferenceCount = () => originServer.requests.filter((record) => record.url.startsWith("/v1/inference/")).length;
+    const scenarios = [
+      {
+        name: "rate limit",
+        message: "retry rate limit",
+        code: "rate_limited",
+        decision: "manual-retry",
+        response: () => Response.json({ error: { code: "rate_limited", message: "Too many requests for this device.", retryable: true } }, { status: 429, headers: { "retry-after": "2", "x-request-id": "gw-rate" } }),
+        expectMessage: [/rate_limited/, /HTTP 429/, /Retry after 2/, /No automatic retry/],
+      },
+      {
+        name: "unavailable",
+        message: "retry unavailable",
+        code: "unavailable",
+        decision: "manual-retry",
+        response: () => Response.json({ error: { code: "unavailable", message: "Synthetic transient outage.", retryable: true } }, { status: 503, headers: { "x-request-id": "gw-unavail" } }),
+        expectMessage: [/HTTP 503/, /unavailable/, /No automatic retry/],
+      },
+      {
+        name: "5xx server",
+        message: "retry server",
+        code: "http_error",
+        decision: "inspect-by-idempotency-key",
+        response: () => Response.json({ error: { code: "upstream_failure", message: "Synthetic upstream failed.", retryable: false } }, { status: 500, headers: { "x-request-id": "gw-500" } }),
+        expectMessage: [/HTTP 500/, /no automatic retry/, /Billing may already be recorded/],
+      },
+      {
+        name: "timeout",
+        message: "retry timeout",
+        code: "timeout",
+        decision: "inspect-by-idempotency-key",
+        response: () => new Promise((resolve) => setTimeout(() => resolve(Response.json({ result: "late" })), 1200)),
+        expectMessage: [/timeout/, /Billing may already be recorded/],
+      },
+    ];
+    for (const scenario of scenarios) {
+      simulator.setInference(scenario.response);
+      const before = originInferenceCount();
+      const recordsBefore = rpc.records.length;
+      const promptResponse = await rpc.request({ type: "prompt", message: scenario.message });
+      assert.equal(promptResponse.success, true, `${scenario.name}: prompt rejected: ${redact(JSON.stringify(promptResponse))}`);
+      await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: recordsBefore, timeoutMs: 25_000, label: scenario.name });
+      const slice = rpc.records.slice(recordsBefore);
+      const ends = slice.filter((record) => record.type === "message_end" && record.message?.role === "assistant").map((record) => record.message);
+      assert.equal(ends.length, 1, `${scenario.name}: expected one terminal assistant message`);
+      assert.equal(slice.filter((record) => record.type === "auto_retry_start").length, 0, `${scenario.name}: PI auto-retried`);
+      const message = ends[0];
+      assert.equal(message.stopReason, "error", `${scenario.name}: stop=${message.stopReason} content=${JSON.stringify(message.content).slice(0, 200)} err=${message.errorMessage}`);
+      for (const pattern of scenario.expectMessage) assert.match(message.errorMessage, pattern, `${scenario.name}: ${message.errorMessage}`);
+      assert.equal(isRetryableAssistantError(message), false, `${scenario.name}: PI classifier accepted a retry`);
+      assert.equal(originInferenceCount() - before, 1, `${scenario.name}: expected exactly one origin request`);
+      const diagnostic = (message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
+      assert.equal(diagnostic.phase, "pre-stream");
+      assert.equal(diagnostic.code, scenario.code);
+      assert.equal(diagnostic.recovery.decision, scenario.decision);
+      assert.equal(diagnostic.recovery.retryable, false);
+      assert.equal(diagnostic.recovery.automatic, false);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      assert.equal(originInferenceCount() - before, 1, `${scenario.name}: retried after the PI backoff window`);
+      const lateEnds = rpc.records.slice(recordsBefore).filter((record) => record.type === "message_end" && record.message?.role === "assistant");
+      assert.equal(lateEnds.length, 1, `${scenario.name}: produced a second terminal message`);
+    }
+    originServer.setIntercept((record) => record.url.startsWith("/v1/inference/") ? { destroy: true } : undefined);
+    simulator.setInference(() => sseResponse(responsesSseText("unreachable")));
+    const beforeNetwork = originInferenceCount();
+    const recordsBeforeNetwork = rpc.records.length;
+    const networkPrompt = await rpc.request({ type: "prompt", message: "retry network" });
+    assert.equal(networkPrompt.success, true);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: recordsBeforeNetwork, timeoutMs: 25_000, label: "network failure" });
+    originServer.clearIntercept();
+    const networkSlice = rpc.records.slice(recordsBeforeNetwork);
+    const networkEnds = networkSlice.filter((record) => record.type === "message_end" && record.message?.role === "assistant").map((record) => record.message);
+    assert.equal(networkEnds.length, 1, "network failure: expected one terminal assistant message");
+    const networkMessage = networkEnds[0];
+    assert.equal(networkMessage.stopReason, "error");
+    assert.match(networkMessage.errorMessage, /network/);
+    assert.match(networkMessage.errorMessage, /Billing may already be recorded/);
+    assert.equal(isRetryableAssistantError(networkMessage), false, "network failure was classified as retryable by PI");
+    assert.equal(networkSlice.filter((record) => record.type === "auto_retry_start").length, 0, "network failure triggered PI auto-retry");
+    const networkDiagnostic = (networkMessage.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
+    assert.equal(networkDiagnostic.phase, "pre-stream");
+    assert.equal(networkDiagnostic.code, "network");
+    assert.equal(networkDiagnostic.recovery.decision, "inspect-by-idempotency-key");
+    assert.equal(networkDiagnostic.recovery.retryable, false);
+    assert.equal(networkDiagnostic.recovery.automatic, false);
+    assert.equal(originInferenceCount() - beforeNetwork, 1, "network failure: expected exactly one origin request");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(originInferenceCount() - beforeNetwork, 1, "network failure retried after the PI backoff window");
+    assert.equal(rpc.records.slice(recordsBeforeNetwork).filter((record) => record.type === "message_end" && record.message?.role === "assistant").length, 1);
+    await rpc.close();
+    console.log("  real PI transient failures do not trigger auto-retry ok");
   } catch (error) {
     originServer.clearIntercept();
     await rpc.close().catch(() => undefined);

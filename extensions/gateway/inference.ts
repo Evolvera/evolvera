@@ -189,15 +189,16 @@ function failureContext(attempt: InferenceAttempt): GatewayFailureContext {
   return {
     requestId: attempt.requestId,
     ...(attempt.logicalId ? { logicalId: attempt.logicalId } : {}),
+    ...(attempt.trace.cursor ? { cursor: attempt.trace.cursor } : {}),
     ...(attempt.idempotencyKey ? { idempotencyKey: attempt.idempotencyKey } : {}),
     route: { ...attempt.route },
     usage,
   };
 }
 
-function computeIdempotencyKey(account: string, route: GatewayInferenceRouteRef, body: string): string {
+export function computeGatewayIdempotencyKey(account: string, route: GatewayInferenceRouteRef, stepId: string, body: string): string {
   const digest = createHash("sha256")
-    .update(JSON.stringify(["pi.gateway.inference.v1", account, route.provider, route.operation, route.routeId, body]))
+    .update(JSON.stringify(["pi.gateway.inference.v2", account, route.provider, route.operation, route.routeId, stepId, body]))
     .digest("hex");
   return `pi-${digest.slice(0, 40)}`;
 }
@@ -256,7 +257,7 @@ function createGatewayFetch(
       throw new GatewayError("Gateway inference path is not allowed.", { code: "configuration" });
     }
     const bodyText = serializeRequestBody(init.body);
-    const idempotencyKey = computeIdempotencyKey(profile.account, route, bodyText);
+    const idempotencyKey = computeGatewayIdempotencyKey(profile.account, route, attempt.id, bodyText);
     attempt.idempotencyKey = idempotencyKey;
     const headers = new Headers(init.headers as HeadersInit | undefined);
     const incomingRequestId = headers.get("x-request-id");
@@ -654,7 +655,7 @@ export function createGatewayInferenceStream(
         });
       }
       const ctx = failureContext(attempt);
-      const message = `Gateway inference failed before the request was sent${innerMessage ? `: ${innerMessage}` : ""} [request_error]. Request ID: ${ctx.logicalId ?? ctx.requestId}. No automatic retry.`;
+      const message = `Gateway inference failed before the request was sent${innerMessage ? `: ${innerMessage}` : ""} [request_error]. Request ID: ${ctx.logicalId ?? ctx.requestId}. No automatic retry; billing and quota are unchanged by this rejected request.`;
       return {
         message,
         diagnostic: {
@@ -663,7 +664,7 @@ export function createGatewayInferenceStream(
           requestId: ctx.requestId,
           ...(ctx.idempotencyKey ? { idempotencyKey: ctx.idempotencyKey } : {}),
           retryable: false,
-          recovery: { retryable: false, decision: "no-retry", reason: "The request failed during local setup before reaching the Gateway." },
+          recovery: { retryable: false, automatic: false, decision: "no-retry", reason: "The request failed during local setup before reaching the Gateway." },
           usage: GATEWAY_INFERENCE_UNREPORTED_USAGE,
         },
       };

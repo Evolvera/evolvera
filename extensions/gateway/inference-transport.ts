@@ -368,6 +368,7 @@ export async function readBoundedText(response: Response, maxBytes: number, sign
 export interface GatewayFailureContext {
   requestId: string;
   logicalId?: string;
+  cursor?: string;
   idempotencyKey?: string;
   route: GatewayInferenceRouteRef;
   usage: GatewayInferenceUsageInfo;
@@ -386,8 +387,11 @@ export function sanitizeGatewayText(value: string | undefined, max = 400): strin
 }
 
 function recovery(retryable: boolean, decision: GatewayInferenceRecoveryDecision, reason: string): GatewayInferenceRecoveryInfo {
-  return { retryable, decision, reason };
+  return { retryable, automatic: false, decision, reason };
 }
+
+const REJECTED_SUFFIX = " No automatic retry; billing and quota are unchanged by this rejected request.";
+const AMBIGUOUS_SUFFIX = " Billing may already be recorded; no automatic retry (ambiguous outcome). Inspect the request by Idempotency-Key before any new generation.";
 
 function requestSuffix(context: GatewayFailureContext): string {
   const logical = context.logicalId ?? context.requestId;
@@ -408,7 +412,7 @@ export function describeGatewayLocalDenial(
   context: GatewayFailureContext,
   decision: GatewayInferenceRecoveryDecision = "none",
 ): GatewayFailureDescription {
-  const message = `Gateway inference denied locally: ${reason} [${code}]. No request was sent.${requestSuffix(context)}`;
+  const message = `Gateway inference denied locally: ${reason} [${code}]. No request was sent. No automatic retry.${requestSuffix(context)}`;
   return {
     message,
     diagnostic: {
@@ -416,6 +420,7 @@ export function describeGatewayLocalDenial(
       code,
       requestId: context.requestId,
       ...(context.logicalId ? { logicalId: context.logicalId } : {}),
+      ...(context.cursor ? { cursor: context.cursor } : {}),
       ...(context.idempotencyKey ? { idempotencyKey: context.idempotencyKey } : {}),
       recovery: recovery(false, decision, "The request was rejected before any network call."),
       usage: context.usage,
@@ -427,71 +432,60 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
   const statusSuffix = error.status !== undefined ? `, HTTP ${error.status}` : "";
   const cause = causeSuffix(error.nativeMessage);
   let message: string;
-  let retryable: boolean;
   let decision: GatewayInferenceRecoveryDecision;
   let reason: string;
   switch (error.code) {
     case "budget_exhausted":
-      retryable = false;
       decision = "review-budget";
-      reason = "The Gateway budget is exhausted; retrying cannot succeed until quota changes.";
+      reason = "The Gateway budget is exhausted; automatic retry is disabled and retrying cannot succeed until quota changes.";
       message = `Gateway budget exhausted: out of budget [budget_exhausted${statusSuffix}].`
         + (error.bindingRule ? ` Binding rule: ${error.bindingRule}.` : "")
-        + `${cause}${requestSuffix(context)} No automatic retry.`;
+        + `${cause}${requestSuffix(context)}${REJECTED_SUFFIX}`;
       break;
     case "unauthorized":
-      retryable = false;
       decision = "reauthenticate";
       reason = "The device credential was rejected; reauthenticate before sending again.";
-      message = `Gateway rejected the device credential; reauthenticate with /gateway login [unauthorized${statusSuffix}].${cause}${requestSuffix(context)}`;
+      message = `Gateway rejected the device credential; reauthenticate with /gateway login [unauthorized${statusSuffix}].${cause}${requestSuffix(context)}${REJECTED_SUFFIX}`;
       break;
     case "forbidden":
-      retryable = false;
       decision = "review-access";
       reason = "The device is not authorized for this operation.";
-      message = `Gateway authorization denied for this route; review Gateway access [forbidden${statusSuffix}].${cause}${requestSuffix(context)}`;
+      message = `Gateway authorization denied for this route; review Gateway access [forbidden${statusSuffix}].${cause}${requestSuffix(context)}${REJECTED_SUFFIX}`;
       break;
     case "rate_limited":
-      retryable = true;
-      decision = "safe-retry";
-      reason = "The Gateway rate limit is transient; no response was generated before the error, so a retry with the same Idempotency-Key is safe.";
+      decision = "manual-retry";
+      reason = "The Gateway rejected the request before generation; automatic retry is disabled. A manual retry of the same step with the same Idempotency-Key is safe.";
       message = `Gateway rate limit reached [rate_limited${statusSuffix}].`
         + (error.retryAfter ? ` Retry after ${error.retryAfter}.` : "")
-        + `${cause}${requestSuffix(context)} No response was generated before the error; a retry with the same Idempotency-Key is safe.`;
+        + `${cause}${requestSuffix(context)}${REJECTED_SUFFIX}`;
       break;
     case "unavailable":
-      retryable = true;
-      decision = "safe-retry";
-      reason = "The Gateway dependency is temporarily unavailable; no response was generated before the error.";
-      message = `Gateway is temporarily unavailable [unavailable${statusSuffix}].${cause}${requestSuffix(context)}`;
+      decision = "manual-retry";
+      reason = "The Gateway dependency reported itself unavailable before generation; automatic retry is disabled. A manual retry of the same step with the same Idempotency-Key is safe.";
+      message = `Gateway reported an unavailable dependency [unavailable${statusSuffix}].${cause}${requestSuffix(context)}${REJECTED_SUFFIX}`;
       break;
     case "timeout":
-      retryable = true;
-      decision = "safe-retry";
-      reason = "The request timed out before the response started; no generation was observed.";
-      message = `Gateway request timed out before the response started [timeout].${cause}${requestSuffix(context)}`;
+      decision = "inspect-by-idempotency-key";
+      reason = "The request timed out before headers arrived, so generation may already have occurred; automatic retry is disabled.";
+      message = `Gateway request timed out before response headers [timeout].${cause}${requestSuffix(context)}${AMBIGUOUS_SUFFIX}`;
       break;
     case "network":
-      retryable = true;
-      decision = "safe-retry";
-      reason = "The request failed before receiving a response; no generation was observed.";
-      message = `Gateway request failed before the response started [network]: fetch failed.${cause}${requestSuffix(context)}`;
+      decision = "inspect-by-idempotency-key";
+      reason = "The request failed before headers arrived, so generation may already have occurred; automatic retry is disabled.";
+      message = `Gateway request failed before the response started [network]: fetch failed.${cause}${requestSuffix(context)}${AMBIGUOUS_SUFFIX}`;
       break;
     case "cancelled":
-      retryable = false;
       decision = "none";
-      reason = "The request was cancelled before completion.";
+      reason = "The request was cancelled before completion; automatic retry is disabled.";
       message = `Gateway request was cancelled [cancelled].${requestSuffix(context)}`;
       break;
     default: {
-      const retryableStatus = error.status !== undefined && (error.status === 408 || error.status >= 500);
-      retryable = error.retryable === true || retryableStatus;
-      decision = retryable ? "safe-retry" : "no-retry";
-      reason = retryable
-        ? "The Gateway reported a transient pre-stream failure; a retry with the same Idempotency-Key is safe."
-        : "The Gateway rejected the request; fix the cause before retrying.";
-      const detail = error.nativeMessage && error.message ? `${error.message}` : error.message;
-      message = `Gateway rejected the inference request: ${detail} [${error.code}${statusSuffix}].${cause}${requestSuffix(context)}`;
+      const ambiguous = error.retryable === true || (error.status !== undefined && (error.status === 408 || error.status >= 500));
+      decision = ambiguous ? "inspect-by-idempotency-key" : "no-retry";
+      reason = ambiguous
+        ? "The Gateway reported a failure that may have happened after generation started; automatic retry is disabled."
+        : "The Gateway rejected the request; automatic retry is disabled, fix the cause before any manual retry.";
+      message = `Gateway rejected the inference request: ${error.message} [${error.code}${statusSuffix}].${cause}${requestSuffix(context)}${ambiguous ? AMBIGUOUS_SUFFIX : REJECTED_SUFFIX}`;
       break;
     }
   }
@@ -503,13 +497,14 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
       ...(error.status !== undefined ? { status: error.status } : {}),
       requestId: context.requestId,
       ...(context.logicalId ? { logicalId: context.logicalId } : {}),
+      ...(context.cursor ? { cursor: context.cursor } : {}),
       ...(context.idempotencyKey ? { idempotencyKey: context.idempotencyKey } : {}),
       ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
       ...(sanitizeGatewayText(error.nativeMessage) ? { nativeMessage: sanitizeGatewayText(error.nativeMessage) } : {}),
       ...(error.bindingRule ? { bindingRule: error.bindingRule } : {}),
       ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}),
-      retryable,
-      recovery: recovery(retryable, decision, reason),
+      retryable: false,
+      recovery: recovery(false, decision, reason),
       usage: context.usage,
     },
   };
@@ -546,6 +541,7 @@ export function describeGatewayStreamFailure(input: GatewayStreamFailureInput): 
       ...(input.status !== undefined ? { status: input.status } : {}),
       requestId: context.requestId,
       ...(context.logicalId ? { logicalId: context.logicalId } : {}),
+      ...(context.cursor ? { cursor: context.cursor } : {}),
       ...(context.idempotencyKey ? { idempotencyKey: context.idempotencyKey } : {}),
       ...(input.nativeCode ? { nativeCode: input.nativeCode } : {}),
       ...(sanitizeGatewayText(input.nativeMessage) ? { nativeMessage: sanitizeGatewayText(input.nativeMessage) } : {}),
@@ -572,6 +568,7 @@ export function describeGatewayCancellation(
       code: "cancelled",
       requestId: context.requestId,
       ...(context.logicalId ? { logicalId: context.logicalId } : {}),
+      ...(context.cursor ? { cursor: context.cursor } : {}),
       ...(context.idempotencyKey ? { idempotencyKey: context.idempotencyKey } : {}),
       retryable: false,
       recovery: recovery(false, "none", "The request was cancelled; no automatic retry was scheduled."),

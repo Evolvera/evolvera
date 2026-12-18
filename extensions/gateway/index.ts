@@ -62,7 +62,7 @@ export interface GatewayDependencies {
   vault: GatewayVault;
   fetchImpl?: typeof fetch;
   allowLoopback?: boolean;
-  inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits> };
+  inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits>; timeoutMs?: number };
 }
 
 const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
@@ -360,6 +360,9 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         ledger: inferenceLedger,
         ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
         ...(dependencies.inference?.limits ? { limits: dependencies.inference.limits } : {}),
+        ...(Number.isSafeInteger(dependencies.inference?.timeoutMs) && dependencies.inference!.timeoutMs! > 0
+          ? { timeoutMs: dependencies.inference!.timeoutMs }
+          : {}),
         signal: () => session?.controller.signal,
       },
     };

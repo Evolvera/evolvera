@@ -13,7 +13,7 @@ const jiti = await createSdkJiti(import.meta.url);
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { createGatewayProvider } = await jiti.import(path.join(repoRoot, "extensions/gateway/provider.ts"));
 const { GatewayCatalogStore, projectGatewayCatalog } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
-const { createGatewayInferenceLedger } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference.ts"));
+const { createGatewayInferenceLedger, computeGatewayIdempotencyKey } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference.ts"));
 const { monitorGatewayStream, createStreamTrace } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
 
 const ORIGIN = "https://gateway.synthetic.invalid";
@@ -266,6 +266,8 @@ console.log("gateway inference smoke: incremental stream, request contract and l
   assert.equal(record.logicalId, "req-stream-1");
   assert.equal(record.requestId, request.requestId);
   assert.equal(record.idempotencyKey, request.idempotencyKey);
+  assert.equal(record.stepId, record.id);
+  assert.equal(request.idempotencyKey, computeGatewayIdempotencyKey(ACCOUNT_A, record.route, record.stepId, request.rawBody));
   assert.equal(record.cursor, "cursor-7");
   assert.equal(record.account, ACCOUNT_A);
   assert.deepEqual(record.route, { provider: "openai", operation: "responses", routeId: "route-resp-a", model: "gpt-6.3-astra" });
@@ -650,69 +652,69 @@ console.log("gateway inference smoke: pre-stream error classification");
       status: 429,
       error: { code: "budget_exhausted", message: "A conexão tem US$ 12 livres; a reserva exige US$ 13.", binding_rule: "connection.week", retryable: false, request_id: "req43" },
       headers: { "retry-after": "3", "x-request-id": "req43" },
-      expect: { code: "budget_exhausted", retryable: false, decision: "review-budget", includes: ["out of budget", "budget_exhausted", "HTTP 429", "connection.week", "No automatic retry"] },
+      expect: { code: "budget_exhausted", decision: "review-budget", includes: ["out of budget", "budget_exhausted", "HTTP 429", "connection.week", "No automatic retry", "billing"] },
     },
     {
       name: "rate_limited",
       status: 429,
       error: { code: "rate_limited", message: "Too many requests for this device.", retryable: true },
-      headers: { "retry-after": "4", "x-request-id": "req-rate" },
-      expect: { code: "rate_limited", retryable: true, decision: "safe-retry", includes: ["rate limit", "HTTP 429", "Retry after 4"] },
+      headers: { "retry-after": "4", "x-request-id": "req-rate", "x-gateway-cursor": "cursor-rate" },
+      expect: { code: "rate_limited", decision: "manual-retry", includes: ["rate limit", "HTTP 429", "Retry after 4", "No automatic retry", "billing"] },
     },
     {
       name: "unauthorized",
       status: 401,
       error: { code: "unauthorized", message: "Synthetic credential rejected.", retryable: false },
       headers: { "x-request-id": "req-401" },
-      expect: { code: "unauthorized", retryable: false, decision: "reauthenticate", includes: ["unauthorized", "HTTP 401", "reauthenticate"], callback: "unauthorized" },
+      expect: { code: "unauthorized", decision: "reauthenticate", includes: ["unauthorized", "HTTP 401", "reauthenticate", "No automatic retry", "billing"], callback: "unauthorized" },
     },
     {
       name: "forbidden",
       status: 403,
       error: { code: "forbidden", message: "Synthetic permission denied.", retryable: false },
       headers: { "x-request-id": "req-403" },
-      expect: { code: "forbidden", retryable: false, decision: "review-access", includes: ["forbidden", "HTTP 403"], callback: "forbidden" },
+      expect: { code: "forbidden", decision: "review-access", includes: ["forbidden", "HTTP 403", "No automatic retry", "billing"], callback: "forbidden" },
     },
     {
       name: "unavailable",
       status: 503,
       error: { code: "unavailable", message: "Synthetic transient outage.", retryable: true },
       headers: { "x-request-id": "req-503" },
-      expect: { code: "unavailable", retryable: true, decision: "safe-retry", includes: ["HTTP 503", "unavailable"] },
+      expect: { code: "unavailable", decision: "manual-retry", includes: ["HTTP 503", "unavailable", "No automatic retry", "billing"] },
     },
     {
       name: "invalid_request",
       status: 422,
       error: { code: "invalid_request", message: "Synthetic field rejected.", retryable: false },
       headers: {},
-      expect: { code: "invalid_request", retryable: false, decision: "no-retry", includes: ["invalid_request", "HTTP 422"] },
+      expect: { code: "invalid_request", decision: "no-retry", includes: ["invalid_request", "HTTP 422", "billing"] },
     },
     {
       name: "idempotency_conflict",
       status: 409,
       error: { code: "idempotency_conflict", message: "Synthetic key conflict.", retryable: false },
       headers: {},
-      expect: { code: "idempotency_conflict", retryable: false, decision: "no-retry", includes: ["idempotency_conflict", "HTTP 409"] },
+      expect: { code: "idempotency_conflict", decision: "no-retry", includes: ["idempotency_conflict", "HTTP 409", "billing"] },
     },
     {
       name: "stale_revision",
       status: 412,
       error: { code: "stale_revision", message: "Synthetic stale revision.", retryable: false },
       headers: {},
-      expect: { code: "stale_revision", retryable: false, decision: "no-retry", includes: ["stale_revision", "HTTP 412"] },
+      expect: { code: "stale_revision", decision: "no-retry", includes: ["stale_revision", "HTTP 412", "billing"] },
     },
     {
       name: "http_error",
       status: 500,
       error: { code: "upstream_failure", message: "Synthetic upstream failed.", retryable: false },
       headers: {},
-      expect: { code: "http_error", retryable: true, decision: "safe-retry", includes: ["HTTP 500"] },
+      expect: { code: "http_error", decision: "inspect-by-idempotency-key", includes: ["HTTP 500", "no automatic retry", "Billing may already be recorded"] },
     },
     {
       name: "redirect",
       status: 302,
       response: () => new Response(null, { status: 302, headers: { location: "https://other.synthetic.invalid/v1/inference/openai/responses" } }),
-      expect: { code: "redirect", retryable: false, decision: "no-retry", includes: ["redirects are not followed"] },
+      expect: { code: "redirect", decision: "no-retry", includes: ["redirects are not followed", "billing"] },
     },
   ];
   for (const entry of cases) {
@@ -729,15 +731,22 @@ console.log("gateway inference smoke: pre-stream error classification");
     for (const fragment of entry.expect.includes) {
       assert.equal(error.errorMessage.includes(fragment), true, `${entry.name} message missing ${fragment}: ${error.errorMessage}`);
     }
-    assert.equal(isRetryableAssistantError(error), entry.expect.retryable, `${entry.name} retry classification`);
+    assert.equal(isRetryableAssistantError(error), false, `${entry.name} was classified as retryable by PI`);
     const diagnostic = result.ledger.diagnostic;
     assert.equal(result.ledger.status, "error");
     assert.equal(diagnostic.phase, "pre-stream");
     assert.equal(diagnostic.code, entry.expect.code);
-    assert.equal(diagnostic.retryable, entry.expect.retryable);
+    assert.equal(diagnostic.retryable, false);
     assert.equal(diagnostic.recovery.decision, entry.expect.decision);
-    assert.equal(diagnostic.recovery.retryable, entry.expect.retryable);
+    assert.equal(diagnostic.recovery.retryable, false);
+    assert.equal(diagnostic.recovery.automatic, false);
     assert.equal(harness.simulator.inferenceRequests().length, 1, `${entry.name} was retried inside the transport or SDK`);
+    if (entry.expect.code === "rate_limited") {
+      assert.equal(diagnostic.cursor, "cursor-rate");
+      assert.equal(diagnostic.logicalId, "req-rate");
+      assert.equal(diagnostic.retryAfter, "4");
+      assert.equal(result.ledger.cursor, "cursor-rate");
+    }
     if (entry.expect.callback === "unauthorized") {
       assert.equal(harness.callbacks.unauthorized.length, 1);
       assert.equal(harness.callbacks.unauthorized[0].code, "unauthorized");
@@ -753,10 +762,12 @@ console.log("gateway inference smoke: pre-stream error classification");
   assert.equal(network.events.length, 1);
   assert.equal(network.last.error.errorMessage.includes("network"), true);
   assert.equal(network.last.error.errorMessage.includes("fetch failed"), true);
-  assert.equal(isRetryableAssistantError(network.last.error), true);
+  assert.equal(network.last.error.errorMessage.includes("Billing may already be recorded"), true);
+  assert.equal(isRetryableAssistantError(network.last.error), false);
   assert.equal(network.ledger.diagnostic.code, "network");
-  assert.equal(network.ledger.diagnostic.decision, undefined);
-  assert.equal(network.ledger.diagnostic.recovery.decision, "safe-retry");
+  assert.equal(network.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+  assert.equal(network.ledger.diagnostic.recovery.retryable, false);
+  assert.equal(network.ledger.diagnostic.recovery.automatic, false);
 
   const timeoutHarness = createHarness({
     timeoutMs: 30,
@@ -767,9 +778,12 @@ console.log("gateway inference smoke: pre-stream error classification");
   const timeout = await timeoutHarness.run("route-resp-a", systemContext([user("hi")]));
   assert.equal(timeout.events.length, 1);
   assert.equal(timeout.last.error.errorMessage.includes("timed out"), true);
-  assert.equal(isRetryableAssistantError(timeout.last.error), true);
+  assert.equal(timeout.last.error.errorMessage.includes("Billing may already be recorded"), true);
+  assert.equal(isRetryableAssistantError(timeout.last.error), false);
   assert.equal(timeout.ledger.diagnostic.code, "timeout");
-  assert.equal(timeout.ledger.diagnostic.recovery.decision, "safe-retry");
+  assert.equal(timeout.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+  assert.equal(timeout.ledger.diagnostic.recovery.retryable, false);
+  assert.equal(timeout.ledger.diagnostic.recovery.automatic, false);
   console.log("  pre-stream error classification ok");
 }
 
@@ -1115,11 +1129,10 @@ console.log("gateway inference smoke: concurrent profiles keep credentials and l
   console.log("  concurrent profiles ok");
 }
 
-console.log("gateway inference smoke: idempotency key stability and request correlation");
+console.log("gateway inference smoke: per-step idempotency identity and request correlation");
 {
   const harness = createHarness();
   let attempts = 0;
-  const keys = [];
   harness.simulator.setInference(() => {
     attempts += 1;
     if (attempts === 1) return Response.json({ error: { code: "unavailable", message: "Synthetic first attempt failed.", retryable: true } }, { status: 503, headers: { "x-request-id": "gw-first" } });
@@ -1131,24 +1144,45 @@ console.log("gateway inference smoke: idempotency key stability and request corr
   const firstRequest = first.requests[0];
   assert.equal(firstRequest.requestId, "caller-req-1", "caller X-Request-ID was not preserved");
   assert.equal(first.ledger.logicalId, "gw-first");
+  const firstStepId = first.ledger.stepId;
+  assert.equal(firstStepId, first.ledger.id);
+  assert.equal(firstRequest.idempotencyKey, computeGatewayIdempotencyKey(ACCOUNT_A, first.ledger.route, firstStepId, firstRequest.rawBody), "idempotency key is not bound to the step identity");
+
   const second = await harness.run("route-resp-a", context);
   assertEventInvariants(second.events, "done");
   const secondRequest = second.requests[1];
-  assert.equal(secondRequest.idempotencyKey, firstRequest.idempotencyKey, "retry of the same step changed the idempotency key");
-  assert.notEqual(secondRequest.requestId, firstRequest.requestId, "retry reused the caller X-Request-ID");
+  assert.notEqual(secondRequest.idempotencyKey, firstRequest.idempotencyKey, "independent steps with identical payload reused the idempotency key");
+  assert.notEqual(secondRequest.requestId, firstRequest.requestId, "independent step reused the caller X-Request-ID");
+  assert.notEqual(second.ledger.stepId, first.ledger.stepId);
+  assert.equal(secondRequest.idempotencyKey, computeGatewayIdempotencyKey(ACCOUNT_A, second.ledger.route, second.ledger.stepId, secondRequest.rawBody));
   assert.equal(second.ledger.logicalId, "gw-logical-2");
   assert.equal(second.ledger.status, "completed");
   assert.deepEqual(second.ledger.route, { provider: "openai", operation: "responses", routeId: "route-resp-a", model: "gpt-6.3-astra" });
-  assert.equal(harness.ledger.findByKey(firstRequest.idempotencyKey)?.status, "completed");
+  assert.equal(harness.ledger.get(firstStepId).idempotencyKey, firstRequest.idempotencyKey);
+  assert.equal(harness.ledger.findByKey(firstRequest.idempotencyKey)?.stepId, firstStepId);
+
+  const resendFirstStepKey = computeGatewayIdempotencyKey(ACCOUNT_A, first.ledger.route, firstStepId, firstRequest.rawBody);
+  assert.equal(resendFirstStepKey, firstRequest.idempotencyKey, "resending the same step did not reuse its idempotency key");
+  const otherAccountKey = computeGatewayIdempotencyKey(ACCOUNT_B, first.ledger.route, firstStepId, firstRequest.rawBody);
+  assert.notEqual(otherAccountKey, firstRequest.idempotencyKey, "idempotency key reappeared across accounts");
+  const otherRouteKey = computeGatewayIdempotencyKey(ACCOUNT_A, { ...first.ledger.route, provider: "anthropic", operation: "messages", routeId: "route-msg-a" }, firstStepId, firstRequest.rawBody);
+  assert.notEqual(otherRouteKey, firstRequest.idempotencyKey, "idempotency key reappeared across routes");
+  for (const key of [firstRequest.idempotencyKey, secondRequest.idempotencyKey, otherAccountKey, otherRouteKey, resendFirstStepKey]) {
+    assert.match(key, /^pi-[a-f0-9]{40}$/);
+    assert.equal(key.includes(TOKEN_A), false);
+    assert.equal(key.includes(ACCOUNT_A), false);
+    assert.equal(key.includes(ACCOUNT_B), false);
+  }
+
   const nextStep = await harness.run("route-resp-a", systemContext([user("stable step"), { role: "assistant", content: [{ type: "text", text: "answer-2" }], api: "openai-responses", provider: "gateway", model: harness.model("route-resp-a").id, timestamp: 3, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop" }, user("next step")]));
   assertEventInvariants(nextStep.events, "done");
   const thirdRequest = nextStep.requests.at(-1);
   assert.notEqual(thirdRequest.idempotencyKey, firstRequest.idempotencyKey, "next step reused the previous idempotency key");
+  assert.notEqual(thirdRequest.idempotencyKey, secondRequest.idempotencyKey, "next step reused an independent step idempotency key");
   assert.notEqual(thirdRequest.requestId, secondRequest.requestId);
-  keys.push(firstRequest.idempotencyKey, secondRequest.idempotencyKey, thirdRequest.idempotencyKey);
-  assert.equal(new Set([keys[0], keys[2]]).size, 2);
+  assert.equal(new Set([firstRequest.idempotencyKey, secondRequest.idempotencyKey, thirdRequest.idempotencyKey]).size, 3);
   assert.equal(harness.simulator.inferenceRequests().length, 3);
-  console.log("  idempotency and correlation ok");
+  console.log("  per-step idempotency and correlation ok");
 }
 
 console.log("gateway inference smoke: prefix, cache, model switch and compaction");

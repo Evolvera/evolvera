@@ -160,6 +160,7 @@ export function synthesizeGatewayJsonErrorEvent(api: string, error: { code?: str
 }
 
 function synthesizeAnthropicMessage(state: GatewayJsonScanState, value: JsonRecord, routeModel: string): string {
+  if (value.type !== "message" && !Array.isArray(value.content)) throw new Error("Gateway Messages response is missing message fields.");
   const content = value.content === undefined ? [] : value.content;
   if (!Array.isArray(content)) throw new Error("Gateway Messages response content is not an array.");
   const usage = anthropicUsagePayload(value.usage);
@@ -227,6 +228,9 @@ function synthesizeAnthropicMessage(state: GatewayJsonScanState, value: JsonReco
 }
 
 function synthesizeOpenAIResponses(state: GatewayJsonScanState, value: JsonRecord, routeModel: string): string {
+  if (typeof value.status !== "string" && !Array.isArray(value.output) && value.object !== "response") {
+    throw new Error("Gateway Responses payload is missing response fields.");
+  }
   const output = value.output === undefined ? [] : value.output;
   if (!Array.isArray(output)) throw new Error("Gateway Responses payload output is not an array.");
   if (typeof value.id === "string") state.responseId = value.id;

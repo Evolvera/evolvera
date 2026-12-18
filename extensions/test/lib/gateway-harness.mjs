@@ -33,6 +33,11 @@ export async function startSimulatorOrigin(simulator, certificate, options = {})
     try {
       const injected = intercept ? await intercept(record) : undefined;
       if (injected) {
+        if (injected.destroy) {
+          record.status = 0;
+          response.destroy();
+          return;
+        }
         record.status = injected.status;
         response.writeHead(injected.status, injected.headers);
         response.end(injected.body);
