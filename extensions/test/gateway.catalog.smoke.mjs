@@ -11,7 +11,7 @@ const sdk = await import(new URL(`file://${sdkRoot}/dist/index.js`).href);
 const { createJiti } = await loadJiti(import.meta.url);
 const jiti = createJiti(import.meta.url, { fsCache: false });
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
-const { GatewayClient, GatewayError } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
+const { GatewayClient, GatewayError, GATEWAY_CATALOG_MAX_PAGE_ITEMS, GATEWAY_CATALOG_MAX_RESPONSE_BYTES } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
 const { GatewayCatalogStore, projectGatewayCatalog, gatewayRouteModelId, GATEWAY_CATALOG_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
 const { createGatewayProvider } = await jiti.import(path.join(repoRoot, "extensions/gateway/provider.ts"));
 const { createGatewayExtension, GATEWAY_EXTENSION_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
@@ -759,7 +759,7 @@ console.log("gateway catalog smoke: pagination bounds");
   // Accumulated items above the documented limit are rejected for models and providers.
   const itemProfile = { origin: ORIGIN, account: "7".repeat(64), credential: tokenA };
   const itemSim = createGatewaySimulator({
-    pageSize: 20_000,
+    pageSize: 2_000,
     accounts: [{ credential: tokenA, profile: profileA, providers: providersBound, routes: [routeClaudeDirect], revision: "rev-items-base" }],
   });
   const itemStore = new GatewayCatalogStore();
@@ -779,7 +779,7 @@ console.log("gateway catalog smoke: pagination bounds");
 
   const manyItemProviders = Array.from({ length: 20_001 }, (_, index) => ({ id: `provider-item-${index}`, health: "healthy", operations: ["chat"] }));
   const itemProviderSim = createGatewaySimulator({
-    pageSize: 20_000,
+    pageSize: 2_000,
     accounts: [{ credential: tokenA, profile: profileA, providers: providersBound, routes: [routeClaudeDirect], revision: "rev-provider-items-base" }],
   });
   const itemProviderStore = new GatewayCatalogStore();
@@ -1017,6 +1017,163 @@ console.log("gateway catalog smoke: late authorization errors after profile swit
   else process.env.PI_GATEWAY_URL = savedGatewayUrl;
   if (savedAllowed === undefined) delete process.env.PI_GATEWAY_ALLOWED_ORIGINS;
   else process.env.PI_GATEWAY_ALLOWED_ORIGINS = savedAllowed;
+}
+
+console.log("gateway catalog smoke: catalog response size and page item bounds");
+{
+  const profileKey = { origin: ORIGIN, account: "6".repeat(64), credential: tokenA };
+  const baseProviders = [{ id: "anthropic", health: "healthy", operations: ["messages"] }];
+  const baseRoutes = [routeClaudeDirect];
+  const simulator = createGatewaySimulator({
+    accounts: [{ credential: tokenA, profile: profileA, providers: baseProviders, routes: baseRoutes, revision: "rev-size-base" }],
+  });
+  const store = new GatewayCatalogStore();
+  const discoverWith = (client) => store.discover({ client, profile: profileKey, signal: new AbortController().signal, isProfileActive: () => true });
+  const seeded = await discoverWith(clientFor(simulator, tokenA));
+  assert.equal(seeded.status, "updated");
+  store.commit(seeded.snapshot);
+  const baselineIds = store.models().map((model) => model.id);
+  assert.deepEqual(baselineIds, ["anthropic/messages/route-anthropic-a1"]);
+
+  const assertSnapshotAndEtag = async () => {
+    assert.equal(store.current.revision, "rev-size-base");
+    assert.deepEqual(store.models().map((model) => model.id), baselineIds);
+    simulator.setCatalog(tokenA, { revision: "rev-size-base", providers: baseProviders, routes: baseRoutes });
+    const mark = simulator.requests().length;
+    const next = await discoverWith(clientFor(simulator, tokenA));
+    assert.equal(next.status, "not-modified");
+    const requests = simulator.requests().slice(mark);
+    assert.equal(requests.length, 2);
+    assert.equal(requests.every((record) => record.ifNoneMatch !== null && record.status === 304), true, "private ETag was lost after a rejected catalog response");
+  };
+
+  const hugeName = "x".repeat(GATEWAY_CATALOG_MAX_RESPONSE_BYTES + 65_536);
+  const maxBytesPattern = /exceeded the maximum of 8388608 bytes/;
+
+  // Models body above the byte cap, streamed without Content-Length.
+  simulator.setCatalog(tokenA, { revision: "rev-size-models", routes: [{ ...routeClaudeDirect, name: hugeName }] });
+  await assert.rejects(
+    discoverWith(clientFor(simulator, tokenA)),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && maxBytesPattern.test(error.message),
+  );
+  await assertSnapshotAndEtag();
+
+  // Models body with a Content-Length above the byte cap.
+  simulator.setCatalog(tokenA, { revision: "rev-size-models", routes: [{ ...routeClaudeDirect, name: hugeName }] });
+  const declaredModelsFetch = async (input, init) => {
+    const response = await simulator.fetch(input, init);
+    if (String(input).includes("/v1/models")) {
+      const headers = new Headers(response.headers);
+      headers.set("content-length", String(GATEWAY_CATALOG_MAX_RESPONSE_BYTES + 1));
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
+  };
+  await assert.rejects(
+    discoverWith(clientFor(simulator, tokenA, declaredModelsFetch)),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && maxBytesPattern.test(error.message),
+  );
+  await assertSnapshotAndEtag();
+
+  // Providers body above the byte cap, streamed without Content-Length.
+  simulator.setCatalog(tokenA, { revision: "rev-size-providers", providers: [{ ...baseProviders[0], name: hugeName }] });
+  await assert.rejects(
+    discoverWith(clientFor(simulator, tokenA)),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && maxBytesPattern.test(error.message),
+  );
+  await assertSnapshotAndEtag();
+
+  // Providers body with a Content-Length above the byte cap.
+  simulator.setCatalog(tokenA, { revision: "rev-size-providers", providers: [{ ...baseProviders[0], name: hugeName }] });
+  const declaredProvidersFetch = async (input, init) => {
+    const response = await simulator.fetch(input, init);
+    if (String(input).includes("/v1/providers")) {
+      const headers = new Headers(response.headers);
+      headers.set("content-length", String(GATEWAY_CATALOG_MAX_RESPONSE_BYTES + 1));
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
+  };
+  await assert.rejects(
+    discoverWith(clientFor(simulator, tokenA, declaredProvidersFetch)),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && maxBytesPattern.test(error.message),
+  );
+  await assertSnapshotAndEtag();
+  console.log("  byte limit ok");
+
+  // Models page above the per-page item limit, rejected before mapping.
+  const manyPageRoutes = Array.from({ length: GATEWAY_CATALOG_MAX_PAGE_ITEMS + 1 }, (_, index) => ({ ...routeClaudeDirect, route_id: `route-page-${index}` }));
+  const pageModelsSim = createGatewaySimulator({
+    pageSize: GATEWAY_CATALOG_MAX_PAGE_ITEMS + 1,
+    accounts: [{ credential: tokenA, profile: profileA, providers: baseProviders, routes: baseRoutes, revision: "rev-page-models-base" }],
+  });
+  const pageModelsStore = new GatewayCatalogStore();
+  const pageModelsProfile = { origin: ORIGIN, account: "5".repeat(64), credential: tokenA };
+  const pageModelsSeeded = await pageModelsStore.discover({ client: clientFor(pageModelsSim, tokenA), profile: pageModelsProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(pageModelsSeeded.status, "updated");
+  pageModelsStore.commit(pageModelsSeeded.snapshot);
+  pageModelsSim.setCatalog(tokenA, { revision: "rev-page-models-big", routes: manyPageRoutes });
+  await assert.rejects(
+    pageModelsStore.discover({ client: clientFor(pageModelsSim, tokenA), profile: pageModelsProfile, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /Gateway model catalog page exceeded the maximum of 2000 items/.test(error.message),
+  );
+  assert.equal(pageModelsStore.current.revision, "rev-page-models-base");
+  assert.deepEqual(pageModelsStore.models().map((model) => model.id), ["anthropic/messages/route-anthropic-a1"]);
+  pageModelsSim.setCatalog(tokenA, { revision: "rev-page-models-base", providers: baseProviders, routes: baseRoutes });
+  const pageModelsMark = pageModelsSim.requests().length;
+  const pageModelsAfter = await pageModelsStore.discover({ client: clientFor(pageModelsSim, tokenA), profile: pageModelsProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(pageModelsAfter.status, "not-modified");
+  assert.equal(pageModelsSim.requests().slice(pageModelsMark).every((record) => record.ifNoneMatch !== null && record.status === 304), true);
+
+  // Providers page above the per-page item limit.
+  const manyPageProviders = Array.from({ length: GATEWAY_CATALOG_MAX_PAGE_ITEMS + 1 }, (_, index) => ({ id: `provider-page-${index}`, health: "healthy", operations: ["chat"] }));
+  const pageProvidersSim = createGatewaySimulator({
+    pageSize: GATEWAY_CATALOG_MAX_PAGE_ITEMS + 1,
+    accounts: [{ credential: tokenA, profile: profileA, providers: baseProviders, routes: baseRoutes, revision: "rev-page-providers-base" }],
+  });
+  const pageProvidersStore = new GatewayCatalogStore();
+  const pageProvidersProfile = { origin: ORIGIN, account: "4".repeat(64), credential: tokenA };
+  const pageProvidersSeeded = await pageProvidersStore.discover({ client: clientFor(pageProvidersSim, tokenA), profile: pageProvidersProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(pageProvidersSeeded.status, "updated");
+  pageProvidersStore.commit(pageProvidersSeeded.snapshot);
+  pageProvidersSim.setCatalog(tokenA, { revision: "rev-page-providers-big", providers: manyPageProviders });
+  await assert.rejects(
+    pageProvidersStore.discover({ client: clientFor(pageProvidersSim, tokenA), profile: pageProvidersProfile, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /Gateway provider catalog page exceeded the maximum of 2000 items/.test(error.message),
+  );
+  assert.equal(pageProvidersStore.current.revision, "rev-page-providers-base");
+  assert.equal(pageProvidersStore.models().length, 1);
+  pageProvidersSim.setCatalog(tokenA, { revision: "rev-page-providers-base", providers: baseProviders, routes: baseRoutes });
+  const pageProvidersMark = pageProvidersSim.requests().length;
+  const pageProvidersAfter = await pageProvidersStore.discover({ client: clientFor(pageProvidersSim, tokenA), profile: pageProvidersProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(pageProvidersAfter.status, "not-modified");
+  assert.equal(pageProvidersSim.requests().slice(pageProvidersMark).every((record) => record.ifNoneMatch !== null && record.status === 304), true);
+  console.log("  page item limit ok");
+
+  // Happy path: a large catalog within every limit still publishes.
+  const largeRoutes = Array.from({ length: 1500 }, (_, index) => ({ ...routeClaudeDirect, route_id: `route-large-${index}` }));
+  const largeProviders = [
+    baseProviders[0],
+    ...Array.from({ length: 1200 }, (_, index) => ({ id: `provider-large-${index}`, health: "healthy", operations: ["messages"] })),
+  ];
+  const largeSim = createGatewaySimulator({
+    pageSize: 1000,
+    accounts: [{ credential: tokenA, profile: profileA, providers: largeProviders, routes: largeRoutes, revision: "rev-large-ok" }],
+  });
+  const largeStore = new GatewayCatalogStore();
+  const largeProfile = { origin: ORIGIN, account: "3".repeat(64), credential: tokenA };
+  const large = await largeStore.discover({ client: clientFor(largeSim, tokenA), profile: largeProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(large.status, "updated");
+  largeStore.commit(large.snapshot);
+  assert.equal(largeStore.models().length, 1500);
+  assert.equal(largeStore.current.providers.length, 1201);
+
+  // Other endpoints are not subject to the catalog byte cap: /v1/me accepts a large profile.
+  const hugeProfile = { ...profileA, huge: "x".repeat(GATEWAY_CATALOG_MAX_RESPONSE_BYTES + 1024) };
+  const profileSim = createGatewaySimulator({ deviceCredential: tokenA, profile: hugeProfile, providers: baseProviders, routes: baseRoutes });
+  const profileResult = await clientFor(profileSim, tokenA).readProfile();
+  assert.equal(profileResult.value.huge.length, GATEWAY_CATALOG_MAX_RESPONSE_BYTES + 1024);
+  console.log("  happy path and uncapped profile ok");
 }
 
 assert.equal(sandbox.startsWith("/"), true);

@@ -19,6 +19,10 @@ import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
 /** Hard bounds for catalog pagination; exceeding them invalidates the whole response. */
 export const GATEWAY_CATALOG_MAX_PAGES = 200;
 export const GATEWAY_CATALOG_MAX_ITEMS = 20_000;
+/** Maximum items accepted in a single catalog page, checked before mapping every item. */
+export const GATEWAY_CATALOG_MAX_PAGE_ITEMS = 2_000;
+/** Maximum encoded catalog response size read for /v1/providers and /v1/models pages (8 MiB). */
+export const GATEWAY_CATALOG_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export type GatewayErrorCode =
   | "configuration"
@@ -133,6 +137,9 @@ function parseProvidersPage(value: unknown): GatewayProvidersPage {
   }
   const revision = parseRevision(value.revision);
   if (!revision) throw contractError("Gateway provider response is incompatible with API /v1.");
+  if (value.providers.length > GATEWAY_CATALOG_MAX_PAGE_ITEMS) {
+    throw contractError(`Gateway provider catalog page exceeded the maximum of ${GATEWAY_CATALOG_MAX_PAGE_ITEMS} items.`);
+  }
   return { revision, providers: value.providers.map(parseProvider), next_cursor: value.next_cursor };
 }
 
@@ -204,6 +211,9 @@ function parseModelsPage(value: unknown): GatewayModels {
   }
   const revision = parseRevision(value.revision);
   if (!revision) throw contractError("Gateway model catalog is incompatible with API /v1.");
+  if (value.items.length > GATEWAY_CATALOG_MAX_PAGE_ITEMS) {
+    throw contractError(`Gateway model catalog page exceeded the maximum of ${GATEWAY_CATALOG_MAX_PAGE_ITEMS} items.`);
+  }
   return { revision, items: value.items.map(parseRoute), next_cursor: value.next_cursor };
 }
 
@@ -312,6 +322,7 @@ export class GatewayClient {
       const result = await this.request(`/providers${query.toString() ? `?${query}` : ""}`, "GET", undefined, parseProvidersPage, {
         signal: options.signal,
         headers: first && options.etag ? { "If-None-Match": options.etag } : undefined,
+        maxResponseBytes: GATEWAY_CATALOG_MAX_RESPONSE_BYTES,
       });
       requestId = result.requestId;
       if (result.notModified) {
@@ -371,6 +382,7 @@ export class GatewayClient {
       const result = await this.request(`/models${query.toString() ? `?${query}` : ""}`, "GET", undefined, parseModelsPage, {
         signal: options.signal,
         headers: first && options.etag ? { "If-None-Match": options.etag } : undefined,
+        maxResponseBytes: GATEWAY_CATALOG_MAX_RESPONSE_BYTES,
       });
       requestId = result.requestId;
       if (result.notModified) {
@@ -465,7 +477,7 @@ export class GatewayClient {
     method: "GET" | "POST",
     body: unknown,
     decode: (value: unknown) => T,
-    options: { signal?: AbortSignal; etag?: string; headers?: Record<string, string>; stream?: boolean },
+    options: { signal?: AbortSignal; etag?: string; headers?: Record<string, string>; stream?: boolean; maxResponseBytes?: number },
   ): Promise<GatewayHttpResult<T>> {
     const url = new URL(`${GATEWAY_API_PREFIX}${path}`, this.origin);
     if (url.origin !== this.origin || !url.pathname.startsWith(`${GATEWAY_API_PREFIX}/`) || url.pathname.includes("//")) {
@@ -538,12 +550,54 @@ export class GatewayClient {
       return { value: response.body as T, requestId: response.headers.get("x-request-id") ?? requestId, etag: response.headers.get("etag") ?? undefined };
     }
     let parsed: unknown;
-    try {
-      parsed = await response.json();
-    } catch (cause) {
-      if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
-      if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
-      throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
+    if (options.maxResponseBytes !== undefined) {
+      const cap = options.maxResponseBytes;
+      const declared = response.headers.get("content-length");
+      if (declared !== null && declared.trim() !== "") {
+        const declaredBytes = Number(declared);
+        if (Number.isFinite(declaredBytes) && declaredBytes > cap) {
+          await response.body?.cancel().catch(() => undefined);
+          throw contractError(`Gateway catalog response exceeded the maximum of ${cap} bytes.`);
+        }
+      }
+      const parts: string[] = [];
+      const decoder = new TextDecoder();
+      try {
+        if (response.body) {
+          const reader = response.body.getReader();
+          let total = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value) continue;
+              total += value.byteLength;
+              if (total > cap) {
+                await reader.cancel().catch(() => undefined);
+                throw contractError(`Gateway catalog response exceeded the maximum of ${cap} bytes.`);
+              }
+              parts.push(decoder.decode(value, { stream: true }));
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        }
+        parts.push(decoder.decode());
+        parsed = JSON.parse(parts.join(""));
+      } catch (cause) {
+        if (cause instanceof GatewayError) throw cause;
+        if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
+        if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
+        throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
+      }
+    } else {
+      try {
+        parsed = await response.json();
+      } catch (cause) {
+        if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
+        if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
+        throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
+      }
     }
     return { value: decode(parsed), requestId: response.headers.get("x-request-id") ?? requestId, etag: response.headers.get("etag") ?? undefined };
   }
