@@ -61,11 +61,9 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
   const inference = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : undefined;
   const recoveryPollMs = Number(process.env.PI_GATEWAY_TEST_RECOVERY_POLL_MS);
   const recoveryWaitMs = Number(process.env.PI_GATEWAY_TEST_RECOVERY_WAIT_MS);
-  const recoveryClaimTtlMs = Number(process.env.PI_GATEWAY_TEST_RECOVERY_CLAIM_TTL_MS);
   const recovery = {
     ...(Number.isSafeInteger(recoveryPollMs) && recoveryPollMs > 0 ? { pollIntervalMs: recoveryPollMs } : {}),
     ...(Number.isSafeInteger(recoveryWaitMs) && recoveryWaitMs > 0 ? { waitTimeoutMs: recoveryWaitMs } : {}),
-    ...(Number.isSafeInteger(recoveryClaimTtlMs) && recoveryClaimTtlMs > 0 ? { claimTtlMs: recoveryClaimTtlMs } : {}),
   };
   const recoveryOption = Object.keys(recovery).length > 0 ? { recovery } : {};
   const unexpectedMarker = process.env.PI_GATEWAY_TEST_UNEXPECTED_MARKER;

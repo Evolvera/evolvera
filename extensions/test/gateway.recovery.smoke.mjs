@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -93,14 +94,19 @@ function frameTexts(entries) {
   return entries.map(([sequence, data]) => frames([["", { sequence_number: sequence, ...data }]]));
 }
 function recoveryEvents(entries) {
-  return entries.map(([sequence, data], index) => ({
-    sequence,
-    eventId: `resp_live:${sequence}`,
-    eventType: data.type,
-    cursor: String(sequence),
-    confirmed: true,
-    frame: frameTexts(entries)[index],
-  }));
+  return entries.map(([sequence, data], index) => {
+    const item = data?.item;
+    const toolCallIds = item && item.type === "function_call" && typeof item.call_id === "string" ? [item.call_id] : [];
+    return {
+      sequence,
+      eventId: `resp_live:${sequence}`,
+      eventType: data.type,
+      cursor: String(sequence),
+      toolCallIds,
+      confirmed: true,
+      frame: frameTexts(entries)[index],
+    };
+  });
 }
 function assertEventInvariants(events, expectTerminal = "done") {
   assert.equal(events[0]?.type, "start", "stream did not start with start");
@@ -146,6 +152,7 @@ function createHarness(options = {}) {
     appendEntry: (checkpoint) => { entries.push(structuredClone(checkpoint)); },
     session: () => ({ sessionId: state.sessionId, leafId: state.leafId }),
     claimDirectory: () => claimDir,
+    ...(options.refreshBranch ? { refreshBranch: options.refreshBranch } : {}),
     timing: { pollIntervalMs: 5, waitTimeoutMs: 3_000, ...(options.timing ?? {}) },
     status: (text) => { statuses.push(text); },
     notify: (message, type) => { notices.push({ message, type }); },
@@ -658,27 +665,51 @@ console.log("gateway recovery smoke: durable per-step replay claim");
   };
   const first = acquireRecoveryClaim(base);
   assert.equal(first.acquired, true);
-  const second = acquireRecoveryClaim({ ...base, ttlMs: 60_000 });
+  const second = acquireRecoveryClaim(base);
   assert.equal(second.acquired, false);
   assert.equal(second.reason, "held");
   assert.equal(second.owner?.pid, process.pid);
   releaseRecoveryClaim({ path: first.handle.path, key: first.handle.key, token: "not-the-owner" });
   assert.equal(readRecoveryClaim(dir, key)?.state, "claimed", "a foreign owner released the claim");
   const claimFile = path.join(dir, `${key}.claim`);
-  const deadOwner = { ...readRecoveryClaim(dir, key), owner: { pid: 999_999, host: os.hostname(), token: "dead" }, expiresAt: Date.now() + 60_000 };
+  const claimedRecord = readRecoveryClaim(dir, key);
+  // an old claim with a live owner is never taken over, regardless of age or legacy expiry fields
+  const liveOld = {
+    ...claimedRecord,
+    createdAt: Date.now() - 24 * 60 * 60 * 1000,
+    expiresAt: Date.now() - 60_000,
+    state: "settled",
+  };
+  const liveRecord = { ...liveOld, state: "claimed" };
+  fs.writeFileSync(claimFile, JSON.stringify(liveRecord));
+  const liveAgain = acquireRecoveryClaim(base);
+  assert.equal(liveAgain.acquired, false, "a live owner lost the claim because of age");
+  assert.equal(liveAgain.reason, "held");
+  assert.equal(JSON.parse(fs.readFileSync(claimFile, "utf8")).owner.token, liveRecord.owner.token, "a live owner claim was rewritten");
+  // different host cannot be verified as dead: still fail closed
+  const foreignHost = { ...liveRecord, owner: { pid: 999_999, host: "some-other-host.invalid", token: "foreign-owner" } };
+  fs.writeFileSync(claimFile, JSON.stringify(foreignHost));
+  const foreign = acquireRecoveryClaim(base);
+  assert.equal(foreign.acquired, false, "an unverifiable owner claim was taken over");
+  assert.equal(foreign.reason, "held");
+  // dead owner on the same host is taken over atomically
+  const deadOwner = { ...liveRecord, owner: { pid: 999_999, host: os.hostname(), token: "dead" }, createdAt: Date.now() - 3_600_000 };
   fs.writeFileSync(claimFile, JSON.stringify(deadOwner));
   const takeoverDead = acquireRecoveryClaim(base);
   assert.equal(takeoverDead.acquired, true, "a dead owner claim blocked recovery");
   assert.notEqual(takeoverDead.handle.token, first.handle.token);
-  const expired = { ...readRecoveryClaim(dir, key), owner: { pid: process.pid, host: os.hostname(), token: "expired-owner" }, expiresAt: Date.now() - 1 };
-  fs.writeFileSync(claimFile, JSON.stringify(expired));
-  const takeoverExpired = acquireRecoveryClaim({ ...base, ttlMs: 60_000 });
-  assert.equal(takeoverExpired.acquired, true, "an expired claim blocked recovery");
-  settleRecoveryClaim(takeoverExpired.handle, "completed");
-  assert.equal(readRecoveryClaim(dir, key)?.state, "settled");
-  const afterSettle = acquireRecoveryClaim({ ...base, ttlMs: 1, now: Date.now() + 10_000 });
+  assert.equal(readRecoveryClaim(dir, key)?.owner.pid, process.pid);
+  assert.equal(readRecoveryClaim(dir, key)?.state, "claimed");
+  // a settled claim is immutable and never taken over, even with a dead owner and old timestamps
+  settleRecoveryClaim(takeoverDead.handle, "completed");
+  const settledContent = fs.readFileSync(claimFile, "utf8");
+  const settledDead = { ...JSON.parse(settledContent), owner: { pid: 999_999, host: os.hostname(), token: "dead-after-settle" }, createdAt: Date.now() - 1_000_000 };
+  fs.writeFileSync(claimFile, JSON.stringify(settledDead));
+  const settledSnapshot = fs.readFileSync(claimFile, "utf8");
+  const afterSettle = acquireRecoveryClaim(base);
   assert.equal(afterSettle.acquired, false, "a settled claim was reclaimable");
   assert.equal(afterSettle.reason, "held");
+  assert.equal(fs.readFileSync(claimFile, "utf8"), settledSnapshot, "a settled claim was rewritten");
   const otherKey = gatewayRecoveryClaimKey({
     origin: ORIGIN, account: ACCOUNT_A, sessionId: "s-claim", stepId: "step-other",
     logicalId: "req-other", idempotencyKey: `pi-${"8".repeat(40)}`,
@@ -687,6 +718,75 @@ console.log("gateway recovery smoke: durable per-step replay claim");
   assert.equal(other.acquired, true);
   assert.equal(acquireRecoveryClaim({ ...base, key: "../escape" }).acquired, false);
   console.log("  durable replay claim ok");
+}
+
+console.log("gateway recovery smoke: competing processes yield a single claim winner");
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-claim-race-"));
+  const sdkRoot = resolvePiSdkRoot(import.meta.url);
+  const jitiUrl = pathToFileURL(path.join(sdkRoot, "node_modules", "jiti", "lib", "jiti.mjs")).href;
+  const modulePath = path.join(repoRoot, "extensions/gateway/recovery-claim.ts");
+  const workerScript = `const { createJiti } = await import(${JSON.stringify(jitiUrl)});
+const jiti = createJiti(import.meta.url, { fsCache: false });
+const mod = await jiti.import(${JSON.stringify(modulePath)});
+const input = JSON.parse(process.env.CLAIM_INPUT);
+const result = mod.acquireRecoveryClaim(input);
+process.stdout.write(JSON.stringify(result));
+if (result.acquired) await new Promise((resolve) => setTimeout(resolve, Number(process.env.CLAIM_HOLD_MS ?? "0")));`;
+  const spawnWorker = (input, holdMs = 600) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", workerScript], {
+      env: { ...process.env, CLAIM_INPUT: JSON.stringify(input), CLAIM_HOLD_MS: String(holdMs) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        reject(new Error(`claim worker failed (${code}): ${stderr.slice(-500)}`));
+      }
+    });
+  });
+  for (let round = 0; round < 4; round += 1) {
+    const key = gatewayRecoveryClaimKey({
+      origin: ORIGIN, account: ACCOUNT_A, sessionId: "s-race", stepId: `step-race-${round}`,
+      logicalId: `req-race-${round}`, idempotencyKey: `pi-${String(round).repeat(40)}`,
+    });
+    const input = {
+      directory: dir, key, stepId: `step-race-${round}`, logicalId: `req-race-${round}`,
+      idempotencyKey: `pi-${String(round).repeat(40)}`, sessionId: "s-race",
+    };
+    const results = await Promise.all(Array.from({ length: 4 }, () => spawnWorker(input)));
+    const winners = results.filter((result) => result.acquired);
+    assert.equal(winners.length, 1, `round ${round}: ${winners.length} claim winners`);
+    assert.equal(readRecoveryClaim(dir, key)?.owner.token, winners[0].handle.token);
+  }
+  for (let round = 0; round < 3; round += 1) {
+    const key = gatewayRecoveryClaimKey({
+      origin: ORIGIN, account: ACCOUNT_A, sessionId: "s-takeover", stepId: `step-dead-${round}`,
+      logicalId: `req-dead-${round}`, idempotencyKey: `pi-${String(round + 4).repeat(40)}`,
+    });
+    const input = {
+      directory: dir, key, stepId: `step-dead-${round}`, logicalId: `req-dead-${round}`,
+      idempotencyKey: `pi-${String(round + 4).repeat(40)}`, sessionId: "s-takeover",
+    };
+    const dead = {
+      version: 1, key, stepId: input.stepId, logicalId: input.logicalId, idempotencyKey: input.idempotencyKey,
+      sessionId: input.sessionId,
+      owner: { pid: 999_999, host: os.hostname(), token: "dead-owner" },
+      state: "claimed", createdAt: Date.now() - 86_400_000,
+    };
+    fs.writeFileSync(path.join(dir, `${key}.claim`), JSON.stringify(dead));
+    const results = await Promise.all(Array.from({ length: 4 }, () => spawnWorker(input)));
+    const winners = results.filter((result) => result.acquired);
+    assert.equal(winners.length, 1, `takeover round ${round}: ${winners.length} winners`);
+    assert.equal(readRecoveryClaim(dir, key)?.owner.token, winners[0].handle.token);
+  }
+  console.log("  single claim winner ok");
 }
 
 console.log("gateway recovery smoke: replay fails closed when the claim is held or settled");
@@ -823,6 +923,60 @@ console.log("gateway recovery smoke: ambiguous failures preserve the checkpoint 
   assert.match(denied.last.error.errorMessage, /budget_exhausted/);
   assert.equal(confirmedHarness.entries.at(-1).state, "failed", "a confirmed pre-stream rejection did not close the checkpoint");
   console.log("  checkpoint preservation on ambiguous failures ok");
+}
+
+console.log("gateway recovery smoke: branch revalidation runs under the claim and releases it when the step progressed");
+{
+  let refreshedBranch;
+  const harness = createHarness({ refreshBranch: () => refreshedBranch });
+  const checkpoint = {
+    version: 1, stepId: "step-under-claim", idempotencyKey: `pi-${"e".repeat(40)}`,
+    route: { provider: "openai", operation: "responses", routeId: "route-resp-a", model: "gpt-6.3-astra" },
+    origin: ORIGIN, account: ACCOUNT_A, credentialRef: gatewayRecoveryCredentialRef(TOKEN_A),
+    sessionId: harness.state.sessionId, branchLeafId: "leaf-1", state: "pending", updatedAt: 1,
+  };
+  const toolEntries = [
+    [1, { type: "response.created", response: { id: "resp_under" } }],
+    [2, { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: "" } }],
+    [3, { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: JSON.stringify({ path: "notes.txt" }) } }],
+    [4, { type: "response.completed", response: { id: "resp_under", status: "completed", output: [], usage: { input_tokens: 6, output_tokens: 3, total_tokens: 9 } } }],
+  ];
+  const events = recoveryEvents(toolEntries);
+  harness.simulator.recovery.put({
+    id: "req-under-claim", idempotencyKey: checkpoint.idempotencyKey, credential: TOKEN_A,
+    status: "succeeded", resumeSupported: true, events,
+  });
+  const staleBranch = [
+    { id: "leaf-1", type: "message", message: { role: "user", content: "oi" } },
+    { id: "cp-under", parentId: "leaf-1", type: "custom", customType: "gateway-recovery", data: checkpoint },
+  ];
+  const key = gatewayRecoveryClaimKey({
+    origin: ORIGIN, account: ACCOUNT_A, sessionId: harness.state.sessionId, stepId: checkpoint.stepId,
+    logicalId: "req-under-claim", idempotencyKey: checkpoint.idempotencyKey,
+  });
+  refreshedBranch = [...staleBranch, {
+    id: "msg-tool", parentId: "leaf-1", type: "message",
+    message: { role: "assistant", content: [{ type: "toolCall", id: "call_1|fc_1", name: "read", arguments: {} }] },
+  }];
+  const overlapPrepared = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch: staleBranch });
+  assert.equal(overlapPrepared.kind, "unavailable");
+  assert.equal(overlapPrepared.code, "tool_effect_uncertain");
+  assert.equal(readRecoveryClaim(harness.claimDir, key), undefined, "claim was not released after the tool revalidation");
+  assert.equal(harness.recovery.takeReplay({ profile: harness.profile, route: checkpoint.route }), undefined);
+  refreshedBranch = [...staleBranch, {
+    id: "cp-done", parentId: "leaf-1", type: "custom", customType: "gateway-recovery",
+    data: { ...checkpoint, state: "completed", updatedAt: 2 },
+  }];
+  const completedPrepared = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch: staleBranch });
+  assert.equal(completedPrepared.kind, "cancelled");
+  assert.equal(readRecoveryClaim(harness.claimDir, key), undefined, "claim was not released when the step was already complete");
+  refreshedBranch = staleBranch;
+  const ready = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch: staleBranch });
+  assert.equal(ready.kind, "replay");
+  assert.equal(readRecoveryClaim(harness.claimDir, key)?.state, "claimed");
+  harness.recovery.discardPreparedReplay();
+  assert.equal(readRecoveryClaim(harness.claimDir, key), undefined, "a discarded replay kept the claim");
+  console.log("  branch revalidation under the claim ok");
 }
 
 console.log("gateway recovery smoke: PASS");
