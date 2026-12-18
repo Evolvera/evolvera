@@ -65,3 +65,21 @@ export async function loadJiti(importMetaUrl) {
   const jitiUrl = pathToFileURL(path.join(packageRoot, "node_modules", "jiti", "lib", "jiti.mjs")).href;
   return import(jitiUrl);
 }
+
+/**
+ * Create a jiti instance that resolves the same pi-ai extension alias the PI extension loader
+ * provides, so repository extensions importing "@earendil-works/pi-ai" load in isolated tests.
+ */
+export async function createSdkJiti(importMetaUrl) {
+  const packageRoot = resolvePiSdkRoot(importMetaUrl);
+  const { createJiti } = await loadJiti(importMetaUrl);
+  const dist = path.join(packageRoot, "node_modules", "@earendil-works", "pi-ai", "dist");
+  return createJiti(importMetaUrl, {
+    fsCache: false,
+    alias: {
+      "@earendil-works/pi-ai": path.join(dist, "compat.js"),
+      "@earendil-works/pi-ai/compat": path.join(dist, "compat.js"),
+      "@earendil-works/pi-ai/models": path.join(dist, "models.js"),
+    },
+  });
+}

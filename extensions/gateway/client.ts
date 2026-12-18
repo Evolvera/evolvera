@@ -266,6 +266,21 @@ function statusMessage(code: GatewayErrorCode, status: number): string {
   return `Gateway request failed with HTTP ${status}.`;
 }
 
+export function gatewayErrorFromHttp(status: number, parsed: unknown, headers: Headers, fallbackRequestId: string): GatewayError {
+  const native = nativeError(parsed);
+  const code = statusCode(status, native.code);
+  return new GatewayError(statusMessage(code, status), {
+    code,
+    status,
+    requestId: native.requestId ?? headers.get("x-request-id") ?? fallbackRequestId,
+    retryAfter: headers.get("retry-after") ?? undefined,
+    retryable: native.retryable,
+    bindingRule: native.bindingRule,
+    nativeCode: native.code,
+    nativeMessage: native.message,
+  });
+}
+
 function sameProviderScope(left: GatewayProvider, right: GatewayProvider): boolean {
   return left.health === right.health
     && left.name === right.name
@@ -529,18 +544,7 @@ export class GatewayClient {
         if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
         return undefined;
       }) as unknown;
-      const native = nativeError(parsed);
-      const code = statusCode(response.status, native.code);
-      throw new GatewayError(statusMessage(code, response.status), {
-        code,
-        status: response.status,
-        requestId: native.requestId ?? response.headers.get("x-request-id") ?? requestId,
-        retryAfter: response.headers.get("retry-after") ?? undefined,
-        retryable: native.retryable,
-        bindingRule: native.bindingRule,
-        nativeCode: native.code,
-        nativeMessage: native.message,
-      });
+      throw gatewayErrorFromHttp(response.status, parsed, response.headers, requestId);
     }
     if (options.stream) {
       const contentType = response.headers.get("content-type") ?? "";

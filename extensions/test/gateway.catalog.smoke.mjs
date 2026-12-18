@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { establishIsolation, sandboxRoot } from "./lib/isolated-test.mjs";
-import { loadJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
+import { createSdkJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
 
 await establishIsolation(import.meta.url);
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const sandbox = sandboxRoot();
 const sdkRoot = resolvePiSdkRoot(import.meta.url);
 const sdk = await import(new URL(`file://${sdkRoot}/dist/index.js`).href);
-const { createJiti } = await loadJiti(import.meta.url);
-const jiti = createJiti(import.meta.url, { fsCache: false });
+const jiti = await createSdkJiti(import.meta.url);
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { GatewayClient, GatewayError, GATEWAY_CATALOG_MAX_PAGE_ITEMS, GATEWAY_CATALOG_MAX_RESPONSE_BYTES } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
 const { GatewayCatalogStore, projectGatewayCatalog, gatewayRouteModelId, GATEWAY_CATALOG_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
@@ -577,9 +576,10 @@ console.log("gateway catalog smoke: provider publication and authorization");
   assert.equal(streamEvents.length, 1);
   assert.equal(streamEvents[0].type, "error");
   assert.equal(streamEvents[0].error.stopReason, "error");
-  assert.match(streamEvents[0].error.errorMessage, /transport is not part of this catalog delivery/);
+  assert.match(streamEvents[0].error.errorMessage, /requires a request transcript/);
+  assert.match(streamEvents[0].error.errorMessage, /No request was sent/);
   assert.equal(streamEvents[0].error.usage.input, 0);
-  assert.equal(simulator.requests().length, mark, "model selection or local transport error sent a request");
+  assert.equal(simulator.requests().length, mark, "model selection or incomplete inference call sent a request");
 
   simulator.revoke(tokenA);
   await assert.rejects(provider.refreshModels(refreshContext().context), (error) => error instanceof GatewayError && error.code === "unauthorized");

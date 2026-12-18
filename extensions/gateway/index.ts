@@ -14,6 +14,7 @@ import {
 import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, readGatewayIdentity } from "./identity.js";
 import { requestSecret } from "./secret-input.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
+import { createGatewayInferenceLedger, type GatewayInferenceLedger, type GatewayInferenceLimits } from "./inference.js";
 
 interface ProfileReference {
   origin: string;
@@ -57,10 +58,11 @@ interface CommandContext {
   };
 }
 
-interface GatewayDependencies {
+export interface GatewayDependencies {
   vault: GatewayVault;
   fetchImpl?: typeof fetch;
   allowLoopback?: boolean;
+  inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits> };
 }
 
 const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
@@ -201,7 +203,8 @@ export const GATEWAY_EXTENSION_COMPATIBILITY: GatewayCatalogCompatibilityExport 
 });
 
 export function createGatewayExtension(dependencies: GatewayDependencies) {
-  return (pi: ExtensionAPI): void => {
+  const inferenceLedger = dependencies.inference?.ledger ?? createGatewayInferenceLedger();
+  const extension = (pi: ExtensionAPI): void => {
     let session: SessionState | undefined;
     const catalog = new GatewayCatalogStore();
     const allowLoopback = dependencies.allowLoopback ?? false;
@@ -353,6 +356,12 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       clientFor: clientForProfile,
       onUnauthorized: handleCatalogUnauthorized,
       onForbidden: handleCatalogForbidden,
+      inference: {
+        ledger: inferenceLedger,
+        ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
+        ...(dependencies.inference?.limits ? { limits: dependencies.inference.limits } : {}),
+        signal: () => session?.controller.signal,
+      },
     };
     pi.registerProvider(createGatewayProvider(host) as never);
 
@@ -554,6 +563,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       },
     });
   };
+  return Object.assign(extension, { inferenceLedger });
 }
 
 export default function gatewayExtension(pi: ExtensionAPI): void {

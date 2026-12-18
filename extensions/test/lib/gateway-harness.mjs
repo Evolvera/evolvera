@@ -51,10 +51,40 @@ export async function startSimulatorOrigin(simulator, certificate, options = {})
       });
       const responseHeaders = {};
       syntheticResponse.headers.forEach((value, name) => { responseHeaders[name] = value; });
-      const payload = Buffer.from(await syntheticResponse.arrayBuffer());
       record.status = syntheticResponse.status;
       response.writeHead(syntheticResponse.status, responseHeaders);
-      response.end(payload);
+      response.flushHeaders?.();
+      if (!syntheticResponse.body) {
+        response.end();
+        return;
+      }
+      const reader = syntheticResponse.body.getReader();
+      let closed = false;
+      response.once("close", () => {
+        closed = true;
+        reader.cancel().catch(() => undefined);
+      });
+      try {
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (closed) break;
+          if (value && value.byteLength) {
+            if (!response.write(Buffer.from(value))) {
+              await new Promise((resolve) => {
+                const settle = () => resolve(undefined);
+                response.once("drain", settle);
+                response.once("close", settle);
+              });
+            }
+          }
+        }
+        if (!closed) response.end();
+      } catch (error) {
+        if (!closed) response.destroy(error instanceof Error ? error : new Error("Synthetic stream failed."));
+      } finally {
+        reader.releaseLock();
+      }
     } catch (error) {
       record.status = 500;
       response.writeHead(500, { "content-type": "application/json" });
