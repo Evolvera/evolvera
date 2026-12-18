@@ -10,10 +10,17 @@ import {
   type GatewayRequestStatus,
 } from "./contract.js";
 import type { GatewayInferenceRouteRef } from "./inference-state.js";
+import {
+  acquireRecoveryClaim,
+  gatewayRecoveryClaimKey,
+  releaseRecoveryClaim,
+  settleRecoveryClaim,
+  type GatewayRecoveryClaimHandle,
+} from "./recovery-claim.js";
 
 export type { GatewayJobEvent, GatewayJobState, GatewayRequestStatus } from "./contract.js";
 
-export type GatewayRecoveryCheckpointState = "pending" | "completed" | "failed" | "aborted";
+export type GatewayRecoveryCheckpointState = "pending" | "cancel_pending" | "completed" | "failed" | "aborted";
 
 export interface GatewayRecoveryCheckpoint {
   readonly version: 1;
@@ -60,6 +67,9 @@ export interface GatewayRecoveryStreamReconnect {
 export interface GatewayRecoveryUnavailable {
   readonly code: string;
   readonly detail: string;
+  readonly terminal?: boolean;
+  readonly terminalState?: "failed" | "aborted";
+  readonly status?: string;
 }
 
 export interface GatewayRecoveryStreamOutcome {
@@ -85,13 +95,14 @@ export interface GatewayRecoveryInferenceHooks {
   takeReplay(input: { profile: GatewayCatalogProfile; route: GatewayInferenceRouteRef }): GatewayRecoveryReplayPlan | undefined;
   openReplay(input: { plan: GatewayRecoveryReplayPlan; profile: GatewayCatalogProfile; signal?: AbortSignal }): Promise<GatewayRecoveryStreamReconnect | undefined>;
   onReplaySettled(input: { plan: GatewayRecoveryReplayPlan; outcome: "completed" | "failed" | "aborted" }): void;
+  releaseClaim(stepId: string): void;
 }
 
 export type GatewayRecoveryResume =
   | { readonly kind: "stream"; readonly stream: ReadableStream<Uint8Array>; readonly requestId: string }
   | { readonly kind: "cancel-pending"; readonly status: string }
   | { readonly kind: "uncertain"; readonly status: string }
-  | { readonly kind: "unavailable"; readonly reason: string };
+  | { readonly kind: "unavailable"; readonly reason: string; readonly terminal?: boolean };
 
 export interface GatewayRecoveryWaitResult {
   readonly kind: "status" | "not-found" | "timeout" | "cancelled" | "error";
@@ -139,7 +150,7 @@ export function parseRecoveryCheckpoint(value: unknown): GatewayRecoveryCheckpoi
     || !(record.logicalId === undefined || boundedString(record.logicalId, 200))
     || !(record.cursor === undefined || boundedString(record.cursor, 500))
     || !(record.confirmedSequence === undefined || (typeof record.confirmedSequence === "number" && Number.isSafeInteger(record.confirmedSequence) && record.confirmedSequence >= 0))
-    || !(state === "pending" || state === "completed" || state === "failed" || state === "aborted")
+    || !(state === "pending" || state === "cancel_pending" || state === "completed" || state === "failed" || state === "aborted")
     || typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) {
     return undefined;
   }
@@ -175,6 +186,7 @@ export function parseRecoveryCheckpoint(value: unknown): GatewayRecoveryCheckpoi
 
 export interface GatewayRecoveryBranchEntry {
   readonly id?: string;
+  readonly parentId?: string | null;
   readonly type?: string;
   readonly customType?: string;
   readonly data?: unknown;
@@ -212,7 +224,7 @@ export function restorePendingRecovery(input: GatewayRecoveryRestoreInput): Gate
     latestCheckpoint = checkpoint;
   }
   if (!latestCheckpoint) return { reason: "none" };
-  const pending = [...latest.values()].filter((checkpoint) => checkpoint.state === "pending");
+  const pending = [...latest.values()].filter((checkpoint) => checkpoint.state === "pending" || checkpoint.state === "cancel_pending");
   if (pending.length === 0) return { reason: "none" };
   const candidate = pending[pending.length - 1];
   if (candidate.sessionId !== sessionId) return { reason: "session" };
@@ -389,7 +401,26 @@ export async function resumeRecoveryJob(
   if (result.kind === "stream") return { kind: "stream", stream: result.body, requestId: result.requestId };
   if (result.kind === "cancel-pending") return { kind: "cancel-pending", status: result.status };
   if (result.kind === "uncertain") return { kind: "uncertain", status: result.status };
-  return { kind: "unavailable", reason: `the job ended with status ${result.status} and has no safe event replay` };
+  const terminal = result.status === "failed" || result.status === "cancelled" || result.status === "expired" || result.status === "succeeded";
+  return { kind: "unavailable", reason: `the job ended with status ${result.status} and has no safe event replay`, ...(terminal ? { terminal: true } : {}) };
+}
+
+async function waitForCancellationOutcome(
+  client: GatewayClient,
+  input: GatewayRecoveryLookupInput,
+  timing: GatewayRecoveryTiming,
+  now: () => number = Date.now,
+): Promise<string | undefined> {
+  const deadline = now() + timing.waitTimeoutMs;
+  for (;;) {
+    const lookup = await readRecoveryStatus(client, input, undefined).catch(() => undefined);
+    if (!lookup || lookup.kind !== "status") return undefined;
+    const status = lookup.status.status;
+    if (status !== "cancel_pending" && status !== "recovering") return status;
+    if (now() >= deadline) return undefined;
+    const waited = await abortableDelay(timing.pollIntervalMs, undefined);
+    if (!waited) return undefined;
+  }
 }
 
 export async function cancelRecoveryJob(
@@ -435,6 +466,9 @@ export interface GatewayRecoveryControllerOptions {
   readonly timing?: Partial<GatewayRecoveryTiming>;
   readonly status?: (text: string | undefined) => void;
   readonly notify?: (message: string, type?: "info" | "warning" | "error") => void;
+  readonly claimDirectory?: () => string | undefined;
+  readonly claimTtlMs?: number;
+  readonly refreshBranch?: () => readonly GatewayRecoveryBranchEntry[] | undefined;
 }
 
 export type GatewayReplayPreparation =
@@ -442,7 +476,7 @@ export type GatewayReplayPreparation =
   | { readonly kind: "not-found" }
   | { readonly kind: "cancel-pending"; readonly requestId?: string }
   | { readonly kind: "cancelled" }
-  | { readonly kind: "unavailable"; readonly code: string; readonly detail: string };
+  | { readonly kind: "unavailable"; readonly code: string; readonly detail: string; readonly terminal?: boolean; readonly terminalState?: "failed" | "aborted"; readonly status?: string };
 
 interface PreparedReplay {
   readonly plan: GatewayRecoveryReplayPlan;
@@ -455,11 +489,14 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
   private readonly options: GatewayRecoveryControllerOptions;
   private readonly timing: GatewayRecoveryTiming;
   private readonly pending = new Map<string, GatewayRecoveryCheckpoint>();
+  private readonly claimTtlMs?: number;
   private prepared?: PreparedReplay;
+  private claim?: { readonly handle: GatewayRecoveryClaimHandle; readonly stepId: string };
 
   constructor(options: GatewayRecoveryControllerOptions) {
     this.options = options;
     this.timing = recoveryTiming(options.timing);
+    if (Number.isSafeInteger(options.claimTtlMs) && (options.claimTtlMs ?? 0) > 0) this.claimTtlMs = options.claimTtlMs;
   }
 
   pendingForStep(stepId: string): GatewayRecoveryCheckpoint | undefined {
@@ -467,12 +504,46 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
   }
 
   restorePending(checkpoint: GatewayRecoveryCheckpoint): void {
-    if (checkpoint.state !== "pending") return;
+    if (checkpoint.state !== "pending" && checkpoint.state !== "cancel_pending") return;
     if (!this.pending.has(checkpoint.stepId)) this.pending.set(checkpoint.stepId, checkpoint);
   }
 
   completeStep(stepId: string): void {
     this.onTerminal({ stepId, state: "completed" });
+  }
+
+  markCancelPending(input: { stepId: string; requestId?: string; logicalId?: string }): void {
+    const current = this.pending.get(input.stepId);
+    if (!current) return;
+    const logicalId = input.logicalId ?? input.requestId ?? current.logicalId;
+    const next: GatewayRecoveryCheckpoint = {
+      ...current,
+      ...(logicalId ? { logicalId } : {}),
+      state: "cancel_pending",
+      updatedAt: Date.now(),
+    };
+    this.pending.set(next.stepId, next);
+    this.options.appendEntry(next);
+  }
+
+  releaseClaim(stepId?: string): void {
+    const claim = this.claim;
+    if (!claim) return;
+    if (stepId !== undefined && claim.stepId !== stepId) return;
+    this.claim = undefined;
+    releaseRecoveryClaim(claim.handle);
+  }
+
+  prepareForShutdown(): void {
+    this.discardPreparedReplay();
+    this.releaseClaim();
+  }
+
+  private settleClaim(outcome: string): void {
+    const claim = this.claim;
+    if (!claim) return;
+    this.claim = undefined;
+    settleRecoveryClaim(claim.handle, outcome);
   }
 
   onBeforeSend(input: {
@@ -509,9 +580,11 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
 
   onTerminal(input: { stepId: string; state: "completed" | "failed" | "aborted" }): void {
     const current = this.pending.get(input.stepId);
-    if (!current) return;
-    this.pending.delete(input.stepId);
-    this.options.appendEntry({ ...current, state: input.state, updatedAt: Date.now() });
+    if (current) {
+      this.pending.delete(input.stepId);
+      this.options.appendEntry({ ...current, state: input.state, updatedAt: Date.now() });
+    }
+    if (this.claim?.stepId === input.stepId) this.settleClaim(input.state);
   }
 
   async recoverStream(input: GatewayRecoveryStreamContext): Promise<GatewayRecoveryStreamOutcome | undefined> {
@@ -544,13 +617,31 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     const requestId = status.id ?? input.logicalId;
     if (!requestId) return { unavailable: { code: "recovery_blocked", detail: "the Gateway did not return a request ID" } };
     if (status.status === "cancel_pending") {
-      return { unavailable: { code: "recovery_cancel_pending", detail: "cancellation is pending on the Gateway" } };
+      return { unavailable: { code: "recovery_cancel_pending", detail: "cancellation is pending on the Gateway", status: status.status } };
+    }
+    const statusTerminal = status.status === "failed" || status.status === "cancelled" || status.status === "expired" ? status.status : undefined;
+    if (statusTerminal) {
+      return {
+        unavailable: {
+          code: "recovery_blocked",
+          detail: `the Gateway reported terminal status ${statusTerminal} (resume_supported=${status.resumeSupported})`,
+          terminal: true,
+          terminalState: statusTerminal === "cancelled" ? "aborted" : "failed",
+          status: statusTerminal,
+        },
+      };
     }
     if (!status.resumeSupported) {
-      return { unavailable: { code: "recovery_blocked", detail: `the Gateway reports resume_supported=false for status ${status.status}` } };
+      return {
+        unavailable: {
+          code: "recovery_blocked",
+          detail: `the Gateway reports resume_supported=false for status ${status.status}`,
+          ...(status.status === "succeeded" ? { terminal: true, terminalState: "failed" as const, status: status.status } : {}),
+        },
+      };
     }
     if (status.status !== "succeeded" && status.status !== "uncertain" && status.status !== "recovering") {
-      return { unavailable: { code: "recovery_blocked", detail: `the Gateway reported terminal status ${status.status}` } };
+      return { unavailable: { code: "recovery_blocked", detail: `the Gateway reported status ${status.status}` } };
     }
     let job: GatewayJobState;
     try {
@@ -566,10 +657,28 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     }
     if (input.signal?.aborted || !this.options.isProfileActive(input.profile)) return undefined;
     if (job.status === "cancel_pending") {
-      return { unavailable: { code: "recovery_cancel_pending", detail: "cancellation is pending on the Gateway" } };
+      return { unavailable: { code: "recovery_cancel_pending", detail: "cancellation is pending on the Gateway", status: job.status } };
+    }
+    const jobTerminal = job.status === "failed" || job.status === "cancelled" || job.status === "expired" ? job.status : undefined;
+    if (jobTerminal) {
+      return {
+        unavailable: {
+          code: "recovery_blocked",
+          detail: `the Gateway job ended with status ${jobTerminal} (resume_supported=${job.resumeSupported})`,
+          terminal: true,
+          terminalState: jobTerminal === "cancelled" ? "aborted" : "failed",
+          status: jobTerminal,
+        },
+      };
     }
     if (!job.resumeSupported || (job.status !== "succeeded" && job.status !== "uncertain" && job.status !== "recovering" && job.status !== "running")) {
-      return { unavailable: { code: "recovery_blocked", detail: `safe replay is not available for job status ${job.status}` } };
+      return {
+        unavailable: {
+          code: "recovery_blocked",
+          detail: `safe replay is not available for job status ${job.status}`,
+          ...(job.status === "succeeded" ? { terminal: true, terminalState: "failed" as const, status: job.status } : {}),
+        },
+      };
     }
     const after = liveResumeAfter({ ...(input.cursor ? { cursor: input.cursor } : {}), deliveredEvents: input.deliveredEvents }, job.events);
     let resumed: GatewayRecoveryResume;
@@ -595,12 +704,12 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
       };
     }
     if (resumed.kind === "cancel-pending") {
-      return { unavailable: { code: "recovery_cancel_pending", detail: "cancellation is pending on the Gateway" } };
+      return { unavailable: { code: "recovery_cancel_pending", detail: "cancellation is pending on the Gateway", status: resumed.status } };
     }
     if (resumed.kind === "uncertain") {
       return { unavailable: { code: "recovery_blocked", detail: "safe replay is not available; the job cannot resume from the confirmed cursor" } };
     }
-    return { unavailable: { code: "recovery_blocked", detail: resumed.reason } };
+    return { unavailable: { code: "recovery_blocked", detail: resumed.reason, ...(resumed.terminal ? { terminal: true, terminalState: "failed" as const } : {}) } };
   }
 
   onExplicitAbort(input: {
@@ -633,23 +742,46 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
         return;
       }
       if (outcome.kind === "pending") {
-        this.onTerminal({ stepId: input.stepId, state: "aborted" });
+        const requestId = outcome.requestId ?? input.logicalId;
+        const finalStatus = await waitForCancellationOutcome(client, {
+          ...(requestId ? { logicalId: requestId } : {}),
+          idempotencyKey: input.idempotencyKey,
+        }, this.timing);
+        if (!this.options.isProfileActive(profile)) {
+          this.markCancelPending({ stepId: input.stepId, ...(requestId ? { requestId } : {}), ...(input.logicalId ? { logicalId: input.logicalId } : {}) });
+          return;
+        }
+        if (finalStatus === "cancelled") {
+          this.onTerminal({ stepId: input.stepId, state: "aborted" });
+          this.options.notify?.(`Gateway request cancelled and confirmed.${reference}`, "info");
+          this.options.status?.(undefined);
+          return;
+        }
+        if (finalStatus === "succeeded" || finalStatus === "failed" || finalStatus === "expired") {
+          this.onTerminal({ stepId: input.stepId, state: finalStatus === "succeeded" ? "aborted" : "failed" });
+          this.options.notify?.(`Gateway request finished with status ${finalStatus} while cancellation was pending.${reference}`, "warning");
+          this.options.status?.(undefined);
+          return;
+        }
+        this.releaseClaim(input.stepId);
+        this.markCancelPending({ stepId: input.stepId, ...(requestId ? { requestId } : {}), ...(input.logicalId ? { logicalId: input.logicalId } : {}) });
         this.options.notify?.(`Gateway cancellation pending; wait for state confirmation.${reference}`, "warning");
         this.options.status?.("Cancelamento pendente");
         return;
       }
       if (outcome.kind === "not-cancellable") {
-        this.onTerminal({ stepId: input.stepId, state: "aborted" });
+        this.onTerminal({ stepId: input.stepId, state: outcome.status === "failed" || outcome.status === "expired" ? "failed" : "aborted" });
         const detail = outcome.status ? ` Current Gateway state: ${outcome.status}.` : "";
         this.options.notify?.(`Gateway request could not be cancelled.${detail}${reference}`, "warning");
         return;
       }
       if (outcome.kind === "not-found") {
-        this.onTerminal({ stepId: input.stepId, state: "aborted" });
-        this.options.notify?.("Gateway has no cancellable record for this request.", "warning");
+        this.releaseClaim(input.stepId);
+        this.options.notify?.(`Gateway has no cancellable record for this request; the outcome could not be confirmed.${reference}`, "warning");
         return;
       }
       if (outcome.kind === "unavailable") {
+        this.releaseClaim(input.stepId);
         this.options.notify?.(`Gateway cancellation could not be confirmed.${reference}`, "warning");
       }
     })();
@@ -668,9 +800,13 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     } catch {
       return { kind: "unavailable", code: "recovery_blocked", detail: "the Gateway client for recovery is not available" };
     }
+    const branch = this.options.refreshBranch?.() ?? input.branch;
+    const refreshed = restorePendingRecovery({ branch, profile: input.profile, sessionId: input.checkpoint.sessionId });
+    if (!refreshed.checkpoint || refreshed.checkpoint.stepId !== input.checkpoint.stepId) return { kind: "cancelled" };
+    const checkpoint = refreshed.checkpoint;
     const wait = await waitForRecoveryStatus(client, {
-      ...(input.checkpoint.logicalId ? { logicalId: input.checkpoint.logicalId } : {}),
-      idempotencyKey: input.checkpoint.idempotencyKey,
+      ...(checkpoint.logicalId ? { logicalId: checkpoint.logicalId } : {}),
+      idempotencyKey: checkpoint.idempotencyKey,
     }, {
       timing: this.timing,
       ...(input.signal ? { signal: input.signal } : {}),
@@ -680,16 +816,34 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     if (input.signal?.aborted) return { kind: "cancelled" };
     if (!this.options.isProfileActive(input.profile)) return { kind: "cancelled" };
     if (wait.kind === "cancelled") return { kind: "cancelled" };
-    if (wait.kind === "error") return { kind: "unavailable", code: wait.code ?? "recovery_blocked", detail: "the Gateway recovery metadata could not be read" };
+    if (wait.kind === "error") return { kind: "unavailable", code: "recovery_blocked", detail: "the Gateway recovery metadata could not be read" };
     if (wait.kind === "not-found") return { kind: "not-found" };
     if (wait.kind === "timeout") return { kind: "unavailable", code: "recovery_blocked", detail: "the Gateway did not finish coordinating retries within the wait window" };
     const status = wait.status;
-    const requestId = status.id ?? input.checkpoint.logicalId;
+    const requestId = status.id ?? checkpoint.logicalId;
     if (!requestId) return { kind: "unavailable", code: "recovery_blocked", detail: "the Gateway did not return a request ID" };
     if (status.status === "cancel_pending") return { kind: "cancel-pending", requestId };
-    if (!status.resumeSupported) return { kind: "unavailable", code: "recovery_blocked", detail: `the Gateway reports resume_supported=false for status ${status.status}` };
+    const statusTerminal = status.status === "failed" || status.status === "cancelled" || status.status === "expired" ? status.status : undefined;
+    if (statusTerminal) {
+      return {
+        kind: "unavailable",
+        code: "recovery_blocked",
+        detail: `the Gateway reported terminal status ${statusTerminal} (resume_supported=${status.resumeSupported})`,
+        terminal: true,
+        terminalState: statusTerminal === "cancelled" ? "aborted" : "failed",
+        status: statusTerminal,
+      };
+    }
+    if (!status.resumeSupported) {
+      return {
+        kind: "unavailable",
+        code: "recovery_blocked",
+        detail: `the Gateway reports resume_supported=false for status ${status.status}`,
+        ...(status.status === "succeeded" ? { terminal: true, terminalState: "failed" as const, status: status.status } : {}),
+      };
+    }
     if (status.status !== "succeeded" && status.status !== "uncertain" && status.status !== "recovering") {
-      return { kind: "unavailable", code: "recovery_blocked", detail: `the Gateway reported terminal status ${status.status}` };
+      return { kind: "unavailable", code: "recovery_blocked", detail: `the Gateway reported status ${status.status}` };
     }
     let job: GatewayJobState;
     try {
@@ -703,12 +857,31 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     if (input.signal?.aborted) return { kind: "cancelled" };
     if (!this.options.isProfileActive(input.profile)) return { kind: "cancelled" };
     if (job.status === "cancel_pending") return { kind: "cancel-pending", requestId };
-    if (!job.resumeSupported || (job.status !== "succeeded" && job.status !== "uncertain" && job.status !== "recovering" && job.status !== "running")) {
-      return { kind: "unavailable", code: "recovery_blocked", detail: `safe replay is not available for job status ${job.status}` };
+    const jobTerminal = job.status === "failed" || job.status === "cancelled" || job.status === "expired" ? job.status : undefined;
+    if (jobTerminal) {
+      return {
+        kind: "unavailable",
+        code: "recovery_blocked",
+        detail: `the Gateway job ended with status ${jobTerminal} (resume_supported=${job.resumeSupported})`,
+        terminal: true,
+        terminalState: jobTerminal === "cancelled" ? "aborted" : "failed",
+        status: jobTerminal,
+      };
     }
-    const after = input.checkpoint.confirmedSequence ?? 0;
+    if (!job.resumeSupported || (job.status !== "succeeded" && job.status !== "uncertain" && job.status !== "recovering" && job.status !== "running")) {
+      return {
+        kind: "unavailable",
+        code: "recovery_blocked",
+        detail: `safe replay is not available for job status ${job.status}`,
+        ...(job.status === "succeeded" ? { terminal: true, terminalState: "failed" as const, status: job.status } : {}),
+      };
+    }
+    const after = checkpoint.confirmedSequence ?? 0;
+    const latestBranch = this.options.refreshBranch?.() ?? branch;
+    const latestRestored = restorePendingRecovery({ branch: latestBranch, profile: input.profile, sessionId: input.checkpoint.sessionId });
+    if (!latestRestored.checkpoint || latestRestored.checkpoint.stepId !== checkpoint.stepId) return { kind: "cancelled" };
     const eventCallIds = recoveryEventsToolCalls(job.events, after);
-    const persisted = recoveryBranchToolCalls(input.branch);
+    const persisted = recoveryBranchToolCalls(latestBranch);
     const overlap = overlappingToolCalls(eventCallIds, persisted);
     if (overlap.length > 0) {
       return {
@@ -718,13 +891,54 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
       };
     }
     if (!this.options.isProfileActive(input.profile)) return { kind: "cancelled" };
+    const directory = this.options.claimDirectory?.();
+    if (!directory) {
+      return {
+        kind: "unavailable",
+        code: "replay_claimed",
+        detail: "a durable replay claim could not be established; safe replay could not be guaranteed and no tool will run again",
+      };
+    }
+    const sessionId = this.options.session()?.sessionId ?? input.checkpoint.sessionId;
+    const acquisition = acquireRecoveryClaim({
+      directory,
+      key: gatewayRecoveryClaimKey({
+        origin: input.profile.origin,
+        account: input.profile.account,
+        sessionId,
+        stepId: checkpoint.stepId,
+        logicalId: requestId,
+        idempotencyKey: checkpoint.idempotencyKey,
+      }),
+      stepId: checkpoint.stepId,
+      logicalId: requestId,
+      idempotencyKey: checkpoint.idempotencyKey,
+      sessionId,
+      ...(this.claimTtlMs !== undefined ? { ttlMs: this.claimTtlMs } : {}),
+      now: Date.now(),
+    });
+    if (!acquisition.acquired) {
+      return {
+        kind: "unavailable",
+        code: "replay_claimed",
+        detail: acquisition.reason === "held"
+          ? "another PI process already claimed the replay for this step; safe replay could not be guaranteed here and no tool will run again"
+          : "the durable replay claim could not be written; safe replay could not be guaranteed and no tool will run again",
+      };
+    }
+    this.releaseClaim();
+    this.claim = { handle: acquisition.handle, stepId: checkpoint.stepId };
+    if (!this.options.isProfileActive(input.profile)) {
+      this.releaseClaim(checkpoint.stepId);
+      return { kind: "cancelled" };
+    }
     const plan: GatewayRecoveryReplayPlan = {
-      stepId: input.checkpoint.stepId,
-      idempotencyKey: input.checkpoint.idempotencyKey,
+      stepId: checkpoint.stepId,
+      idempotencyKey: checkpoint.idempotencyKey,
       ...(requestId ? { logicalId: requestId } : {}),
       jobId: requestId,
       after,
-      route: { ...input.checkpoint.route },
+      route: { ...checkpoint.route },
     };
     this.prepared = {
       plan,
@@ -732,7 +946,7 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
       account: input.profile.account,
       credentialRef: gatewayRecoveryCredentialRef(input.profile.credential),
     };
-    const current = this.pending.get(input.checkpoint.stepId);
+    const current = this.pending.get(checkpoint.stepId);
     if (current && requestId && !current.logicalId) {
       this.pending.set(current.stepId, { ...current, logicalId: requestId, updatedAt: Date.now() });
     }
@@ -789,6 +1003,8 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
   }
 
   discardPreparedReplay(): void {
+    const armed = this.prepared !== undefined;
     this.prepared = undefined;
+    if (armed) this.releaseClaim();
   }
 }

@@ -199,6 +199,28 @@ function resolveRoute(model: any, catalog: GatewayCatalogStore): GatewayRoute | 
   return fromCatalog?.route;
 }
 
+function failureConfirmsTerminal(attempt: InferenceAttempt): boolean {
+  if (attempt.recoveryFailure) return attempt.recoveryFailure.terminal === true;
+  const failure = attempt.failure;
+  if (!failure) return false;
+  switch (failure.code) {
+    case "budget_exhausted":
+    case "unauthorized":
+    case "forbidden":
+    case "not_found":
+    case "idempotency_conflict":
+    case "stale_revision":
+    case "invalid_request":
+    case "rate_limited":
+    case "unavailable":
+      return true;
+    case "http_error":
+      return failure.status !== undefined && failure.status >= 400 && failure.status < 500 && failure.status !== 408;
+    default:
+      return false;
+  }
+}
+
 function failureContext(attempt: InferenceAttempt): GatewayFailureContext {
   const usage = attempt.trace.usageReported ? attempt.trace.reportedUsage : GATEWAY_INFERENCE_UNREPORTED_USAGE;
   return {
@@ -760,6 +782,8 @@ export function createGatewayInferenceStream(
           profile: attempt.profile,
           route: attempt.route,
         });
+      } else if (recovery && attempt.requestSent) {
+        recovery.releaseClaim(attempt.id);
       }
       finishRecord({ status: "aborted", diagnostic: description.diagnostic });
       push({ type: "error", reason: "aborted", error: buildTerminalError(model, base, "aborted", description.message, description.diagnostic) });
@@ -846,7 +870,13 @@ export function createGatewayInferenceStream(
         }
       }
       finishRecord({ status: "error", diagnostic: description.diagnostic });
-      if (recovery && attempt.requestSent) recovery.onTerminal({ stepId: attempt.id, state: "failed" });
+      if (recovery && attempt.requestSent) {
+        if (failureConfirmsTerminal(attempt)) {
+          recovery.onTerminal({ stepId: attempt.id, state: attempt.recoveryFailure?.terminalState ?? "failed" });
+        } else {
+          recovery.releaseClaim(attempt.id);
+        }
+      }
       push({ type: "error", reason: "error", error: buildTerminalError(model, base, "error", description.message, description.diagnostic) });
       end();
     };
@@ -932,7 +962,11 @@ export function createGatewayInferenceStream(
         // Ledger updates cannot mask the stream termination.
       }
       if (attemptRef?.requestSent && hosts.inference.recovery) {
-        hosts.inference.recovery.onTerminal({ stepId: attemptRef.id, state: "failed" });
+        if (failureConfirmsTerminal(attemptRef)) {
+          hosts.inference.recovery.onTerminal({ stepId: attemptRef.id, state: attemptRef.recoveryFailure?.terminalState ?? "failed" });
+        } else {
+          hosts.inference.recovery.releaseClaim(attemptRef.id);
+        }
       }
       push({ type: "error", reason: "error", error: buildTerminalError(model, baseAssistantMessage(model, "error"), "error", description.message, description.diagnostic) });
       end();
