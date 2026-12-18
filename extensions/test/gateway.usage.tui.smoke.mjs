@@ -13,11 +13,13 @@ const sandbox = sandboxRoot();
 const ptyDriverPath = path.join(repoRoot, "extensions/test/lib/pty-session.py");
 const vaultExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway-test-vault-extension.ts");
 const companionExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway-usage-companion-extension.ts");
+const raceTriggerExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway-race-trigger-extension.ts");
 const sessionUsagePath = path.join(repoRoot, "extensions/session-usage.ts");
 const piCliPath = path.join(resolvePiSdkRoot(import.meta.url), "dist/bundle/cli.js");
 const jiti = await createSdkJiti(import.meta.url);
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
+const { visibleWidth } = await jiti.import("@earendil-works/pi-tui");
 
 const tokenA = "synthetic-usage-token-a";
 const tokenB = "synthetic-usage-token-b";
@@ -78,12 +80,12 @@ const ID_RESP_A = "openai/responses/route-resp-a";
 const ID_MSG_A = "anthropic/messages/route-msg-a";
 const ID_RESP_B = "openai/responses/route-resp-b";
 
-const sessionsA = ["usage-rpc-a", "usage-rpc-refresh", "usage-rpc-a2", "usage-rpc-offline", "usage-rpc-stale", "usage-rpc-budget"];
+const sessionsA = ["usage-rpc-a", "usage-rpc-refresh", "usage-rpc-a2", "usage-rpc-offline", "usage-rpc-stale", "usage-rpc-budget", "usage-tui-race-status", "usage-tui-race-usage"];
 const sessionsB = ["usage-rpc-b"];
 const sessionsC = ["usage-rpc-revoked"];
-const sessionsD = ["usage-rpc-logout"];
-const sessionsE = ["usage-rpc-logout-error"];
-const tuiSessions = ["usage-tui-dark", "usage-tui-light"];
+const sessionsD = ["usage-rpc-logout", "usage-rpc-status-race"];
+const sessionsE = ["usage-rpc-logout-error", "usage-rpc-usage-race"];
+const tuiSessions = ["usage-tui-dark", "usage-tui-light", "usage-tui-race-status", "usage-tui-race-usage"];
 for (const session of [...sessionsA, ...sessionsB, ...sessionsC, ...sessionsD, ...sessionsE, ...tuiSessions]) seedSyntheticSession(sandbox, session, "Seed usage message.");
 
 function seedVault() {
@@ -344,10 +346,10 @@ function startupSteps(extra = []) {
     { send: "\u0004" },
   ];
 }
-async function runTui({ sessionId, env, steps, label, cols = 120, rows = 40 }) {
+async function runTui({ sessionId, env, steps, label, cols = 120, rows = 40, extensions = [vaultExtensionPath] }) {
   const transcriptPath = path.join(sandbox, `usage-tui-${label}.log`);
   const config = {
-    argv: [process.execPath, piCliPath, ...commonFlags, "--extension", vaultExtensionPath, "--session-id", sessionId],
+    argv: [process.execPath, piCliPath, ...commonFlags, ...extensions.flatMap((ext) => ["--extension", ext]), "--session-id", sessionId],
     cwd: sandbox,
     env,
     transcript: transcriptPath,
@@ -446,6 +448,13 @@ try {
     assert.equal(usageCalls.length, 5, "each explicit usage query should read /v1/me/usage once");
     assert.equal(simulator.inferenceRequests().length, 0, "quota checks sent inference requests");
 
+    aOverrides = { binding_rule: "接続週間".repeat(30) };
+    const wideUsage = await rpcA.prompt("/gateway usage");
+    const wideFooter = wideUsage.setStatuses.filter((entry) => entry.statusKey === "gateway-usage").at(-1)?.statusText ?? "";
+    assert.ok(visibleWidth(wideFooter) <= 80, `wide footer exceeded 80 columns: ${visibleWidth(wideFooter)}`);
+    assert.match(wideFooter, /^GW US\$ 12 \|/);
+    assert.match(wideFooter, /\| quota unavailable$/);
+    aOverrides = {};
     const localUsage = await rpcA.prompt("/usage");
     assert.equal(localUsage.response.success, true);
     assert.equal(localUsage.response.data?.disposition, "handled");
@@ -761,6 +770,190 @@ try {
     specialIntercept = undefined;
     await rpcRevoked.close().catch(() => undefined);
   }
+
+  console.log("gateway usage real PI: late status and usage responses after logout are discarded");
+  seedVault();
+  const rpcStatusRace = createRpcSession({ sessionId: "usage-rpc-status-race", env: piEnv(), label: "usage-rpc-status-race" });
+  try {
+    await rpcStatusRace.refreshCatalog();
+    let releaseHeldStatus;
+    const heldStatusGate = new Promise((resolve) => { releaseHeldStatus = resolve; });
+    let markStatusHeld;
+    const statusHeld = new Promise((resolve) => { markStatusHeld = resolve; });
+    let heldStatusOnce = false;
+    specialIntercept = async (record) => {
+      if (!heldStatusOnce && record.url === "/v1/me" && record.authorization === `Bearer ${tokenD}`) {
+        heldStatusOnce = true;
+        markStatusHeld();
+        await heldStatusGate;
+        return { status: 200, headers: jsonHeaders, body: JSON.stringify(identityD) };
+      }
+      return undefined;
+    };
+    const statusRaceStart = rpcStatusRace.records.length;
+    const pendingStatus = rpcStatusRace.prompt("/gateway status");
+    await Promise.race([statusHeld, new Promise((_, reject) => setTimeout(() => reject(new Error("held status request did not start")), 8_000))]);
+    const logout = await rpcStatusRace.prompt("/gateway logout");
+    assert.match(logout.notifications.at(-1)?.message ?? "", /Gateway disconnected from this PI session/);
+    releaseHeldStatus();
+    await pendingStatus;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const statusRaceSlice = rpcStatusRace.records.slice(statusRaceStart);
+    assert.equal(JSON.stringify(statusRaceSlice).includes("d***@example.invalid"), false, "late status published profile A identity after logout");
+    assert.equal(JSON.stringify(statusRaceSlice).includes("org-d"), false, "late status published profile A organization after logout");
+    assert.equal(statusRaceSlice.some((record) => record.type === "extension_ui_request" && record.method === "notify" && /Connected to|state: connected|providers health|\[cancelled\]|cancelled/i.test(record.message ?? "")), false, "late status emitted UI text after logout");
+    assert.equal(statusRaceSlice.some((record) => record.type === "extension_ui_request" && record.method === "setStatus" && record.statusKey === "gateway-usage"), false, "late status touched the footer");
+    const afterRevokedStatus = await rpcStatusRace.prompt("/gateway status");
+    assert.match(afterRevokedStatus.notifications.at(-1)?.message ?? "", /Configure a Gateway device credential/);
+    const afterRevokedUsage = await rpcStatusRace.prompt("/gateway usage");
+    assert.match(afterRevokedUsage.notifications.at(-1)?.message ?? "", /Configure a Gateway device credential/);
+  } finally {
+    specialIntercept = undefined;
+    await rpcStatusRace.close().catch(() => undefined);
+  }
+
+  const rpcUsageRace = createRpcSession({ sessionId: "usage-rpc-usage-race", env: piEnv(), label: "usage-rpc-usage-race" });
+  try {
+    await rpcUsageRace.refreshCatalog();
+    await rpcUsageRace.setModel(ID_RESP_A);
+    let releaseHeldUsage;
+    const heldUsageGate = new Promise((resolve) => { releaseHeldUsage = resolve; });
+    let markUsageHeld;
+    const usageHeld = new Promise((resolve) => { markUsageHeld = resolve; });
+    let heldUsageOnce = false;
+    specialIntercept = async (record) => {
+      if (!heldUsageOnce && record.url.startsWith("/v1/me/usage") && record.authorization === `Bearer ${tokenE}`) {
+        heldUsageOnce = true;
+        markUsageHeld();
+        await heldUsageGate;
+        return usageResponse(buildUsagePayload("route-resp-a", { available_usd: "17", usage: { free: "17" } }, "absent"));
+      }
+      return undefined;
+    };
+    const usageRaceStart = rpcUsageRace.records.length;
+    const pendingUsage = rpcUsageRace.prompt("/gateway usage");
+    await Promise.race([usageHeld, new Promise((_, reject) => setTimeout(() => reject(new Error("held usage request did not start")), 8_000))]);
+    const logout = await rpcUsageRace.prompt("/gateway logout");
+    assert.match(logout.notifications.at(-1)?.message ?? "", /Gateway disconnected/);
+    releaseHeldUsage();
+    await pendingUsage;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const usageRaceSlice = rpcUsageRace.records.slice(usageRaceStart);
+    const usageText = JSON.stringify(usageRaceSlice);
+    assert.equal(usageText.includes("US$ 17"), false, "late usage response was published after logout");
+    assert.equal(usageText.includes("Gateway usage · route"), false, "late usage detail was notified after logout");
+    assert.equal(usageText.includes("effective balance"), false, "late usage balance text appeared after logout");
+    assert.equal(usageRaceSlice.some((record) => record.type === "extension_ui_request" && record.method === "setStatus" && record.statusKey === "gateway-usage" && record.statusText !== undefined), false, "late usage published a footer after logout");
+    const afterUsageLogout = await rpcUsageRace.prompt("/gateway status");
+    assert.match(afterUsageLogout.notifications.at(-1)?.message ?? "", /Configure a Gateway device credential/);
+  } finally {
+    specialIntercept = undefined;
+    await rpcUsageRace.close().catch(() => undefined);
+  }
+  console.log("  late status and usage after logout discarded ok");
+
+  console.log("gateway usage real PI TUI: late status and usage responses after profile switch are discarded");
+  seedVault();
+  let releaseAfterBStatus;
+  const bActiveStatus = new Promise((resolve) => { releaseAfterBStatus = resolve; });
+  let sawBStatus = false;
+  let heldAStatus = false;
+  specialIntercept = async (record) => {
+    if (!sawBStatus && record.authorization === `Bearer ${tokenB}` && record.url.startsWith("/v1/providers")) {
+      sawBStatus = true;
+      releaseAfterBStatus();
+    }
+    if (!heldAStatus && record.url === "/v1/me" && record.authorization === `Bearer ${tokenA}`) {
+      heldAStatus = true;
+      await bActiveStatus;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { status: 200, headers: jsonHeaders, body: JSON.stringify(identityA) };
+    }
+    return undefined;
+  };
+  const statusSwitchRun = await runTui({
+    sessionId: "usage-tui-race-status",
+    env: piEnv(),
+    label: "usage-race-status",
+    extensions: [vaultExtensionPath, raceTriggerExtensionPath],
+    steps: startupSteps([
+      { send: "/gateway-race-status\r" },
+      { sleepMs: 600 },
+      ...loginSteps(tokenB),
+      { waitFor: "Switch Gateway profile?", timeoutMs: 8_000 },
+      { send: "\r", pauseMs: 300 },
+      { waitFor: "Connected to ", timeoutMs: 12_000 },
+      { waitFor: "b***@example.invalid", timeoutMs: 4_000 },
+      { send: "/gateway refresh\r" },
+      { waitFor: "Gateway catalog", timeoutMs: 10_000 },
+      { send: "/model gateway/openai/responses/route-resp-a\r" },
+      { waitFor: "Model: ", timeoutMs: 8_000 },
+      { send: "/gateway usage\r" },
+      { waitFor: "Gateway usage", timeoutMs: 10_000 },
+      { sleepMs: 600 },
+    ]),
+  });
+  specialIntercept = undefined;
+  assert.equal(heldAStatus, true, "held status request was not used");
+  assert.equal(statusSwitchRun.plain.includes("a***@example.invalid"), false, "late status displayed profile A identity after profile switch");
+  assert.equal(statusSwitchRun.plain.includes("org-a"), false, "late status displayed profile A organization after profile switch");
+  assert.equal(statusSwitchRun.plain.includes("Gateway request was cancelled"), false, "late status showed cancellation after profile switch");
+  assert.equal(statusSwitchRun.plain.includes("GW US$ 20 | principal.week | quota unavailable"), true, "profile B footer missing after switch");
+  assert.match(statusSwitchRun.plain, /effective balance: US\$ 20 \(derived\)/);
+
+  seedVault();
+  let releaseAfterBUsage;
+  const bActiveUsage = new Promise((resolve) => { releaseAfterBUsage = resolve; });
+  let sawBUsage = false;
+  let heldAUsage = false;
+  specialIntercept = async (record) => {
+    if (!sawBUsage && record.authorization === `Bearer ${tokenB}` && record.url.startsWith("/v1/providers")) {
+      sawBUsage = true;
+      releaseAfterBUsage();
+    }
+    if (!heldAUsage && record.url.startsWith("/v1/me/usage") && record.authorization === `Bearer ${tokenA}`) {
+      heldAUsage = true;
+      await bActiveUsage;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return usageResponse(buildUsagePayload("route-resp-a", { available_usd: "17", usage: { free: "17" } }, "absent"));
+    }
+    return undefined;
+  };
+  const usageSwitchRun = await runTui({
+    sessionId: "usage-tui-race-usage",
+    env: piEnv(),
+    label: "usage-race-usage",
+    extensions: [vaultExtensionPath, raceTriggerExtensionPath],
+    steps: startupSteps([
+      { send: "/gateway refresh\r" },
+      { waitFor: "Gateway catalog", timeoutMs: 10_000 },
+      { send: "/model gateway/openai/responses/route-resp-a\r" },
+      { waitFor: "Model: ", timeoutMs: 8_000 },
+      { send: "/gateway-race-usage\r" },
+      { sleepMs: 700 },
+      ...loginSteps(tokenB),
+      { waitFor: "Switch Gateway profile?", timeoutMs: 8_000 },
+      { send: "\r", pauseMs: 300 },
+      { waitFor: "Connected to ", timeoutMs: 12_000 },
+      { waitFor: "b***@example.invalid", timeoutMs: 4_000 },
+      { send: "/gateway refresh\r" },
+      { waitFor: "Gateway catalog", timeoutMs: 10_000 },
+      { send: "/model gateway/openai/responses/route-resp-a\r" },
+      { waitFor: "Model: ", timeoutMs: 8_000 },
+      { send: "/gateway usage\r" },
+      { waitFor: "Gateway usage", timeoutMs: 10_000 },
+      { sleepMs: 600 },
+    ]),
+  });
+  specialIntercept = undefined;
+  assert.equal(heldAUsage, true, "held usage request was not used");
+  assert.equal(usageSwitchRun.plain.includes("US$ 17"), false, "late usage displayed profile A balance after profile switch");
+  assert.equal(usageSwitchRun.plain.includes("most restrictive window: connection.week"), false, "late usage displayed profile A rule after profile switch");
+  assert.equal(usageSwitchRun.plain.includes("Gateway request was cancelled"), false, "late usage showed cancellation after profile switch");
+  assert.equal(usageSwitchRun.plain.includes("GW US$ 20 | principal.week | quota unavailable"), true, "profile B footer missing after switch");
+  assert.match(usageSwitchRun.plain, /effective balance: US\$ 20 \(derived\)/);
+  assert.match(usageSwitchRun.plain, /most restrictive window: principal\.week/);
+  console.log("  late status and usage after profile switch discarded ok");
 
   assert.equal(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8"), seededAuth);
   guard.assertNoViolations();

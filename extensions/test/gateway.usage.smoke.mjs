@@ -14,6 +14,8 @@ const { GatewayClient, GatewayError, gatewayErrorFromHttp, GATEWAY_USAGE_MAX_RES
 const { buildGatewayUsageView, GATEWAY_USAGE_FOOTER_MAX_COLUMNS } = viewModule;
 const { describeGatewayStatus, maskGatewayDevice } = statusModule;
 const { describeGatewayHttpError } = transportModule;
+const tuiModule = await jiti.import("@earendil-works/pi-tui");
+const { visibleWidth } = tuiModule;
 
 function usageClient(handler) {
   return new GatewayClient({
@@ -38,7 +40,7 @@ console.log("gateway usage smoke: published contract and zero/absent distinction
   assert.equal(parsed.used.quality, "absent");
   assert.equal(parsed.quota.kind, "unavailable");
   assert.equal(parsed.footer, "GW US$ 12 | connection.week | quota unavailable");
-  assert.equal([...parsed.footer].length <= GATEWAY_USAGE_FOOTER_MAX_COLUMNS, true);
+  assert.equal(visibleWidth(parsed.footer) <= GATEWAY_USAGE_FOOTER_MAX_COLUMNS, true);
   assert.match(parsed.detail, /effective balance: US\$ 12 \(derived\)/);
   assert.match(parsed.detail, /most restrictive window: connection\.week/);
   assert.match(parsed.detail, /official quota: unavailable/);
@@ -93,10 +95,17 @@ console.log("gateway usage smoke: bounds, invalid contract and footer width");
   assert.equal(maskGatewayDevice("device-a"), "de***-a");
   const longRule = "r".repeat(200);
   const longView = view({ ...minimalUsage, binding_rule: longRule });
-  assert.equal([...longView.footer].length <= GATEWAY_USAGE_FOOTER_MAX_COLUMNS, true, "footer exceeded 80 columns");
+  assert.equal(visibleWidth(longView.footer) <= GATEWAY_USAGE_FOOTER_MAX_COLUMNS, true, "footer exceeded 80 columns");
   assert.match(longView.footer, /^GW US\$ 12 \|/);
   assert.match(longView.footer, /\| quota unavailable$/);
   assert.equal(longView.footer.includes("..."), true);
+  const wideRule = "接続週間".repeat(30);
+  const wideView = view({ ...minimalUsage, binding_rule: wideRule });
+  assert.equal(visibleWidth(wideView.footer) <= GATEWAY_USAGE_FOOTER_MAX_COLUMNS, true, "wide-character footer exceeded 80 columns");
+  assert.match(wideView.footer, /^GW US\$ 12 \|/);
+  assert.match(wideView.footer, /\| quota unavailable$/);
+  const emojiView = view({ ...minimalUsage, binding_rule: "账号🔥".repeat(40) });
+  assert.equal(visibleWidth(emojiView.footer) <= GATEWAY_USAGE_FOOTER_MAX_COLUMNS, true, "emoji footer exceeded 80 columns");
   await assert.rejects(usageClient(() => jsonResponse({ available_usd: "12" })).readUsage("route2"), (error) => error instanceof GatewayError && error.code === "invalid_contract");
   await assert.rejects(usageClient(() => jsonResponse({ ...minimalUsage, binding_rule: "bad\u0000rule" })).readUsage("route2"), (error) => error instanceof GatewayError && error.code === "invalid_contract");
   await assert.rejects(usageClient(() => jsonResponse({ ...minimalUsage, as_of: "not-a-date" })).readUsage("route2"), (error) => error instanceof GatewayError && error.code === "invalid_contract");

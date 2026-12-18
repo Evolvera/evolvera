@@ -1,3 +1,5 @@
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
 export function sanitizeGatewayDisplayText(value: string, max = 200): string {
   const cleaned = value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
   const characters = [...cleaned];
@@ -7,14 +9,14 @@ export function sanitizeGatewayDisplayText(value: string, max = 200): string {
 }
 
 export function visibleGatewayWidth(value: string): number {
-  return [...value].length;
+  return visibleWidth(value);
 }
 
 export function truncateGatewayText(value: string, max: number): string {
-  const characters = [...value];
-  if (characters.length <= max) return value;
-  if (max <= 3) return characters.slice(0, Math.max(0, max)).join("");
-  return `${characters.slice(0, max - 3).join("")}...`;
+  if (max <= 0) return "";
+  if (visibleWidth(value) <= max) return value;
+  const truncated = max <= 3 ? truncateToWidth(value, max, "") : truncateToWidth(value, max, "...");
+  return stripTerminalSequences(truncated);
 }
 
 export function formatGatewayDateTime(value: string | null | undefined, timeZone?: string | null): string | null {

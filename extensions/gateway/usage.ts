@@ -20,6 +20,7 @@ export interface GatewayUsageHost {
   setFooter(text: string | undefined): void;
   notify(message: string, type?: "info" | "warning" | "error"): void;
   signal(): AbortSignal | undefined;
+  profileGeneration(): number;
   activeRouteId?(): string | undefined;
   now?(): number;
 }
@@ -73,9 +74,17 @@ export class GatewayUsageController {
   }
 
   async requestUsage(options: { routeId?: string } = {}): Promise<GatewayUsageView> {
+    const generation = this.generation;
+    const profileGeneration = this.host.profileGeneration();
     const profile = await this.host.activeProfile();
+    if (generation !== this.generation || profileGeneration !== this.host.profileGeneration()) {
+      throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
+    }
     if (!profile) {
       throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+    }
+    if (!this.host.isProfileActive(profile)) {
+      throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
     }
     const catalog = this.host.catalog.current;
     if (!catalog) {
@@ -123,10 +132,20 @@ export class GatewayUsageController {
   }
 
   private async refreshForRoute(routeId: string): Promise<GatewayUsageView> {
-    const profile = this.profile ?? await this.host.activeProfile();
+    const generation = this.generation;
+    const profileGeneration = this.host.profileGeneration();
+    let profile = this.profile;
     if (!profile) {
-      this.reset();
+      profile = await this.host.activeProfile();
+      if (generation !== this.generation || profileGeneration !== this.host.profileGeneration()) {
+        throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
+      }
+    }
+    if (!profile) {
       throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+    }
+    if (!this.host.isProfileActive(profile)) {
+      throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
     }
     const catalog = this.host.catalog.current;
     if (!catalog || !catalog.routes.some((route) => route.route_id === routeId)) {
@@ -136,8 +155,15 @@ export class GatewayUsageController {
     return this.fetchAndPublish(profile, routeId, false);
   }
 
+  private isCurrent(profile: GatewayCatalogProfile, generation: number, profileGeneration: number): boolean {
+    return generation === this.generation
+      && profileGeneration === this.host.profileGeneration()
+      && this.host.isProfileActive(profile);
+  }
+
   private async fetchAndPublish(profile: GatewayCatalogProfile, routeId: string, notifyDetail: boolean): Promise<GatewayUsageView> {
     const generation = ++this.generation;
+    const profileGeneration = this.host.profileGeneration();
     this.controller?.abort();
     if (this.timer) {
       clearTimeout(this.timer);
@@ -152,17 +178,17 @@ export class GatewayUsageController {
     try {
       result = await this.host.clientFor(profile).readUsage(routeId, signal);
     } catch (error) {
-      if (generation !== this.generation || !this.host.isProfileActive(profile)) {
+      if (!this.isCurrent(profile, generation, profileGeneration)) {
         throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
       }
       const gatewayError = error instanceof GatewayError
         ? error
         : new GatewayError(error instanceof Error && error.message ? error.message : "Gateway usage request failed.", { code: "network", cause: error });
       if (gatewayError.code === "cancelled") throw gatewayError;
-      await this.handleFailure(gatewayError, profile, notifyDetail);
+      await this.handleFailure(gatewayError, profile, notifyDetail, generation, profileGeneration);
       throw gatewayError;
     }
-    if (generation !== this.generation || !this.host.isProfileActive(profile)) {
+    if (!this.isCurrent(profile, generation, profileGeneration)) {
       throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
     }
     const data = result.value;
@@ -175,6 +201,9 @@ export class GatewayUsageController {
       this.clearDisplay();
       throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
     }
+    if (!this.isCurrent(profile, generation, profileGeneration)) {
+      throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
+    }
     const view = buildGatewayUsageView(data, { routeId, now: this.host.now?.() ?? Date.now() });
     this.profile = profile;
     this.routeId = routeId;
@@ -184,11 +213,10 @@ export class GatewayUsageController {
     return view;
   }
 
-  private async handleFailure(error: GatewayError, profile: GatewayCatalogProfile, notifyDetail: boolean): Promise<void> {
+  private async handleFailure(error: GatewayError, profile: GatewayCatalogProfile, notifyDetail: boolean, generation: number, profileGeneration: number): Promise<void> {
     if (error.code === "unauthorized") {
-      if (!notifyDetail && this.host.isProfileActive(profile)) {
+      if (!notifyDetail && this.isCurrent(profile, generation, profileGeneration)) {
         await this.host.onUnauthorized(error, profile);
-        this.reset();
       }
       return;
     }
@@ -239,7 +267,7 @@ export class GatewayUsageController {
     this.terminalStates.set(record.id, record.status);
     if (this.terminalStates.size > 256) this.terminalStates.clear();
     if (!this.activated || !this.profile || !this.routeId) return;
-    if (record.account && record.account !== this.profile.account) return;
+    if (!record.account || record.account !== this.profile.account) return;
     if (record.route.routeId !== this.routeId) return;
     if (this.timer) clearTimeout(this.timer);
     const timer = setTimeout(() => {
