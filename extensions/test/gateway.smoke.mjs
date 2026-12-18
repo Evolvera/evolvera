@@ -512,7 +512,7 @@ try {
 
   // IP literals and localhost are rejected unless the test override enables loopback only.
   const destinationError = /IP literals and localhost are not allowed/;
-  for (const literal of ["https://127.0.0.1:4443", "https://[::1]:4443", "https://localhost:4443", "https://sub.localhost:4443", "https://192.168.1.10"]) {
+  for (const literal of ["https://127.0.0.1:4443", "https://[::1]:4443", "https://localhost:4443", "https://sub.localhost:4443", "https://localhost.", "https://sub.localhost.:4443", "https://LOCALHOST.", "https://127.0.0.1.", "https://192.168.1.10"]) {
     assert.throws(() => parseGatewayOrigin(literal), destinationError);
   }
   assert.equal(parseGatewayOrigin("https://127.0.0.1:4443", { allowLoopback: true }).origin, "https://127.0.0.1:4443");

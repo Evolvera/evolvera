@@ -10,7 +10,7 @@ export interface GatewayOriginOptions {
 }
 
 function normalizedHostname(url: URL): string {
-  return url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
 }
 
 function isLoopbackHostname(hostname: string): boolean {
