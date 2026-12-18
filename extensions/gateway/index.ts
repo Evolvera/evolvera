@@ -1,8 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GatewayClient, GatewayError } from "./client.js";
 import { createGatewaySimulator } from "./simulator.js";
-import { GATEWAY_COMMAND, GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
-import { GATEWAY_CATALOG_COMPATIBILITY, GatewayCatalogStore, type GatewayCatalogProfile } from "./catalog.js";
+import { GATEWAY_COMMAND, GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID, GATEWAY_RECOVERY_ENTRY_TYPE, GATEWAY_RECOVERY_STATUS_KEY, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
+import { GATEWAY_CATALOG_COMPATIBILITY, GatewayCatalogStore, type GatewayCatalogModel, type GatewayCatalogProfile } from "./catalog.js";
 import { createGatewayProvider } from "./provider.js";
 import {
   GATEWAY_ALLOWED_ORIGINS_ENV,
@@ -15,6 +15,14 @@ import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, r
 import { requestSecret } from "./secret-input.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
 import { createGatewayInferenceLedger, type GatewayInferenceLedger, type GatewayInferenceLimits } from "./inference.js";
+import {
+  GatewayRecoveryController,
+  restorePendingRecovery,
+  type GatewayRecoveryBranchEntry,
+  type GatewayRecoveryCheckpoint,
+  type GatewayRecoveryReplayPlan,
+  type GatewayRecoveryTiming,
+} from "./recovery.js";
 
 interface ProfileReference {
   origin: string;
@@ -48,13 +56,19 @@ interface SessionState {
 interface CommandContext {
   hasUI: boolean;
   mode?: string;
-  sessionManager: { getSessionId(): string };
+  sessionManager: {
+    getSessionId(): string;
+    getLeafId?(): string | null;
+    getBranch?(): readonly unknown[];
+  };
   modelRegistry?: ModelRegistryLike;
+  model?: { provider?: string; id?: string };
   ui: {
     input(title: string, placeholder?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
     confirm(title: string, message: string): Promise<boolean>;
     custom<T>(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (value: T) => void) => unknown, options?: { signal?: AbortSignal }): Promise<T | undefined>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
+    setStatus?(key: string, text: string | undefined): void;
   };
 }
 
@@ -63,7 +77,12 @@ export interface GatewayDependencies {
   fetchImpl?: typeof fetch;
   allowLoopback?: boolean;
   inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits>; timeoutMs?: number };
+  recovery?: Partial<GatewayRecoveryTiming>;
 }
+
+const GATEWAY_RECOVERY_TRIGGER_TYPE = "gateway-recovery-trigger";
+const GATEWAY_RECOVERY_NOTICE_TYPE = "gateway-recovery-notice";
+const GATEWAY_RECOVERY_TRIGGER_TEXT = "Continue the interrupted Gateway request for the active session branch.";
 
 const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
 
@@ -304,6 +323,146 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       }
     }
 
+    let currentContext: CommandContext | undefined;
+
+    const recoveryController = new GatewayRecoveryController({
+      clientFor: (profile) => clientForProfile(profile),
+      isProfileActive,
+      appendEntry: (checkpoint) => {
+        try {
+          if (typeof pi.appendEntry === "function") pi.appendEntry(GATEWAY_RECOVERY_ENTRY_TYPE, checkpoint);
+        } catch {
+          // The session may already be replaced or torn down.
+        }
+      },
+      session: () => {
+        const ctx = currentContext;
+        if (!ctx) return undefined;
+        const sm = ctx.sessionManager;
+        return { sessionId: sm.getSessionId(), leafId: typeof sm.getLeafId === "function" ? sm.getLeafId() : null };
+      },
+      ...(dependencies.recovery ? { timing: dependencies.recovery } : {}),
+      status: (text) => { currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, text); },
+      notify: (message, type) => { currentContext?.ui.notify(message, type); },
+    });
+
+    function recoveryReference(checkpoint: GatewayRecoveryCheckpoint, requestId?: string): string {
+      const parts: string[] = [];
+      const logical = requestId ?? checkpoint.logicalId;
+      if (logical) parts.push(`Request ID: ${logical}.`);
+      parts.push(`Idempotency-Key: ${checkpoint.idempotencyKey}.`);
+      return ` ${parts.join(" ")}`;
+    }
+
+    function recoveryStopMessage(code: string, detail: string, checkpoint: GatewayRecoveryCheckpoint, requestId?: string): string {
+      return `Gateway recovery could not safely resume the interrupted request: ${detail} [${code}]. Known history was preserved; continue manually when ready.${recoveryReference(checkpoint, requestId)}`;
+    }
+
+    function sendRecoveryNotice(message: string, type: "info" | "warning" | "error" = "warning"): void {
+      currentContext?.ui.notify(message, type);
+      if (typeof pi.sendMessage === "function") {
+        try {
+          pi.sendMessage({ customType: GATEWAY_RECOVERY_NOTICE_TYPE, content: message, display: true });
+        } catch {
+          // The notice is already delivered through the terminal notification.
+        }
+      }
+    }
+
+    function recoveryRouteModel(route: GatewayRecoveryReplayPlan["route"]): GatewayCatalogModel | undefined {
+      return catalog.models().find((entry) => entry.route.route_id === route.routeId
+        && entry.route.provider === route.provider
+        && entry.route.operation === route.operation
+        && entry.route.model === route.model);
+    }
+
+    async function recoverFromSessionBranch(ctx: CommandContext, state: SessionState): Promise<void> {
+      const sm = ctx.sessionManager;
+      if (typeof sm.getBranch !== "function") return;
+      const branch = sm.getBranch() as readonly GatewayRecoveryBranchEntry[];
+      if (!Array.isArray(branch) || branch.length === 0) return;
+      const profile = await activeProfileFor(state);
+      if (!profile || session !== state) return;
+      const restored = restorePendingRecovery({ branch, profile, sessionId: sm.getSessionId() });
+      const checkpoint = restored.checkpoint;
+      if (!checkpoint) return;
+      if (!isProfileActive(profile)) return;
+      recoveryController.restorePending(checkpoint);
+      let prepared;
+      try {
+        prepared = await recoveryController.prepareReplay({ checkpoint, profile, branch, signal: state.controller.signal });
+      } catch {
+        currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, undefined);
+        return;
+      }
+      currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, undefined);
+      if (session !== state || prepared.kind === "cancelled") return;
+      if (prepared.kind === "replay") {
+        const model = recoveryRouteModel(prepared.plan.route);
+        if (!model) {
+          recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "failed" });
+          sendRecoveryNotice(recoveryStopMessage("recovery_blocked", "the interrupted route is not present in the authorized catalog snapshot", checkpoint, prepared.plan.logicalId), "error");
+          return;
+        }
+        const current = ctx.model;
+        const modelMatches = !!current && current.provider === GATEWAY_PROVIDER_ID && current.id === model.id;
+        if (!modelMatches && typeof pi.setModel === "function") {
+          let selected = false;
+          try {
+            selected = await pi.setModel(model as never);
+          } catch {
+            selected = false;
+          }
+          if (!selected) {
+            recoveryController.discardPreparedReplay();
+            recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "failed" });
+            sendRecoveryNotice(recoveryStopMessage("recovery_blocked", "the interrupted route model could not be selected for the recovery turn", checkpoint, prepared.plan.logicalId), "error");
+            return;
+          }
+        }
+        if (session !== state) {
+          recoveryController.discardPreparedReplay();
+          return;
+        }
+        if (typeof pi.sendMessage !== "function") {
+          recoveryController.discardPreparedReplay();
+          recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "failed" });
+          return;
+        }
+        try {
+          pi.sendMessage({ customType: GATEWAY_RECOVERY_TRIGGER_TYPE, content: GATEWAY_RECOVERY_TRIGGER_TEXT, display: false }, { triggerTurn: true });
+        } catch {
+          recoveryController.discardPreparedReplay();
+          recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "failed" });
+          sendRecoveryNotice(recoveryStopMessage("recovery_blocked", "the recovery turn could not be started", checkpoint, prepared.plan.logicalId), "error");
+        }
+        return;
+      }
+      if (prepared.kind === "cancel-pending") {
+        recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "aborted" });
+        sendRecoveryNotice(`Gateway cancellation is pending; the interrupted request was not resumed. Known history was preserved.${recoveryReference(checkpoint, prepared.requestId)}`, "warning");
+        return;
+      }
+      if (prepared.kind === "not-found") {
+        recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "failed" });
+        sendRecoveryNotice(recoveryStopMessage("recovery_not_found", "the Gateway has no recovery record for this request", checkpoint), "warning");
+        return;
+      }
+      recoveryController.onTerminal({ stepId: checkpoint.stepId, state: "failed" });
+      sendRecoveryNotice(recoveryStopMessage(prepared.code, prepared.detail, checkpoint), prepared.code === "tool_effect_uncertain" ? "warning" : "error");
+    }
+
+    async function scheduleSessionRecovery(ctx: CommandContext, state: SessionState): Promise<void> {
+      if (typeof ctx.sessionManager.getBranch !== "function") return;
+      await awaitPendingRefresh(state);
+      if (session !== state) return;
+      try {
+        await recoverFromSessionBranch(ctx, state);
+      } catch {
+        currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, undefined);
+      }
+    }
+
     async function cleanupUnauthorized(ctx: CommandContext, state: SessionState, error: unknown): Promise<boolean> {
       if (error instanceof GatewayError && error.code === "unauthorized") {
         const account = state.reference?.account ?? state.account;
@@ -324,6 +483,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       session?.controller.abort();
       catalog.invalidate({ clearSnapshot: true });
       const ctx = rawContext as unknown as CommandContext;
+      currentContext = ctx;
+      recoveryController.discardPreparedReplay();
       const state: SessionState = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
       state.notify = (message, type) => ctx.ui.notify(message, type);
       session = state;
@@ -338,12 +499,40 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
           }
         })();
       }
+      void scheduleSessionRecovery(ctx, state).catch(() => undefined);
     });
 
     pi.on("session_shutdown", () => {
+      recoveryController.discardPreparedReplay();
       session?.controller.abort();
       catalog.invalidate({ clearSnapshot: true });
       session = undefined;
+      currentContext = undefined;
+    });
+
+    pi.on("session_tree", (_event, rawContext) => {
+      const ctx = rawContext as unknown as CommandContext;
+      currentContext = ctx;
+      recoveryController.discardPreparedReplay();
+      const state = session;
+      if (state) void scheduleSessionRecovery(ctx, state).catch(() => undefined);
+    });
+
+    pi.on("turn_end", () => {
+      const latest = inferenceLedger.latest();
+      if (latest && latest.status === "completed") recoveryController.completeStep(latest.stepId);
+    });
+
+    pi.on("context", (event) => {
+      const messages = (event as unknown as { messages?: readonly unknown[] }).messages;
+      if (!Array.isArray(messages)) return;
+      const filtered = messages.filter((message) => {
+        if (!message || typeof message !== "object") return true;
+        const record = message as { role?: unknown; customType?: unknown };
+        return !(record.role === "custom" && typeof record.customType === "string" && record.customType.startsWith("gateway-recovery-"));
+      });
+      if (filtered.length === messages.length) return;
+      return { messages: filtered as never };
     });
 
     const host = {
@@ -358,6 +547,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       onForbidden: handleCatalogForbidden,
       inference: {
         ledger: inferenceLedger,
+        recovery: recoveryController,
         ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
         ...(dependencies.inference?.limits ? { limits: dependencies.inference.limits } : {}),
         ...(Number.isSafeInteger(dependencies.inference?.timeoutMs) && dependencies.inference!.timeoutMs! > 0
@@ -373,6 +563,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       getHelp: helpText,
       handler: async (args, rawContext) => {
         const ctx = rawContext as unknown as CommandContext;
+        currentContext = ctx;
         const state = session ?? { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
         state.notify = (message, type) => ctx.ui.notify(message, type);
         session = state;

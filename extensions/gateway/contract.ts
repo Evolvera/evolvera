@@ -84,6 +84,50 @@ export interface GatewayHttpResult<T> {
   notModified?: boolean;
 }
 
+export const GATEWAY_RECOVERY_ENTRY_TYPE = "gateway-recovery";
+export const GATEWAY_RECOVERY_STATUS_KEY = "gateway-recovery";
+export const GATEWAY_RECOVERY_MAX_RETRIES = 3;
+
+export interface GatewayRequestStatus {
+  readonly id?: string;
+  readonly status: string;
+  readonly retry: number;
+  readonly maxRetries: number;
+  readonly resumeSupported: boolean;
+  readonly recoveryStage?: string | null;
+}
+
+export interface GatewayJobEvent {
+  readonly sequence: number;
+  readonly eventId: string;
+  readonly eventType: string;
+  readonly cursor: string | null;
+  readonly toolCallIds: readonly string[];
+  readonly confirmed: boolean;
+}
+
+export interface GatewayJobState {
+  readonly id?: string;
+  readonly status: string;
+  readonly retry: number;
+  readonly maxRetries: number;
+  readonly resumeSupported: boolean;
+  readonly remoteCursor: string | null;
+  readonly events: readonly GatewayJobEvent[];
+}
+
+export interface GatewayJobCancelResult {
+  readonly status: string;
+  readonly pending: boolean;
+  readonly confirmed: boolean;
+}
+
+export type GatewayJobEventsResult =
+  | { readonly kind: "stream"; readonly body: ReadableStream<Uint8Array>; readonly requestId: string; readonly status: number; readonly recoveryStage?: string }
+  | { readonly kind: "terminal"; readonly requestId: string; readonly status: string; readonly resumeSupported: boolean; readonly events: readonly GatewayJobEvent[] }
+  | { readonly kind: "cancel-pending"; readonly requestId: string; readonly status: string; readonly resumeSupported: boolean }
+  | { readonly kind: "uncertain"; readonly requestId: string; readonly status: string; readonly resumeSupported: boolean; readonly events: readonly GatewayJobEvent[] };
+
 export interface GatewayProfileFixture {
   readonly fixture: "synthetic-profile";
   readonly api_prefix: typeof GATEWAY_API_PREFIX;

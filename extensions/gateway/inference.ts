@@ -19,6 +19,7 @@ import {
   describeGatewayCancellation,
   describeGatewayHttpError,
   describeGatewayLocalDenial,
+  describeGatewayRecoveryFailure,
   describeGatewayStreamFailure,
   describeGatewayUnexpectedFailure,
   finalizeGatewayErrorMessage,
@@ -29,6 +30,11 @@ import {
   type GatewayFailureDescription,
   type GatewayStreamTrace,
 } from "./inference-transport.js";
+import type {
+  GatewayRecoveryInferenceHooks,
+  GatewayRecoveryReplayPlan,
+  GatewayRecoveryUnavailable,
+} from "./recovery.js";
 import {
   createJsonScanState,
   extractGatewayJsonError,
@@ -73,6 +79,7 @@ export interface GatewayInferenceHost {
   fetchImpl?: typeof fetch;
   limits?: Partial<GatewayInferenceLimits>;
   timeoutMs?: number;
+  readonly recovery?: GatewayRecoveryInferenceHooks;
 }
 
 export interface GatewayInferenceHosts {
@@ -98,6 +105,9 @@ interface InferenceAttempt {
   httpStatus?: number;
   retryAfter?: string;
   failure?: GatewayError;
+  recoveryFailure?: GatewayRecoveryUnavailable;
+  replay?: GatewayRecoveryReplayPlan;
+  logicalNotified?: boolean;
   abortedCause?: "profile" | "user" | "other";
   started: boolean;
   finished: boolean;
@@ -239,6 +249,7 @@ function createGatewayFetch(
 ): typeof fetch {
   const ledger = hosts.inference.ledger;
   const fetchImpl = hosts.inference.fetchImpl ?? globalThis.fetch;
+  const recovery = hosts.inference.recovery;
   let lastCursor: string | undefined;
   let lastReportedCount = 0;
 
@@ -253,10 +264,88 @@ function createGatewayFetch(
     });
   };
 
+  const failReplayUnavailable = (detail: string): never => {
+    attempt.recoveryFailure = { code: "recovery_unavailable", detail };
+    const error = new GatewayError("Gateway recovery replay is unavailable.", { code: "unavailable" });
+    attempt.failure = error;
+    throw new GatewayFetchSignal(error);
+  };
+
+  async function runReplayFetch(plan: GatewayRecoveryReplayPlan): Promise<Response> {
+    attempt.idempotencyKey = plan.idempotencyKey;
+    if (plan.logicalId) attempt.logicalId = plan.logicalId;
+    ledger.update(attempt.id, {
+      requestId: attempt.requestId,
+      idempotencyKey: plan.idempotencyKey,
+      ...(attempt.logicalId ? { logicalId: attempt.logicalId } : {}),
+    });
+    if (attempt.effectiveSignal?.aborted) {
+      attempt.abortedCause = attempt.hostSignal?.aborted ? "profile" : attempt.userSignal?.aborted ? "user" : "other";
+      const error = new GatewayError("Gateway request was cancelled.", { code: "cancelled" });
+      attempt.failure = error;
+      throw new GatewayFetchSignal(error);
+    }
+    attempt.requestSent = true;
+    const opened = recovery ? await recovery.openReplay({
+      plan,
+      profile: attempt.profile,
+      ...(attempt.effectiveSignal ? { signal: attempt.effectiveSignal } : {}),
+    }) : undefined;
+    if (attempt.effectiveSignal?.aborted) {
+      attempt.abortedCause = attempt.hostSignal?.aborted ? "profile" : attempt.userSignal?.aborted ? "user" : "other";
+      const error = new GatewayError("Gateway request was cancelled.", { code: "cancelled" });
+      attempt.failure = error;
+      throw new GatewayFetchSignal(error);
+    }
+    if (!opened) failReplayUnavailable("safe replay is unavailable for the interrupted request");
+    if (opened!.logicalId) attempt.logicalId = opened!.logicalId;
+    attempt.httpStatus = 200;
+    ledger.update(attempt.id, {
+      logicalId: attempt.logicalId ?? attempt.requestId,
+      idempotencyKey: plan.idempotencyKey,
+      status: "streaming",
+      mode: "stream",
+    });
+    const replayHeaders = new Headers({ "content-type": "text/event-stream" });
+    if (attempt.logicalId) replayHeaders.set("x-request-id", attempt.logicalId);
+    return handleSuccessResponse(new Response(opened!.stream, { status: 200, headers: replayHeaders }));
+  }
+
+  const reconnectStream = recovery
+    ? async (trace: GatewayStreamTrace): Promise<ReadableStream<Uint8Array> | undefined> => {
+        if (!hosts.isProfileActive(attempt.profile)) return undefined;
+        if (!attempt.idempotencyKey) return undefined;
+        const outcome = await recovery.recoverStream({
+          stepId: attempt.id,
+          idempotencyKey: attempt.idempotencyKey,
+          ...(attempt.logicalId ? { logicalId: attempt.logicalId } : {}),
+          ...(trace.cursor ? { cursor: trace.cursor } : {}),
+          deliveredEvents: trace.eventCount,
+          profile: attempt.profile,
+          route: attempt.route,
+          ...(attempt.effectiveSignal ? { signal: attempt.effectiveSignal } : {}),
+          phase: "stream",
+        });
+        if (!outcome) return undefined;
+        if (outcome.unavailable) {
+          attempt.recoveryFailure = outcome.unavailable;
+          return undefined;
+        }
+        if (!outcome.reconnect) return undefined;
+        if (outcome.reconnect.logicalId && !attempt.logicalId) {
+          attempt.logicalId = outcome.reconnect.logicalId;
+          ledger.update(attempt.id, { logicalId: attempt.logicalId });
+        }
+        ledger.update(attempt.id, { status: "streaming" });
+        return outcome.reconnect.stream;
+      }
+    : undefined;
+
   return (async (_input: RequestInfo | URL, init: RequestInit = {}) => {
     const route = attempt.route;
     const profile = attempt.profile;
     attempt.sdkSignal = init.signal ?? undefined;
+    if (attempt.replay) return runReplayFetch(attempt.replay);
     const target = new URL(`${GATEWAY_API_PREFIX}/inference/${encodeURIComponent(route.provider)}/${encodeURIComponent(route.operation)}`, profile.origin);
     if (target.origin !== profile.origin || !target.pathname.startsWith(`${GATEWAY_API_PREFIX}/inference/`)) {
       throw new GatewayError("Gateway inference path is not allowed.", { code: "configuration" });
@@ -295,6 +384,7 @@ function createGatewayFetch(
       timeoutController.abort();
     }, Number.isSafeInteger(hosts.inference.timeoutMs) && hosts.inference.timeoutMs! > 0 ? hosts.inference.timeoutMs! : GATEWAY_TIMEOUT_MS);
     const fetchSignal = combineSignals([init.signal ?? undefined, attempt.effectiveSignal, timeoutController.signal]);
+    recovery?.onBeforeSend({ stepId: attempt.id, idempotencyKey, route, profile });
     attempt.requestSent = true;
     let response: Response;
     try {
@@ -321,6 +411,35 @@ function createGatewayFetch(
           code: "network", cause, nativeMessage: cause instanceof Error ? cause.message : undefined,
         });
       }
+      if (recovery && !hostAborted && !userAborted) {
+        const outcome = await recovery.recoverStream({
+          stepId: attempt.id,
+          idempotencyKey,
+          ...(attempt.logicalId ? { logicalId: attempt.logicalId } : {}),
+          deliveredEvents: 0,
+          profile,
+          route,
+          ...(attempt.effectiveSignal ? { signal: attempt.effectiveSignal } : {}),
+          phase: "pre-headers",
+        });
+        if (attempt.effectiveSignal?.aborted) {
+          attempt.abortedCause = attempt.hostSignal?.aborted ? "profile" : attempt.userSignal?.aborted ? "user" : "other";
+          const cancelled = new GatewayError("Gateway request was cancelled.", { code: "cancelled", cause });
+          attempt.failure = cancelled;
+          throw new GatewayFetchSignal(cancelled);
+        }
+        if (outcome?.reconnect) {
+          if (outcome.reconnect.logicalId && !attempt.logicalId) {
+            attempt.logicalId = outcome.reconnect.logicalId;
+            ledger.update(attempt.id, { logicalId: attempt.logicalId });
+          }
+          attempt.httpStatus = 200;
+          const headers = new Headers({ "content-type": "text/event-stream" });
+          if (attempt.logicalId) headers.set("x-request-id", attempt.logicalId);
+          return await handleSuccessResponse(new Response(outcome.reconnect.stream, { status: 200, headers }));
+        }
+        if (outcome?.unavailable) attempt.recoveryFailure = outcome.unavailable;
+      }
       attempt.failure = error;
       throw new GatewayFetchSignal(error);
     } finally {
@@ -332,6 +451,10 @@ function createGatewayFetch(
     const logical = responseHeaders.get("x-request-id");
     if (logical) attempt.logicalId = logical;
     else if (!attempt.logicalId) attempt.logicalId = attempt.requestId;
+    if (attempt.logicalId && recovery && !attempt.logicalNotified) {
+      attempt.logicalNotified = true;
+      recovery.onLogicalId({ stepId: attempt.id, logicalId: attempt.logicalId });
+    }
     attempt.retryAfter = responseHeaders.get("retry-after") ?? undefined;
     const gatewayCursor = responseHeaders.get("x-gateway-cursor");
     if (gatewayCursor) attempt.trace.cursor = gatewayCursor;
@@ -380,6 +503,7 @@ function createGatewayFetch(
         ...(signal ? { signal } : {}),
         trace: attempt.trace,
         onUpdate: progress,
+        ...(reconnectStream ? { reconnect: reconnectStream } : {}),
       });
       return new Response(monitored, { status: response.status, statusText: response.statusText, headers: new Headers(response.headers) });
     }
@@ -446,7 +570,7 @@ export function createGatewayInferenceStream(
   const stream = new AssistantMessageEventStream();
   const ledger = hosts.inference.ledger;
   const limits: GatewayInferenceLimits = { ...GATEWAY_INFERENCE_LIMITS, ...(hosts.inference.limits ?? {}) };
-  const id = randomUUID();
+  let id = randomUUID();
   const requestId = randomUUID();
   const route = resolveRoute(model, hosts.catalog);
   const routeRef: GatewayInferenceRouteRef = {
@@ -530,6 +654,10 @@ export function createGatewayInferenceStream(
       return;
     }
 
+    const recovery = hosts.inference.recovery;
+    const replayPlan = recovery?.takeReplay({ profile, route: routeRef });
+    if (replayPlan) id = replayPlan.stepId;
+
     const userSignal = options?.signal instanceof AbortSignal ? options.signal : undefined;
     const hostSignal = hosts.inference.signal?.();
     const effectiveSignal = combineSignals([userSignal, hostSignal]);
@@ -547,12 +675,13 @@ export function createGatewayInferenceStream(
       finished: false,
       timedOut: false,
       requestSent: false,
+      ...(replayPlan ? { replay: replayPlan } : {}),
       ...(userSignal ? { userSignal } : {}),
       ...(hostSignal ? { hostSignal } : {}),
       ...(effectiveSignal ? { effectiveSignal } : {}),
     };
     attemptRef = attempt;
-    ledger.register({ id, requestId, route: routeRef, account: profile.account, mode: "stream" });
+    ledger.register({ id, requestId, route: routeRef, account: profile.account, mode: "stream", ...(replayPlan ? { idempotencyKey: replayPlan.idempotencyKey } : {}) });
 
     const usageForLedger = (): GatewayInferenceUsageInfo => attempt.trace.usageReported ? attempt.trace.reportedUsage : GATEWAY_INFERENCE_UNREPORTED_USAGE;
     const finishRecord = (patch: Record<string, unknown>): void => {
@@ -594,6 +723,10 @@ export function createGatewayInferenceStream(
           if (lower === "x-request-id" && typeof value === "string" && value && !attempt.logicalId) {
             attempt.logicalId = value;
             ledger.update(attempt.id, { logicalId: value });
+            if (recovery && !attempt.logicalNotified) {
+              attempt.logicalNotified = true;
+              recovery.onLogicalId({ stepId: attempt.id, logicalId: value });
+            }
           }
           if (lower === "x-gateway-cursor" && typeof value === "string" && value) {
             attempt.trace.cursor = value;
@@ -619,6 +752,15 @@ export function createGatewayInferenceStream(
     const emitCancellation = (base: unknown, phase: "pre-stream" | "stream"): void => {
       const cause = attempt.hostSignal?.aborted ? "profile" : attempt.userSignal?.aborted ? "user" : attempt.abortedCause ?? "other";
       const description = describeGatewayCancellation(cause, phase, failureContext(attempt));
+      if (cause === "user" && recovery && attempt.requestSent) {
+        recovery.onExplicitAbort({
+          stepId: attempt.id,
+          idempotencyKey: attempt.idempotencyKey,
+          ...(attempt.logicalId ? { logicalId: attempt.logicalId } : {}),
+          profile: attempt.profile,
+          route: attempt.route,
+        });
+      }
       finishRecord({ status: "aborted", diagnostic: description.diagnostic });
       push({ type: "error", reason: "aborted", error: buildTerminalError(model, base, "aborted", description.message, description.diagnostic) });
       end();
@@ -626,6 +768,15 @@ export function createGatewayInferenceStream(
 
     const resolveErrorDescription = (innerMessage: string | undefined): GatewayFailureDescription => {
       const trace = attempt.trace;
+      if (attempt.recoveryFailure && !trace.limitFailure) {
+        return describeGatewayRecoveryFailure({
+          code: attempt.recoveryFailure.code,
+          detail: attempt.recoveryFailure.detail,
+          phase: attempt.httpStatus !== undefined ? "incomplete" : "pre-stream",
+          ...(innerMessage ? { nativeMessage: innerMessage } : {}),
+          context: failureContext(attempt),
+        });
+      }
       if (attempt.failure) return describeGatewayHttpError(attempt.failure, failureContext(attempt));
       if (trace.limitFailure) {
         return describeGatewayStreamFailure({
@@ -695,6 +846,7 @@ export function createGatewayInferenceStream(
         }
       }
       finishRecord({ status: "error", diagnostic: description.diagnostic });
+      if (recovery && attempt.requestSent) recovery.onTerminal({ stepId: attempt.id, state: "failed" });
       push({ type: "error", reason: "error", error: buildTerminalError(model, base, "error", description.message, description.diagnostic) });
       end();
     };
@@ -778,6 +930,9 @@ export function createGatewayInferenceStream(
         }
       } catch {
         // Ledger updates cannot mask the stream termination.
+      }
+      if (attemptRef?.requestSent && hosts.inference.recovery) {
+        hosts.inference.recovery.onTerminal({ stepId: attemptRef.id, state: "failed" });
       }
       push({ type: "error", reason: "error", error: buildTerminalError(model, baseAssistantMessage(model, "error"), "error", description.message, description.diagnostic) });
       end();
