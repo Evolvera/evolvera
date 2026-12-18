@@ -2,20 +2,32 @@ export const GATEWAY_API_PREFIX = "/v1";
 export const GATEWAY_COMMAND = "gateway";
 export const GATEWAY_ENV_URL = "PI_GATEWAY_URL";
 export const GATEWAY_TIMEOUT_MS = 10_000;
+export const GATEWAY_PROVIDER_ID = "gateway";
 
 export type GatewayOperation = string;
 export type GatewayProfile = Readonly<Record<string, unknown>>;
 
 export interface GatewayProvider {
   id: string;
+  name?: string;
   health: string;
   operations: readonly GatewayOperation[];
 }
+
+export interface GatewayProvidersPage {
+  revision: string;
+  providers: readonly GatewayProvider[];
+  next_cursor: string | null;
+}
+
+export type GatewayFieldState = "confirmed" | "unsupported" | "unknown";
 
 export interface GatewayRoute {
   route_id: string;
   provider: string;
   model: string;
+  name?: string;
+  variant?: string;
   operation: GatewayOperation;
   context: number;
   max_output: number;
@@ -23,6 +35,13 @@ export interface GatewayRoute {
   efforts: readonly string[];
   fast: boolean;
   persistent: boolean;
+  status?: string;
+  tools?: GatewayFieldState | boolean;
+  streaming?: GatewayFieldState | boolean;
+  tiers?: readonly string[];
+  cache_read?: GatewayFieldState | boolean;
+  cache_write?: GatewayFieldState | boolean;
+  limits?: Readonly<Record<string, number | string | boolean | null>>;
 }
 
 export interface GatewayModels {
@@ -61,6 +80,7 @@ export interface GatewayHttpResult<T> {
   value: T | undefined;
   requestId: string;
   etag?: string;
+  revision?: string;
   notModified?: boolean;
 }
 

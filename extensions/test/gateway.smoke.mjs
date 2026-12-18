@@ -51,14 +51,21 @@ function createMemoryVault() {
 
 function createExtension(vault, fetchImpl, options = {}) {
   const handlers = new Map();
+  const providers = new Map();
   const api = {
     registerCommand(name, command) { handlers.set(`command:${name}`, command); },
     on(name, handler) { handlers.set(`event:${name}`, handler); },
+    registerProvider(nameOrProvider, config) {
+      const provider = typeof nameOrProvider === "string" ? { id: nameOrProvider, config } : nameOrProvider;
+      providers.set(provider.id, provider);
+    },
   };
   createGatewayExtension({ vault, fetchImpl, ...options })(api);
   assert.equal(handlers.has("command:gateway"), true);
   assert.equal(handlers.has("event:session_start"), true);
   assert.equal(handlers.has("event:session_shutdown"), true);
+  assert.equal(providers.has("gateway"), true);
+  handlers.providers = providers;
   return handlers;
 }
 
@@ -129,7 +136,8 @@ try {
   const loaded = await loadExtensions([path.join(repoRoot, "extensions/gateway/index.ts")], sandbox);
   assert.equal(loaded.errors.length, 0, JSON.stringify(loaded.errors));
   assert.equal(loaded.runtime.pendingProviderRegistrations.length, 0);
-  assert.equal(loaded.runtime.pendingNativeProviderRegistrations.length, 0);
+  assert.equal(loaded.runtime.pendingNativeProviderRegistrations.length, 1);
+  assert.equal(loaded.runtime.pendingNativeProviderRegistrations[0].provider.id, "gateway");
 
   const identity = readGatewayIdentity({ issuer: "synthetic-issuer", identity: "synthetic-user@example.invalid", organization: "synthetic-organization", device: "synthetic-device" });
   assert.equal(maskGatewayIdentity(identity), "s***@example.invalid");

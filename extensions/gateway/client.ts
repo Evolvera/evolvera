@@ -3,11 +3,13 @@ import {
   GATEWAY_API_PREFIX,
   GATEWAY_TIMEOUT_MS,
   type GatewayClientOptions,
+  type GatewayFieldState,
   type GatewayHttpResult,
   type GatewayModels,
   type GatewayOperation,
   type GatewayProfile,
   type GatewayProvider,
+  type GatewayProvidersPage,
   type GatewayRequestOptions,
   type GatewayRoute,
   type GatewayUsage,
@@ -93,6 +95,12 @@ function asNonemptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+function parseRevision(value: unknown): string | undefined {
+  if (asNonemptyString(value)) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+  return undefined;
+}
+
 function contractError(message: string, cause?: unknown): GatewayError {
   return new GatewayError(message, { code: "invalid_contract", cause });
 }
@@ -102,17 +110,45 @@ function parseProfile(value: unknown): GatewayProfile {
   return value;
 }
 
-function parseProviders(value: unknown): GatewayProvider[] {
-  if (!isRecord(value) || !Array.isArray(value.providers)) {
+function parseProvider(value: unknown): GatewayProvider {
+  if (!isRecord(value) || !validProviderId(value.id) || !asNonemptyString(value.health) || !Array.isArray(value.operations)
+    || !value.operations.every(validOperation) || (value.name !== undefined && !asNonemptyString(value.name))) {
     throw contractError("Gateway provider response is incompatible with API /v1.");
   }
-  return value.providers.map((item) => {
-    if (!isRecord(item) || !validProviderId(item.id) || !asNonemptyString(item.health) || !Array.isArray(item.operations)
-      || !item.operations.every(validOperation)) {
-      throw contractError("Gateway provider response is incompatible with API /v1.");
+  return {
+    id: value.id,
+    health: value.health,
+    operations: value.operations,
+    ...(value.name !== undefined ? { name: value.name } : {}),
+  };
+}
+
+function parseProvidersPage(value: unknown): GatewayProvidersPage {
+  if (!isRecord(value) || !Array.isArray(value.providers) || !(value.next_cursor === null || asNonemptyString(value.next_cursor))) {
+    throw contractError("Gateway provider response is incompatible with API /v1.");
+  }
+  const revision = parseRevision(value.revision);
+  if (!revision) throw contractError("Gateway provider response is incompatible with API /v1.");
+  return { revision, providers: value.providers.map(parseProvider), next_cursor: value.next_cursor };
+}
+
+function parseFieldState(value: unknown, field: string): GatewayFieldState | boolean {
+  if (typeof value === "boolean") return value;
+  if (value === "confirmed" || value === "unsupported" || value === "unknown") return value;
+  throw contractError(`Gateway model catalog has an invalid "${field}" field.`);
+}
+
+function parseLimits(value: unknown): Readonly<Record<string, number | string | boolean | null>> {
+  if (!isRecord(value)) throw contractError("Gateway model catalog has an invalid \"limits\" field.");
+  const limits: Record<string, number | string | boolean | null> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry === null || typeof entry === "number" || typeof entry === "string" || typeof entry === "boolean") {
+      limits[key] = entry;
+    } else {
+      throw contractError("Gateway model catalog has an invalid \"limits\" field.");
     }
-    return { id: item.id, health: item.health, operations: item.operations };
-  });
+  }
+  return limits;
 }
 
 function parseRoute(value: unknown): GatewayRoute {
@@ -128,6 +164,12 @@ function parseRoute(value: unknown): GatewayRoute {
     || typeof value.fast !== "boolean" || typeof value.persistent !== "boolean") {
     throw contractError("Gateway model catalog is incompatible with API /v1.");
   }
+  if ((value.name !== undefined && !asNonemptyString(value.name))
+    || (value.variant !== undefined && !asNonemptyString(value.variant))
+    || (value.status !== undefined && !asNonemptyString(value.status))
+    || (value.tiers !== undefined && (!Array.isArray(value.tiers) || !value.tiers.every(asNonemptyString)))) {
+    throw contractError("Gateway model catalog is incompatible with API /v1.");
+  }
   return {
     route_id: value.route_id,
     provider: value.provider,
@@ -139,15 +181,26 @@ function parseRoute(value: unknown): GatewayRoute {
     efforts: value.efforts,
     fast: value.fast,
     persistent: value.persistent,
+    ...(value.name !== undefined ? { name: value.name } : {}),
+    ...(value.variant !== undefined ? { variant: value.variant } : {}),
+    ...(value.status !== undefined ? { status: value.status } : {}),
+    ...(value.tools !== undefined ? { tools: parseFieldState(value.tools, "tools") } : {}),
+    ...(value.streaming !== undefined ? { streaming: parseFieldState(value.streaming, "streaming") } : {}),
+    ...(value.tiers !== undefined ? { tiers: value.tiers as string[] } : {}),
+    ...(value.cache_read !== undefined ? { cache_read: parseFieldState(value.cache_read, "cache_read") } : {}),
+    ...(value.cache_write !== undefined ? { cache_write: parseFieldState(value.cache_write, "cache_write") } : {}),
+    ...(value.limits !== undefined ? { limits: parseLimits(value.limits) } : {}),
   };
 }
 
-function parseModels(value: unknown): GatewayModels {
-  if (!isRecord(value) || !asNonemptyString(value.revision) || !Array.isArray(value.items)
+function parseModelsPage(value: unknown): GatewayModels {
+  if (!isRecord(value) || !Array.isArray(value.items)
     || !(value.next_cursor === null || asNonemptyString(value.next_cursor))) {
     throw contractError("Gateway model catalog is incompatible with API /v1.");
   }
-  return { revision: value.revision, items: value.items.map(parseRoute), next_cursor: value.next_cursor };
+  const revision = parseRevision(value.revision);
+  if (!revision) throw contractError("Gateway model catalog is incompatible with API /v1.");
+  return { revision, items: value.items.map(parseRoute), next_cursor: value.next_cursor };
 }
 
 function parseUsage(value: unknown): GatewayUsage {
@@ -199,6 +252,13 @@ function statusMessage(code: GatewayErrorCode, status: number): string {
   return `Gateway request failed with HTTP ${status}.`;
 }
 
+function sameProviderScope(left: GatewayProvider, right: GatewayProvider): boolean {
+  return left.health === right.health
+    && left.name === right.name
+    && left.operations.length === right.operations.length
+    && [...left.operations].sort().join("\0") === [...right.operations].sort().join("\0");
+}
+
 export class GatewayClient {
   private readonly origin: string;
   private readonly credentials: GatewayClientOptions["credentials"];
@@ -222,32 +282,116 @@ export class GatewayClient {
     return this.get("/me", parseProfile, { signal });
   }
 
-  async listProviders(signal?: AbortSignal): Promise<GatewayHttpResult<GatewayProvider[]>> {
-    const result = await this.get("/providers", parseProviders, { signal });
-    if (!result.value) throw contractError("Gateway provider response did not contain an authorized provider catalog.");
+  /** Seed the catalog scope when `/v1/providers` answered 304 for the same profile and revision. */
+  applyAuthorizedProviders(providers: readonly GatewayProvider[]): void {
     this.authorizedOperations.clear();
     this.authorizedRoutes.clear();
-    for (const provider of result.value) this.authorizedOperations.set(provider.id, new Set(provider.operations));
-    return result;
+    for (const provider of providers) this.authorizedOperations.set(provider.id, new Set(provider.operations));
   }
 
-  async listModels(options: { cursor?: string; etag?: string; signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayModels>> {
-    const query = new URLSearchParams();
-    if (options.cursor) query.set("cursor", options.cursor);
-    const result = await this.request(`/models${query.size ? `?${query}` : ""}`, "GET", undefined, parseModels, {
-      signal: options.signal,
-      etag: options.etag,
-      headers: options.etag ? { "If-None-Match": options.etag } : undefined,
-    });
-    if (!result.value) return result;
-    this.authorizedRoutes.clear();
-    for (const route of result.value.items) {
-      if (!this.authorizedOperations.get(route.provider)?.has(route.operation)) {
-        throw contractError("Gateway model catalog contains an operation not authorized by /v1/providers.");
+  async listProviders(options: { etag?: string; signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayProvider[]>> {
+    const providers = new Map<string, GatewayProvider>();
+    let revision: string | undefined;
+    let cursor: string | undefined;
+    let first = true;
+    let firstEtag: string | undefined;
+    let requestId = "";
+    while (true) {
+      const query = new URLSearchParams();
+      if (cursor) query.set("cursor", cursor);
+      const result = await this.request(`/providers${query.toString() ? `?${query}` : ""}`, "GET", undefined, parseProvidersPage, {
+        signal: options.signal,
+        headers: first && options.etag ? { "If-None-Match": options.etag } : undefined,
+      });
+      requestId = result.requestId;
+      if (result.notModified) {
+        if (!first || options.etag === undefined) throw contractError("Gateway provider catalog returned 304 without a conditional request.");
+        return { value: undefined, requestId, etag: result.etag ?? options.etag, notModified: true };
       }
+      const page = result.value!;
+      if (first) {
+        revision = page.revision;
+        firstEtag = result.etag;
+      } else if (page.revision !== revision) {
+        throw contractError("Gateway provider catalog changed revision during pagination.");
+      }
+      for (const provider of page.providers) {
+        const existing = providers.get(provider.id);
+        if (existing) {
+          if (!sameProviderScope(existing, provider)) {
+            throw contractError("Gateway provider catalog repeated a provider with conflicting scope.");
+          }
+          continue;
+        }
+        providers.set(provider.id, provider);
+      }
+      if (page.next_cursor === null) break;
+      if (page.next_cursor === cursor) throw contractError("Gateway provider catalog pagination did not advance.");
+      cursor = page.next_cursor;
+      first = false;
+    }
+    const list = [...providers.values()];
+    this.applyAuthorizedProviders(list);
+    return { value: list, requestId, etag: firstEtag, revision };
+  }
+
+  async listModels(options: { etag?: string; signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayModels>> {
+    const items: GatewayRoute[] = [];
+    const seen = new Map<string, GatewayRoute>();
+    let revision: string | undefined;
+    let cursor: string | undefined;
+    let first = true;
+    let firstEtag: string | undefined;
+    let requestId = "";
+    while (true) {
+      const query = new URLSearchParams();
+      if (cursor) query.set("cursor", cursor);
+      const result = await this.request(`/models${query.toString() ? `?${query}` : ""}`, "GET", undefined, parseModelsPage, {
+        signal: options.signal,
+        headers: first && options.etag ? { "If-None-Match": options.etag } : undefined,
+      });
+      requestId = result.requestId;
+      if (result.notModified) {
+        if (!first || options.etag === undefined) throw contractError("Gateway model catalog returned 304 without a conditional request.");
+        return { value: undefined, requestId, etag: result.etag ?? options.etag, notModified: true };
+      }
+      const page = result.value!;
+      if (first) {
+        revision = page.revision;
+        firstEtag = result.etag;
+      } else if (page.revision !== revision) {
+        throw contractError("Gateway model catalog changed revision during pagination.");
+      }
+      for (const route of page.items) {
+        if (!this.authorizedOperations.get(route.provider)?.has(route.operation)) {
+          throw contractError("Gateway model catalog contains an operation not authorized by /v1/providers.");
+        }
+        const identity = `${route.provider}\0${route.operation}\0${route.route_id}`;
+        const existing = seen.get(identity);
+        if (existing) {
+          if (JSON.stringify(existing) !== JSON.stringify(route)) {
+            throw contractError("Gateway model catalog repeated a route with conflicting content.");
+          }
+          continue;
+        }
+        const routeConflict = seen.get(`route-id\0${route.route_id}`);
+        if (routeConflict && (routeConflict.provider !== route.provider || routeConflict.operation !== route.operation)) {
+          throw contractError("Gateway model catalog reused a route identifier for another operation.");
+        }
+        seen.set(identity, route);
+        seen.set(`route-id\0${route.route_id}`, route);
+        items.push(route);
+      }
+      if (page.next_cursor === null) break;
+      if (page.next_cursor === cursor) throw contractError("Gateway model catalog pagination did not advance.");
+      cursor = page.next_cursor;
+      first = false;
+    }
+    this.authorizedRoutes.clear();
+    for (const route of items) {
       this.authorizedRoutes.set(route.route_id, { provider: route.provider, operation: route.operation });
     }
-    return result;
+    return { value: { revision: revision!, items, next_cursor: null }, requestId, etag: firstEtag, revision };
   }
 
   async readUsage(routeId: string, signal?: AbortSignal): Promise<GatewayHttpResult<GatewayUsage>> {

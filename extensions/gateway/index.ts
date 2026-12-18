@@ -1,7 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GatewayClient, GatewayError } from "./client.js";
 import { createGatewaySimulator } from "./simulator.js";
-import { GATEWAY_COMMAND, GATEWAY_ENV_URL, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
+import { GATEWAY_COMMAND, GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
+import { GATEWAY_CATALOG_COMPATIBILITY, GatewayCatalogStore, type GatewayCatalogProfile } from "./catalog.js";
+import { createGatewayProvider } from "./provider.js";
 import {
   GATEWAY_ALLOWED_ORIGINS_ENV,
   GATEWAY_ORIGIN_ERROR,
@@ -18,21 +20,35 @@ interface ProfileReference {
   account: string;
 }
 
+interface ModelRegistryLike {
+  refresh(options?: {
+    allowNetwork?: boolean;
+    force?: boolean;
+    providers?: readonly string[];
+    signal?: AbortSignal;
+  }): Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, Error> } | undefined>;
+}
+
 interface SessionState {
   controller: AbortController;
   sessionId: string;
   credential?: string;
   reference?: ProfileReference;
   origin?: string;
+  account?: string;
   profile?: GatewayProfile;
   providers?: readonly { id: string; health: string; operations: readonly string[] }[];
   ephemeral?: boolean;
+  notify?: (message: string, type?: "info" | "warning" | "error") => void;
+  pendingRefresh?: Promise<void>;
+  catalogError?: GatewayError;
 }
 
 interface CommandContext {
   hasUI: boolean;
   mode?: string;
   sessionManager: { getSessionId(): string };
+  modelRegistry?: ModelRegistryLike;
   ui: {
     input(title: string, placeholder?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
     confirm(title: string, message: string): Promise<boolean>;
@@ -106,6 +122,7 @@ function clearSession(state: SessionState): void {
   delete state.credential;
   delete state.reference;
   delete state.origin;
+  delete state.account;
   delete state.profile;
   delete state.providers;
   delete state.ephemeral;
@@ -135,6 +152,8 @@ async function restoreProfile(state: SessionState, vault: GatewayVault): Promise
   if (!credential) return false;
   state.credential = credential;
   state.reference = reference;
+  state.account = reference.account;
+  state.origin = reference.origin;
   state.ephemeral = false;
   return true;
 }
@@ -164,26 +183,176 @@ function helpText(): string {
     "/gateway login — authenticate and save this PI session in the native credential store.",
     "/gateway login --ephemeral — opt in to a session-only credential if native storage is unavailable.",
     "/gateway logout — remove the local credential for this device without revoking the device.",
+    "/gateway refresh — refresh the authorized Gateway model catalog and publish it to PI's model selector.",
     "/gateway status — read the authenticated profile and provider catalog.",
     "/gateway profile — read the authenticated device profile.",
     "/gateway test — read the bundled synthetic profile fixture without network access.",
   ].join("\n");
 }
 
+export interface GatewayCatalogCompatibilityExport {
+  readonly compatibility: typeof GATEWAY_CATALOG_COMPATIBILITY;
+  readonly providerId: typeof GATEWAY_PROVIDER_ID;
+}
+
+export const GATEWAY_EXTENSION_COMPATIBILITY: GatewayCatalogCompatibilityExport = Object.freeze({
+  compatibility: GATEWAY_CATALOG_COMPATIBILITY,
+  providerId: GATEWAY_PROVIDER_ID,
+});
+
 export function createGatewayExtension(dependencies: GatewayDependencies) {
   return (pi: ExtensionAPI): void => {
     let session: SessionState | undefined;
+    const catalog = new GatewayCatalogStore();
+    const allowLoopback = dependencies.allowLoopback ?? false;
+
+    function isProfileActive(profile: GatewayCatalogProfile): boolean {
+      const state = session;
+      if (!state || state.credential !== profile.credential) return false;
+      const origin = state.reference?.origin ?? state.origin;
+      const account = state.reference?.account ?? state.account;
+      return origin === profile.origin && account === profile.account;
+    }
+
+    async function activeProfileFor(state: SessionState): Promise<GatewayCatalogProfile | undefined> {
+      try {
+        if (!state.credential) {
+          if (!(await restoreProfile(state, dependencies.vault))) return undefined;
+        }
+      } catch {
+        return undefined;
+      }
+      const origin = state.reference?.origin ?? state.origin;
+      const account = state.reference?.account ?? state.account;
+      if (!state.credential || !origin || !account) return undefined;
+      return { origin, account, credential: state.credential };
+    }
+
+    function clientForProfile(profile: GatewayCatalogProfile): GatewayClient {
+      return createClient(profile.origin, profile.credential, dependencies.fetchImpl, allowLoopback);
+    }
+
+    async function handleCatalogUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
+      catalog.invalidate({ clearSnapshot: true, account: profile.account, origin: profile.origin });
+      const state = session;
+      if (state) state.catalogError = error;
+      if (state && isProfileActive(profile)) {
+        try {
+          await clearStoredProfile(state, dependencies.vault);
+        } catch {
+          clearSession(state);
+          state.notify?.("Gateway local credential cleanup failed; inspect the native credential store.", "error");
+        }
+      }
+      state?.notify?.("Gateway credential rejected; gateway models were removed. Run /gateway login to choose an authorized profile.", "error");
+    }
+
+    async function handleCatalogForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
+      catalog.invalidate({ clearSnapshot: true, account: profile.account, origin: profile.origin });
+      if (session) session.catalogError = error;
+      session?.notify?.("Gateway catalog permission denied; gateway models were removed. Review Gateway access and run /gateway refresh or /gateway login.", "warning");
+    }
+
+    async function triggerCatalogRefresh(
+      ctx: CommandContext,
+      state: SessionState,
+      options: { force?: boolean; signal?: AbortSignal } = {},
+    ): Promise<{ updated: boolean; revision?: string; modelCount: number }> {
+      const registry = ctx.modelRegistry;
+      if (!registry?.refresh) {
+        return { updated: false, revision: catalog.current?.revision, modelCount: catalog.models().length };
+      }
+      state.catalogError = undefined;
+      const result = await registry.refresh({
+        providers: [GATEWAY_PROVIDER_ID],
+        allowNetwork: true,
+        force: options.force ?? true,
+        signal: options.signal ?? state.controller.signal,
+      });
+      if (result?.aborted) throw state.catalogError ?? new GatewayError("Gateway catalog refresh was cancelled.", { code: "cancelled" });
+      const refreshError = result?.errors?.get(GATEWAY_PROVIDER_ID) ?? state.catalogError;
+      if (refreshError) throw refreshError;
+      return {
+        updated: catalog.outcome?.status === "updated",
+        revision: catalog.current?.revision ?? catalog.outcome?.revision,
+        modelCount: catalog.models().length,
+      };
+    }
+
+    async function clearCatalogFromRegistry(ctx: CommandContext, state: SessionState): Promise<void> {
+      const registry = ctx.modelRegistry;
+      if (!registry?.refresh) return;
+      try {
+        await registry.refresh({ providers: [GATEWAY_PROVIDER_ID], allowNetwork: false, signal: state.controller.signal });
+      } catch {
+        // The local snapshot is already cleared; PI removes unavailable models on its next availability pass.
+      }
+    }
+
+    async function awaitPendingRefresh(state: SessionState): Promise<void> {
+      const pending = state.pendingRefresh;
+      if (!pending) return;
+      try {
+        await pending;
+      } catch {
+        // Background resume failures were recorded by the trigger; explicit commands re-attempt.
+      }
+    }
+
+    async function cleanupUnauthorized(ctx: CommandContext, state: SessionState, error: unknown): Promise<boolean> {
+      if (error instanceof GatewayError && error.code === "unauthorized") {
+        const account = state.reference?.account ?? state.account;
+        const origin = state.reference?.origin ?? state.origin;
+        catalog.invalidate({ clearSnapshot: true, account, origin });
+        try {
+          await clearStoredProfile(state, dependencies.vault);
+        } catch {
+          clearSession(state);
+          reportError(ctx, new Error("Gateway local credential cleanup failed; inspect the native credential store."));
+          return false;
+        }
+      }
+      return true;
+    }
 
     pi.on("session_start", (_event, rawContext) => {
       session?.controller.abort();
+      catalog.invalidate({ clearSnapshot: true });
       const ctx = rawContext as unknown as CommandContext;
-      session = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
+      const state: SessionState = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
+      state.notify = (message, type) => ctx.ui.notify(message, type);
+      session = state;
+      if (ctx.modelRegistry?.refresh) {
+        state.pendingRefresh = (async () => {
+          try {
+            const profile = await activeProfileFor(state);
+            if (!profile) return;
+            await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+          } catch {
+            // Resume refresh failures surface on the next explicit command.
+          }
+        })();
+      }
     });
 
     pi.on("session_shutdown", () => {
       session?.controller.abort();
+      catalog.invalidate({ clearSnapshot: true });
       session = undefined;
     });
+
+    const host = {
+      catalog,
+      activeProfile: async (): Promise<GatewayCatalogProfile | undefined> => {
+        const state = session;
+        return state ? activeProfileFor(state) : undefined;
+      },
+      isProfileActive,
+      clientFor: clientForProfile,
+      onUnauthorized: handleCatalogUnauthorized,
+      onForbidden: handleCatalogForbidden,
+    };
+    pi.registerProvider(createGatewayProvider(host) as never);
 
     pi.registerCommand(GATEWAY_COMMAND, {
       description: "Connect PI to the configured Gateway",
@@ -191,6 +360,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       handler: async (args, rawContext) => {
         const ctx = rawContext as unknown as CommandContext;
         const state = session ?? { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
+        state.notify = (message, type) => ctx.ui.notify(message, type);
         session = state;
         const [command, option] = args.trim().split(/\s+/, 2);
         if (!command || command === "help") {
@@ -207,7 +377,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             return;
           }
           try {
-            const allowLoopback = dependencies.allowLoopback ?? false;
+            await awaitPendingRefresh(state);
             const origin = await resolveOrigin(ctx, state.controller.signal, allowLoopback);
             if (!origin) return;
             if (!state.credential) {
@@ -227,6 +397,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             const identity = readGatewayIdentity(result.value);
             const account = gatewayCredentialAccount(origin, identity);
             if (state.credential && !await ctx.ui.confirm("Switch Gateway profile?", `Switch to ${origin} as ${maskGatewayIdentity(identity)}?`)) return;
+            const previousAccount = state.reference?.account ?? state.account;
+            const previousOrigin = state.reference?.origin ?? state.origin;
             if (option === "--ephemeral") {
               if (!await ctx.ui.confirm("Use an ephemeral Gateway session?", "The credential will not survive a PI restart.")) return;
               invalidateRequests(state);
@@ -235,8 +407,10 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
                 invalidateRequests(state);
                 clearSession(state);
               }
+              catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
               state.credential = candidate;
               state.origin = origin;
+              state.account = account;
               state.profile = result.value;
               state.ephemeral = true;
             } else {
@@ -255,9 +429,11 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
               }
               invalidateRequests(state);
               clearSession(state);
+              catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
               state.credential = candidate;
               state.reference = { origin, account };
               state.origin = origin;
+              state.account = account;
               state.profile = result.value;
               if (previous && previous.account !== account) {
                 try {
@@ -269,6 +445,13 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
               }
             }
             ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)}.`, "info");
+            if (ctx.modelRegistry?.refresh) {
+              try {
+                await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+              } catch (error) {
+                reportError(ctx, error);
+              }
+            }
           } catch (error) {
             reportError(ctx, error instanceof GatewayVaultUnavailableError ? vaultUnavailableError() : error);
           }
@@ -277,16 +460,49 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         if (command === "logout") {
           try {
             if (!state.credential && !state.ephemeral) await restoreProfile(state, dependencies.vault);
+            const previousAccount = state.reference?.account ?? state.account;
+            const previousOrigin = state.reference?.origin ?? state.origin;
+            catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
             await clearStoredProfile(state, dependencies.vault);
+            await clearCatalogFromRegistry(ctx, state);
             ctx.ui.notify("Gateway disconnected from this PI session; the device credential was not revoked.", "info");
           } catch (error) {
             reportError(ctx, error);
           }
           return;
         }
+        if (command === "refresh") {
+          try {
+            await awaitPendingRefresh(state);
+            if (!await restoreProfile(state, dependencies.vault)) {
+              if (state.ephemeral && state.credential) {
+                state.origin = state.origin ?? configuredOrigin(allowLoopback);
+              } else {
+                throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+              }
+            }
+            const origin = state.reference?.origin ?? state.origin ?? configuredOrigin(allowLoopback);
+            if (state.reference) {
+              state.origin = state.reference.origin;
+              state.account = state.reference.account;
+            } else {
+              state.origin = origin;
+            }
+            if (!ctx.modelRegistry?.refresh) {
+              throw new GatewayError("PI model registry is unavailable; cannot publish the Gateway catalog.", { code: "configuration" });
+            }
+            const outcome = await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+            const unchanged = catalog.outcome?.status === "not-modified";
+            ctx.ui.notify(`Gateway catalog ${unchanged ? "unchanged" : "refreshed"} (revision ${outcome.revision ?? "unknown"}, ${outcome.modelCount} model(s)).`, "info");
+          } catch (error) {
+            if (!await cleanupUnauthorized(ctx, state, error)) return;
+            reportError(ctx, error);
+          }
+          return;
+        }
         if (command === "status" || command === "profile") {
           try {
-            const allowLoopback = dependencies.allowLoopback ?? false;
+            await awaitPendingRefresh(state);
             if (!await restoreProfile(state, dependencies.vault)) {
               if (state.ephemeral && state.credential) {
                 state.origin = state.origin ?? configuredOrigin(allowLoopback);
@@ -302,21 +518,13 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
               ctx.ui.notify("Authenticated profile read completed.", "info");
               return;
             }
-            const providers = await client.listProviders(state.controller.signal);
+            const providers = await client.listProviders({ signal: state.controller.signal });
             state.profile = profile.value;
             state.providers = providers.value;
             const identity = readGatewayIdentity(profile.value);
             ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)} (${identity.organization}); providers: ${providers.value.map((provider) => provider.id).join(", ")}.`, "info");
           } catch (error) {
-            if (error instanceof GatewayError && error.code === "unauthorized") {
-              try {
-                await clearStoredProfile(state, dependencies.vault);
-              } catch {
-                clearSession(state);
-                reportError(ctx, new Error("Gateway local credential cleanup failed; inspect the native credential store."));
-                return;
-              }
-            }
+            if (!await cleanupUnauthorized(ctx, state, error)) return;
             reportError(ctx, error);
           }
           return;
