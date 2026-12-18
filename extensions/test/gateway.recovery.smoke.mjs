@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { establishIsolation } from "./lib/isolated-test.mjs";
@@ -26,6 +28,13 @@ const {
   cancelRecoveryJob,
   recoveryStageLabel,
 } = await jiti.import(path.join(repoRoot, "extensions/gateway/recovery.ts"));
+const {
+  acquireRecoveryClaim,
+  gatewayRecoveryClaimKey,
+  readRecoveryClaim,
+  releaseRecoveryClaim,
+  settleRecoveryClaim,
+} = await jiti.import(path.join(repoRoot, "extensions/gateway/recovery-claim.ts"));
 
 const ORIGIN = "https://gateway.synthetic.invalid";
 const TOKEN_A = "synthetic-recovery-token-a";
@@ -126,15 +135,18 @@ function createHarness(options = {}) {
   const entries = [];
   const statuses = [];
   const notices = [];
-  const client = new GatewayClient({ baseUrl: ORIGIN, credentials: { resolve: async () => TOKEN_A }, fetchImpl: simulator.fetch });
-  const clientB = new GatewayClient({ baseUrl: ORIGIN, credentials: { resolve: async () => TOKEN_B }, fetchImpl: simulator.fetch });
+  const recoveryFetch = options.recoveryFetch ? options.recoveryFetch(simulator.fetch) : simulator.fetch;
+  const client = new GatewayClient({ baseUrl: ORIGIN, credentials: { resolve: async () => TOKEN_A }, fetchImpl: recoveryFetch });
+  const clientB = new GatewayClient({ baseUrl: ORIGIN, credentials: { resolve: async () => TOKEN_B }, fetchImpl: recoveryFetch });
+  const claimDir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-claims-"));
   const recovery = new GatewayRecoveryController({
     clientFor: (candidate) => (candidate.credential === TOKEN_B ? clientB : client),
     isProfileActive: (candidate) => state.active && !!state.profile && state.profile.account === candidate.account
       && state.profile.credential === candidate.credential && state.profile.origin === candidate.origin,
     appendEntry: (checkpoint) => { entries.push(structuredClone(checkpoint)); },
     session: () => ({ sessionId: state.sessionId, leafId: state.leafId }),
-    timing: { pollIntervalMs: 5, waitTimeoutMs: 3_000 },
+    claimDirectory: () => claimDir,
+    timing: { pollIntervalMs: 5, waitTimeoutMs: 3_000, ...(options.timing ?? {}) },
     status: (text) => { statuses.push(text); },
     notify: (message, type) => { notices.push({ message, type }); },
   });
@@ -162,7 +174,7 @@ function createHarness(options = {}) {
     for await (const event of stream) events.push(event);
     return { events, last: events.at(-1), ledger: ledger.latest() };
   };
-  return { simulator, profile, store, ledger, state, entries, statuses, notices, recovery, provider, model, run, client, clientB };
+  return { simulator, profile, store, ledger, state, entries, statuses, notices, recovery, provider, model, run, client, clientB, host, claimDir };
 }
 
 console.log("gateway recovery smoke: checkpoint lineage validation");
@@ -415,7 +427,7 @@ console.log("gateway recovery smoke: no safe replay keeps history and explains u
 
 console.log("gateway recovery smoke: explicit abort requests cancellation of its own job");
 {
-  const harness = createHarness();
+  const harness = createHarness({ timing: { waitTimeoutMs: 60 } });
   const gate = createGate();
   let started;
   const startedPromise = new Promise((resolve) => { started = resolve; });
@@ -458,7 +470,7 @@ console.log("gateway recovery smoke: explicit abort requests cancellation of its
     if (harness.simulator.recovery.calls().some((call) => call.method === "POST" && call.path.endsWith("/cancel"))) break;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  await new Promise((resolve) => setTimeout(resolve, 250));
   const cancelCall = harness.simulator.recovery.calls().find((call) => call.method === "POST" && call.path === "/v1/jobs/req-abort-1/cancel");
   assert.ok(cancelCall, "explicit abort did not request job cancellation");
   assert.equal(cancelCall.authorization, `Bearer ${TOKEN_A}`);
@@ -468,7 +480,7 @@ console.log("gateway recovery smoke: explicit abort requests cancellation of its
   assert.equal(harness.notices.some((notice) => /cancellation pending/i.test(notice.message)), true);
   assert.equal(harness.notices.some((notice) => /Request ID: req-abort-1/.test(notice.message)), true);
   assert.equal(harness.statuses.includes("Cancelamento pendente"), true);
-  assert.equal(harness.entries.at(-1).state, "aborted", "aborted checkpoint remained pending");
+  assert.equal(harness.entries.at(-1).state, "cancel_pending", "pending cancellation was not persisted as cancel_pending");
   assert.equal(harness.simulator.inferenceRequests().length, 1, "abort issued another generation");
   console.log("  explicit abort cancellation ok");
 }
@@ -532,13 +544,17 @@ console.log("gateway recovery smoke: reopened step replays resumed events withou
     id: "req-replay-1", idempotencyKey: checkpoint.idempotencyKey, credential: TOKEN_A,
     status: "succeeded", retry: 0, maxRetries: 3, resumeSupported: true, events,
   });
-  const branch = [{ id: "leaf-1", type: "message", message: { role: "user", content: "oi" } }];
+  const branch = [
+    { id: "leaf-1", type: "message", message: { role: "user", content: "oi" } },
+    { id: "cp-replay", parentId: "leaf-1", type: "custom", customType: "gateway-recovery", data: checkpoint },
+  ];
   const prepared = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
   assert.equal(prepared.kind, "replay");
   assert.equal(prepared.plan.jobId, "req-replay-1");
   assert.equal(prepared.plan.after, 0);
   assert.equal(harness.recovery.takeReplay({ profile: harness.profile, route: checkpoint.route })?.jobId, "req-replay-1");
   assert.equal(harness.recovery.takeReplay({ profile: harness.profile, route: checkpoint.route }), undefined, "replay plan was consumed twice");
+  harness.recovery.releaseClaim("step-replay");
   harness.recovery.restorePending(checkpoint);
   const second = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
   assert.equal(second.kind, "replay");
@@ -560,6 +576,14 @@ console.log("gateway recovery smoke: reopened step replays resumed events withou
   assert.equal(harness.entries.at(-1).stepId, "step-replay");
   assert.equal(harness.entries.at(-1).logicalId, "req-replay-1");
   assert.equal(harness.recovery.pendingForStep("step-replay"), undefined);
+  const claimKey = gatewayRecoveryClaimKey({
+    origin: ORIGIN, account: ACCOUNT_A, sessionId: harness.state.sessionId, stepId: "step-replay",
+    logicalId: "req-replay-1", idempotencyKey: checkpoint.idempotencyKey,
+  });
+  const settledClaim = readRecoveryClaim(harness.claimDir, claimKey);
+  assert.equal(settledClaim?.state, "settled", "replay claim was not settled after completion");
+  assert.equal(settledClaim?.outcome, "completed");
+  assert.equal(JSON.stringify(settledClaim).includes(TOKEN_A), false, "claim leaked the device credential");
   console.log("  reopened step replay ok");
 }
 
@@ -580,15 +604,22 @@ console.log("gateway recovery smoke: replay refuses confirmed tools, missing rep
     id: "req-tool-1", idempotencyKey: checkpoint.idempotencyKey, credential: TOKEN_A,
     status: "uncertain", retry: 0, maxRetries: 3, resumeSupported: true, events: toolEvents,
   });
-  const branch = [
-    { id: "leaf-1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call_1|fc_1", name: "read", arguments: {} }] } },
+  const branchFor = (cp, extra = []) => [
+    { id: "leaf-1", type: "message", message: { role: "user", content: "oi" } },
+    ...extra,
+    { id: `cp-${cp.stepId}`, parentId: "leaf-1", type: "custom", customType: "gateway-recovery", data: cp },
   ];
-  const toolPrepared = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  const toolBranch = branchFor(checkpoint, [
+    { id: "msg-tool", parentId: "leaf-1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call_1|fc_1", name: "read", arguments: {} }] } },
+  ]);
+  const toolPrepared = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch: toolBranch });
   assert.equal(toolPrepared.kind, "unavailable");
   assert.equal(toolPrepared.code, "tool_effect_uncertain");
+  assert.equal(toolPrepared.terminal, undefined, "an uncertain tool effect must keep the checkpoint pending");
   assert.equal(harness.recovery.takeReplay({ profile: harness.profile, route: checkpoint.route }), undefined, "unsafe tool replay armed a replay plan");
 
-  const missing = await harness.recovery.prepareReplay({ checkpoint: { ...checkpoint, stepId: "step-missing", idempotencyKey: `pi-${"2".repeat(40)}` }, profile: harness.profile, branch });
+  const missingCheckpoint = { ...checkpoint, stepId: "step-missing", idempotencyKey: `pi-${"2".repeat(40)}` };
+  const missing = await harness.recovery.prepareReplay({ checkpoint: missingCheckpoint, profile: harness.profile, branch: branchFor(missingCheckpoint) });
   assert.equal(missing.kind, "not-found");
 
   const noReplayCheckpoint = { ...checkpoint, stepId: "step-noreplay", idempotencyKey: `pi-${"3".repeat(40)}` };
@@ -596,9 +627,10 @@ console.log("gateway recovery smoke: replay refuses confirmed tools, missing rep
     id: "req-noreplay-1", idempotencyKey: noReplayCheckpoint.idempotencyKey, credential: TOKEN_A,
     status: "failed", retry: 3, maxRetries: 3, resumeSupported: false, events: [],
   });
-  const noReplay = await harness.recovery.prepareReplay({ checkpoint: noReplayCheckpoint, profile: harness.profile, branch });
+  const noReplay = await harness.recovery.prepareReplay({ checkpoint: noReplayCheckpoint, profile: harness.profile, branch: branchFor(noReplayCheckpoint) });
   assert.equal(noReplay.kind, "unavailable");
   assert.equal(noReplay.code, "recovery_blocked");
+  assert.equal(noReplay.terminal, true, "a confirmed terminal job outcome must close the checkpoint");
 
   const foreignCheckpoint = { ...checkpoint, stepId: "step-foreign", idempotencyKey: `pi-${"4".repeat(40)}`, account: ACCOUNT_B, credentialRef: gatewayRecoveryCredentialRef(TOKEN_B) };
   const foreign = restorePendingRecovery({
@@ -610,6 +642,187 @@ console.log("gateway recovery smoke: replay refuses confirmed tools, missing rep
   assert.equal(foreign.reason, "identity");
   assert.equal(harness.simulator.recovery.calls().some((call) => call.path.includes("req-foreign")), false);
   console.log("  replay refusals ok");
+}
+
+
+console.log("gateway recovery smoke: durable per-step replay claim");
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-claim-test-"));
+  const key = gatewayRecoveryClaimKey({
+    origin: ORIGIN, account: ACCOUNT_A, sessionId: "s-claim", stepId: "step-claim",
+    logicalId: "req-claim", idempotencyKey: `pi-${"7".repeat(40)}`,
+  });
+  const base = {
+    directory: dir, key, stepId: "step-claim", logicalId: "req-claim",
+    idempotencyKey: `pi-${"7".repeat(40)}`, sessionId: "s-claim",
+  };
+  const first = acquireRecoveryClaim(base);
+  assert.equal(first.acquired, true);
+  const second = acquireRecoveryClaim({ ...base, ttlMs: 60_000 });
+  assert.equal(second.acquired, false);
+  assert.equal(second.reason, "held");
+  assert.equal(second.owner?.pid, process.pid);
+  releaseRecoveryClaim({ path: first.handle.path, key: first.handle.key, token: "not-the-owner" });
+  assert.equal(readRecoveryClaim(dir, key)?.state, "claimed", "a foreign owner released the claim");
+  const claimFile = path.join(dir, `${key}.claim`);
+  const deadOwner = { ...readRecoveryClaim(dir, key), owner: { pid: 999_999, host: os.hostname(), token: "dead" }, expiresAt: Date.now() + 60_000 };
+  fs.writeFileSync(claimFile, JSON.stringify(deadOwner));
+  const takeoverDead = acquireRecoveryClaim(base);
+  assert.equal(takeoverDead.acquired, true, "a dead owner claim blocked recovery");
+  assert.notEqual(takeoverDead.handle.token, first.handle.token);
+  const expired = { ...readRecoveryClaim(dir, key), owner: { pid: process.pid, host: os.hostname(), token: "expired-owner" }, expiresAt: Date.now() - 1 };
+  fs.writeFileSync(claimFile, JSON.stringify(expired));
+  const takeoverExpired = acquireRecoveryClaim({ ...base, ttlMs: 60_000 });
+  assert.equal(takeoverExpired.acquired, true, "an expired claim blocked recovery");
+  settleRecoveryClaim(takeoverExpired.handle, "completed");
+  assert.equal(readRecoveryClaim(dir, key)?.state, "settled");
+  const afterSettle = acquireRecoveryClaim({ ...base, ttlMs: 1, now: Date.now() + 10_000 });
+  assert.equal(afterSettle.acquired, false, "a settled claim was reclaimable");
+  assert.equal(afterSettle.reason, "held");
+  const otherKey = gatewayRecoveryClaimKey({
+    origin: ORIGIN, account: ACCOUNT_A, sessionId: "s-claim", stepId: "step-other",
+    logicalId: "req-other", idempotencyKey: `pi-${"8".repeat(40)}`,
+  });
+  const other = acquireRecoveryClaim({ ...base, key: otherKey, stepId: "step-other", logicalId: "req-other", idempotencyKey: `pi-${"8".repeat(40)}` });
+  assert.equal(other.acquired, true);
+  assert.equal(acquireRecoveryClaim({ ...base, key: "../escape" }).acquired, false);
+  console.log("  durable replay claim ok");
+}
+
+console.log("gateway recovery smoke: replay fails closed when the claim is held or settled");
+{
+  const harness = createHarness();
+  const all = responseFrames({ id: "resp_claimed", text: "nao repetir" });
+  const checkpoint = {
+    version: 1, stepId: "step-claimed", idempotencyKey: `pi-${"9".repeat(40)}`,
+    route: { provider: "openai", operation: "responses", routeId: "route-resp-a", model: "gpt-6.3-astra" },
+    origin: ORIGIN, account: ACCOUNT_A, credentialRef: gatewayRecoveryCredentialRef(TOKEN_A),
+    sessionId: harness.state.sessionId, branchLeafId: "leaf-1", state: "pending", updatedAt: 1,
+  };
+  harness.simulator.recovery.put({
+    id: "req-claimed-1", idempotencyKey: checkpoint.idempotencyKey, credential: TOKEN_A,
+    status: "succeeded", resumeSupported: true, events: recoveryEvents(all),
+  });
+  const branch = [
+    { id: "leaf-1", type: "message", message: { role: "user", content: "oi" } },
+    { id: "cp-claimed", parentId: "leaf-1", type: "custom", customType: "gateway-recovery", data: checkpoint },
+  ];
+  const key = gatewayRecoveryClaimKey({
+    origin: ORIGIN, account: ACCOUNT_A, sessionId: harness.state.sessionId, stepId: checkpoint.stepId,
+    logicalId: "req-claimed-1", idempotencyKey: checkpoint.idempotencyKey,
+  });
+  const external = acquireRecoveryClaim({
+    directory: harness.claimDir, key, stepId: checkpoint.stepId, logicalId: "req-claimed-1",
+    idempotencyKey: checkpoint.idempotencyKey, sessionId: harness.state.sessionId,
+  });
+  assert.equal(external.acquired, true);
+  const blocked = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  assert.equal(blocked.kind, "unavailable");
+  assert.equal(blocked.code, "replay_claimed");
+  assert.equal(blocked.terminal, undefined, "a held claim must keep the checkpoint pending");
+  assert.match(blocked.detail, /no tool will run again/);
+  assert.equal(harness.recovery.takeReplay({ profile: harness.profile, route: checkpoint.route }), undefined, "a held claim armed a replay plan");
+  assert.equal(harness.entries.length, 0, "a blocked replay appended a terminal checkpoint");
+  releaseRecoveryClaim(external.handle);
+  const armed = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  assert.equal(armed.kind, "replay");
+  harness.recovery.discardPreparedReplay();
+  assert.equal(readRecoveryClaim(harness.claimDir, key), undefined, "a discarded replay kept the claim");
+  const done = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  assert.equal(done.kind, "replay");
+  harness.recovery.restorePending(checkpoint);
+  const result = await harness.run(systemContext([user("continuation")]));
+  assertEventInvariants(result.events, "done");
+  harness.recovery.completeStep(result.ledger.stepId);
+  assert.equal(readRecoveryClaim(harness.claimDir, key)?.state, "settled");
+  const stale = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  assert.equal(stale.kind, "unavailable");
+  assert.equal(stale.code, "replay_claimed", "a stale process reclaimed a settled step");
+  console.log("  replay claim fail-closed ok");
+}
+
+console.log("gateway recovery smoke: cancel_pending checkpoint persists and resolves on confirmed terminal");
+{
+  const harness = createHarness({ timing: { waitTimeoutMs: 60 } });
+  const checkpoint = {
+    version: 1, stepId: "step-cancel", idempotencyKey: `pi-${"c".repeat(40)}`,
+    route: { provider: "openai", operation: "responses", routeId: "route-resp-a", model: "gpt-6.3-astra" },
+    origin: ORIGIN, account: ACCOUNT_A, credentialRef: gatewayRecoveryCredentialRef(TOKEN_A),
+    sessionId: harness.state.sessionId, branchLeafId: "leaf-1", state: "cancel_pending", updatedAt: 1,
+  };
+  const branch = [
+    { id: "leaf-1", type: "message", message: { role: "user", content: "oi" } },
+    { id: "cp-cancel", parentId: "leaf-1", type: "custom", customType: "gateway-recovery", data: checkpoint },
+  ];
+  const restored = restorePendingRecovery({ branch, profile: harness.profile, sessionId: harness.state.sessionId });
+  assert.equal(restored.checkpoint?.stepId, "step-cancel");
+  assert.equal(restored.checkpoint?.state, "cancel_pending");
+  harness.simulator.recovery.put({
+    id: "req-cancel-9", idempotencyKey: checkpoint.idempotencyKey, credential: TOKEN_A,
+    status: "cancel_pending", resumeSupported: true, events: [],
+  });
+  const pending = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  assert.equal(pending.kind, "cancel-pending");
+  assert.equal(pending.requestId, "req-cancel-9");
+  harness.simulator.recovery.patch("req-cancel-9", { status: "cancelled" });
+  const resolved = await harness.recovery.prepareReplay({ checkpoint, profile: harness.profile, branch });
+  assert.equal(resolved.kind, "unavailable");
+  assert.equal(resolved.terminal, true, "a confirmed cancellation must close the checkpoint");
+  assert.equal(resolved.terminalState, "aborted");
+  console.log("  cancel_pending checkpoint persistence ok");
+}
+
+console.log("gateway recovery smoke: ambiguous failures preserve the checkpoint and confirmed failures close it");
+{
+  let metadataDown = true;
+  const harness = createHarness({
+    recoveryFetch: (base) => async (input, init) => (metadataDown && String(input).includes("/v1/requests/"))
+      ? Response.json({ error: { code: "upstream_error", message: "temporary metadata outage", retryable: true } }, { status: 503 })
+      : base(input, init),
+  });
+  const all = responseFrames({ id: "resp_ambig", text: "Depois recuperado" });
+  const texts = frameTexts(all);
+  harness.simulator.setInference((call) => {
+    harness.simulator.recovery.put({
+      id: "req-ambig-1", idempotencyKey: call.idempotencyKey, credential: TOKEN_A,
+      status: "uncertain", retry: 0, maxRetries: 3, resumeSupported: true, events: recoveryEvents(all),
+    });
+    return sseResponse(texts[0], { "x-request-id": "req-ambig-1" });
+  });
+  const failed = await harness.run(systemContext([user("ambiguous")]));
+  assertEventInvariants(failed.events, "error");
+  assert.match(failed.last.error.errorMessage, /recovery_blocked/);
+  assert.match(failed.last.error.errorMessage, /could not be read/);
+  assert.match(failed.last.error.errorMessage, /Request ID: req-ambig-1/);
+  assertNonRetryableMessage(failed.last.error.errorMessage, "ambiguous metadata failure");
+  assert.equal(harness.entries.at(-1).state, "pending", "an ambiguous failure closed the checkpoint");
+  metadataDown = false;
+  const checkpoint = harness.entries.find((entry) => entry.logicalId === "req-ambig-1");
+  assert.ok(checkpoint);
+  const branch = [
+    { id: "leaf-1", type: "message", message: { role: "user", content: "ambiguous" } },
+    { id: "cp-ambig", parentId: "leaf-1", type: "custom", customType: "gateway-recovery", data: checkpoint },
+  ];
+  const restored = restorePendingRecovery({ branch, profile: harness.profile, sessionId: harness.state.sessionId });
+  assert.equal(restored.checkpoint?.stepId, checkpoint.stepId);
+  harness.recovery.restorePending(checkpoint);
+  const prepared = await harness.recovery.prepareReplay({ checkpoint: restored.checkpoint, profile: harness.profile, branch });
+  assert.equal(prepared.kind, "replay", "reopen did not find the preserved checkpoint");
+  const recovered = await harness.run(systemContext([user("continuation")]));
+  assertEventInvariants(recovered.events, "done");
+  const text = recovered.last.message.content.filter((block) => block.type === "text").map((block) => block.text).join("");
+  assert.equal(text, "Depois recuperado");
+  harness.recovery.completeStep(recovered.ledger.stepId);
+  assert.equal(harness.entries.at(-1).state, "completed");
+
+  const confirmedHarness = createHarness();
+  confirmedHarness.simulator.setInference(() => Response.json({ error: { code: "budget_exhausted", message: "Sem saldo.", binding_rule: "connection.week", retryable: false } }, { status: 429, headers: { "x-request-id": "gw-budget-unit" } }));
+  const denied = await confirmedHarness.run(systemContext([user("budget")]));
+  assert.equal(denied.last.type, "error");
+  assert.equal(denied.last.error.stopReason, "error");
+  assert.match(denied.last.error.errorMessage, /budget_exhausted/);
+  assert.equal(confirmedHarness.entries.at(-1).state, "failed", "a confirmed pre-stream rejection did not close the checkpoint");
+  console.log("  checkpoint preservation on ambiguous failures ok");
 }
 
 console.log("gateway recovery smoke: PASS");

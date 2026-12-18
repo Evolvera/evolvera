@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanEnvironment, establishIsolation, networkGuardEnvironment, sandboxRoot } from "./lib/isolated-test.mjs";
@@ -20,6 +21,12 @@ const { GATEWAY_RETRYABLE_TEXT_PATTERNS } = await jiti.import(path.join(repoRoot
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
 const { gatewayRecoveryCredentialRef } = await jiti.import(path.join(repoRoot, "extensions/gateway/recovery.ts"));
+const {
+  acquireRecoveryClaim,
+  gatewayRecoveryClaimKey,
+  readRecoveryClaim,
+  releaseRecoveryClaim,
+} = await jiti.import(path.join(repoRoot, "extensions/gateway/recovery-claim.ts"));
 
 const TOKEN_A = "synthetic-inference-device-token-a";
 const TOKEN_A2 = "synthetic-inference-device-token-a2";
@@ -81,6 +88,7 @@ function seedVaults(sessionIds) {
 const SESSIONS = [
   "rec-reopen-tool", "rec-reopen-noid", "rec-retry", "rec-noreplay", "rec-branch", "rec-person", "rec-credential",
   "rec-abort", "rec-concurrent", "rec-close", "rec-tui",
+  "rec-tool-race", "rec-claim-held", "rec-claim-stale", "rec-cancel-reopen", "rec-cancel-concurrent", "rec-ambiguous",
 ];
 for (const session of SESSIONS) seedSyntheticSession(sandbox, session, "Seed conversation message.");
 seedVaults(SESSIONS);
@@ -289,14 +297,64 @@ function textEntries({ id, text, usage = { input_tokens: 10, output_tokens: 5, t
 }
 function recoveryEventsFrom(entries, responseId) {
   const texts = sequenced(entries);
-  return entries.map(([sequence, data], index) => ({
-    sequence,
-    eventId: `${responseId}:${sequence}`,
-    eventType: data.type,
-    cursor: String(sequence),
-    confirmed: true,
-    frame: texts[index],
-  }));
+  return entries.map(([sequence, data], index) => {
+    const item = data?.item;
+    const toolCallIds = item && item.type === "function_call" && typeof item.call_id === "string" ? [item.call_id] : [];
+    return {
+      sequence,
+      eventId: `${responseId}:${sequence}`,
+      eventType: data.type,
+      cursor: String(sequence),
+      toolCallIds,
+      confirmed: true,
+      frame: texts[index],
+    };
+  });
+}
+function toolCallEntries({ id, callId = "call_race_1", itemId = "fc_race_1", path: pathArg = "notes.txt" }) {
+  return [
+    [1, { type: "response.created", response: { id } }],
+    [2, { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: itemId, call_id: callId, name: "read", arguments: "" } }],
+    [3, { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: itemId, call_id: callId, name: "read", arguments: JSON.stringify({ path: pathArg }) } }],
+    [4, { type: "response.completed", response: { id, status: "completed", output: [], usage: { input_tokens: 6, output_tokens: 3, total_tokens: 9 } } }],
+  ];
+}
+const claimsDir = path.join(agentDir, "gateway-recovery-claims");
+function latestPendingCheckpoint(sessionId) {
+  const latest = new Map();
+  for (const entry of recoveryEntries(sessionId)) {
+    latest.delete(entry.stepId);
+    latest.set(entry.stepId, entry);
+  }
+  const pending = [...latest.values()].filter((entry) => entry.state === "pending" || entry.state === "cancel_pending");
+  return pending.at(-1);
+}
+function claimKeyFor(checkpoint, sessionId) {
+  return gatewayRecoveryClaimKey({
+    origin,
+    account: checkpoint.account,
+    sessionId,
+    stepId: checkpoint.stepId,
+    logicalId: checkpoint.logicalId,
+    idempotencyKey: checkpoint.idempotencyKey,
+  });
+}
+function writeClaimRecord(key, { pid, host = os.hostname(), token, expiresAt, state = "claimed", checkpoint, sessionId }) {
+  fs.mkdirSync(claimsDir, { recursive: true, mode: 0o700 });
+  const record = {
+    version: 1,
+    key,
+    stepId: checkpoint.stepId,
+    ...(checkpoint.logicalId ? { logicalId: checkpoint.logicalId } : {}),
+    idempotencyKey: checkpoint.idempotencyKey,
+    sessionId,
+    owner: { pid, host, token },
+    state,
+    createdAt: Date.now(),
+    expiresAt,
+  };
+  fs.writeFileSync(path.join(claimsDir, `${key}.claim`), JSON.stringify(record), { mode: 0o600 });
+  return record;
 }
 function sseResponse(text, headers = {}) {
   return new Response(text, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", ...headers } });
@@ -758,7 +816,7 @@ console.log("gateway recovery real PI: abort while waiting requests job cancella
     });
     return sseResponse(entryTexts[0], { "x-request-id": "req-abort-pi" });
   });
-  const rpc = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "8000" }), label: "recovery-abort" });
+  const rpc = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "700" }), label: "recovery-abort" });
   try {
     await rpc.refreshCatalog();
     await rpc.setModel(ID_RESP_A);
@@ -788,7 +846,7 @@ console.log("gateway recovery real PI: abort while waiting requests job cancella
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(simulator.inferenceRequests().slice(postMark).length, 1, "abort retried after settling");
     await rpc.close();
-    assert.equal(recoveryEntries(sessionId).at(-1).state, "aborted", "aborted checkpoint remained pending");
+    assert.equal(recoveryEntries(sessionId).at(-1).state, "cancel_pending", "pending cancellation was not persisted as cancel_pending");
     console.log("  abort while waiting ok");
   } catch (error) {
     await rpc.close().catch(() => undefined);
@@ -969,6 +1027,423 @@ console.log("gateway recovery real PI: TUI reopens the interrupted session and r
   assert.equal(tui.transcript.includes("Resposta retomada na TUI"), true, "TUI did not render the recovered answer");
   assert.equal(simulator.inferenceRequests().slice(postMark).length, 1, "TUI reopen issued a new generation POST");
   console.log("  TUI reopen rendered the recovered answer");
+}
+
+async function primeRpc(rpc) {
+  await rpc.refreshCatalog();
+  await rpc.setModel(ID_RESP_A);
+}
+
+console.log("gateway recovery real PI: two processes reopening the same step run the tool at most once");
+{
+  const sessionId = "rec-tool-race";
+  const postMark = simulator.inferenceRequests().length;
+  const entries = toolCallEntries({ id: "resp_race_tool", callId: "call_race_1", itemId: "fc_race_1" });
+  const entryTexts = sequenced(entries);
+  let postSeen;
+  const postSeenPromise = new Promise((resolve) => { postSeen = resolve; });
+  simulator.setInference((call) => {
+    const input = Array.isArray(call.body?.input) ? call.body.input : [];
+    const hasToolOutput = input.some((item) => item?.type === "function_call_output");
+    if (hasToolOutput) {
+      return sseResponse(sequenced(textEntries({ id: "resp_race_done", text: "Ferramenta executada uma vez" })).join(""), { "x-request-id": "req-race-step2" });
+    }
+    simulator.recovery.put({
+      id: "req-tool-race",
+      idempotencyKey: call.idempotencyKey,
+      credential: TOKEN_A,
+      status: "uncertain",
+      retry: 0,
+      maxRetries: 3,
+      resumeSupported: true,
+      events: recoveryEventsFrom(entries, "resp_race_tool"),
+    });
+    const hanging = hangingStream(entryTexts[0], { "x-request-id": "req-tool-race" });
+    postSeen();
+    return hanging.response;
+  });
+  const p1 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-race-p1" });
+  await primeRpc(p1);
+  const promptResponse = await p1.request({ type: "prompt", message: "leia notes.txt sob concorrencia" });
+  assert.equal(promptResponse.success, true, "prompt was rejected");
+  await postSeenPromise;
+  await waitUntil(() => recoveryEntries(sessionId).some((entry) => entry.state === "pending" && entry.logicalId === "req-tool-race"), 5_000, "pending checkpoint for the race");
+  await p1.killNow();
+  const p2 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-race-p2" });
+  const p3 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-race-p3" });
+  try {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const answered = [p2, p3].filter((rpc) => rpc.assistantEnds().some((message) => messageText(message) === "Ferramenta executada uma vez")).length;
+      const toolStarts = [p2, p3].reduce((sum, rpc) => sum + rpc.records.filter((record) => record.type === "tool_execution_start" && record.toolName === "read").length, 0);
+      if ((answered >= 1 && toolStarts >= 1) || Date.now() > deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const toolStarts = [p2, p3].reduce((sum, rpc) => sum + rpc.records.filter((record) => record.type === "tool_execution_start" && record.toolName === "read").length, 0);
+    const toolFinishes = [p2, p3].reduce((sum, rpc) => sum + rpc.records.filter((record) => record.type === "tool_execution_end" && record.toolName === "read").length, 0);
+    assert.equal(toolStarts, 1, `the replayed tool started ${toolStarts} times across concurrent PI processes`);
+    assert.equal(toolFinishes, 1, `the replayed tool finished ${toolFinishes} times across concurrent PI processes`);
+    const winners = [p2, p3].filter((rpc) => rpc.assistantEnds().some((message) => messageText(message) === "Ferramenta executada uma vez"));
+    assert.equal(winners.length, 1, "more than one process delivered the recovered answer");
+    const loser = winners[0] === p2 ? p3 : p2;
+    assert.equal(loser.records.filter((record) => record.type === "tool_execution_start").length, 0, "the losing process executed a tool");
+    assert.equal(loser.assistantEnds().length, 0, "the losing process produced an assistant message");
+    await p2.close();
+    await p3.close();
+    assert.equal(messageEntries(sessionId).filter((message) => message.role === "toolResult").length, 1, "the session persisted more than one tool result");
+    assert.equal(simulator.inferenceRequests().slice(postMark).length, 2, "expected the original hanging POST plus one continuation POST");
+    console.log("  concurrent reopen executed the tool once");
+  } catch (error) {
+    await p2.close().catch(() => undefined);
+    await p3.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway recovery real PI: a held replay claim fails closed without executing the tool");
+{
+  const sessionId = "rec-claim-held";
+  const postMark = simulator.inferenceRequests().length;
+  const entries = toolCallEntries({ id: "resp_held_tool", callId: "call_held_1", itemId: "fc_held_1" });
+  const entryTexts = sequenced(entries);
+  let postSeen;
+  const postSeenPromise = new Promise((resolve) => { postSeen = resolve; });
+  simulator.setInference((call) => {
+    const input = Array.isArray(call.body?.input) ? call.body.input : [];
+    const hasToolOutput = input.some((item) => item?.type === "function_call_output");
+    if (hasToolOutput) {
+      return sseResponse(sequenced(textEntries({ id: "resp_held_done", text: "Texto apos reivindicacao liberada" })).join(""), { "x-request-id": "req-held-step2" });
+    }
+    simulator.recovery.put({
+      id: "req-claim-held",
+      idempotencyKey: call.idempotencyKey,
+      credential: TOKEN_A,
+      status: "uncertain",
+      retry: 0,
+      maxRetries: 3,
+      resumeSupported: true,
+      events: recoveryEventsFrom(entries, "resp_held_tool"),
+    });
+    const hanging = hangingStream(entryTexts[0], { "x-request-id": "req-claim-held" });
+    postSeen();
+    return hanging.response;
+  });
+  const p1 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-held-p1" });
+  await primeRpc(p1);
+  const promptResponse = await p1.request({ type: "prompt", message: "reivindicacao ocupada" });
+  assert.equal(promptResponse.success, true, "prompt was rejected");
+  await postSeenPromise;
+  await waitUntil(() => {
+    const checkpoint = latestPendingCheckpoint(sessionId);
+    return checkpoint && checkpoint.logicalId === "req-claim-held";
+  }, 5_000, "pending checkpoint for the held claim");
+  await p1.killNow();
+  const checkpoint = latestPendingCheckpoint(sessionId);
+  const key = claimKeyFor(checkpoint, sessionId);
+  const external = acquireRecoveryClaim({
+    directory: claimsDir,
+    key,
+    stepId: checkpoint.stepId,
+    logicalId: checkpoint.logicalId,
+    idempotencyKey: checkpoint.idempotencyKey,
+    sessionId,
+  });
+  assert.equal(external.acquired, true, "the test could not hold the replay claim");
+  const p2 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-held-p2" });
+  try {
+    await p2.waitFor((record) => record.type === "extension_ui_request" && record.method === "notify" && /could not be guaranteed|already claimed the replay/i.test(record.message ?? ""), {
+      timeoutMs: 25_000, label: "fail-closed replay notice",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.equal(p2.records.filter((record) => record.type === "tool_execution_start").length, 0, "a held claim still executed a tool");
+    assert.equal(p2.assistantEnds().length, 0, "a held claim still produced an assistant message");
+    assert.equal(simulator.inferenceRequests().slice(postMark).length, 1, "a held claim still issued a generation");
+    const notice = p2.notifications().find((message) => /could not be guaranteed|already claimed the replay/i.test(message));
+    assert.match(notice, /Idempotency-Key: pi-/);
+    assert.match(notice, /Request ID: req-claim-held/);
+    const stillPending = latestPendingCheckpoint(sessionId);
+    assert.equal(stillPending?.stepId, checkpoint.stepId, "a held replay claim closed the checkpoint");
+    assert.equal(stillPending?.state, "pending");
+    await p2.close();
+    releaseRecoveryClaim(external.handle);
+    const p3 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-held-p3" });
+    try {
+      await p3.waitFor((record) => record.type === "message_end" && record.message?.role === "assistant" && record.message?.stopReason === "stop", {
+        timeoutMs: 30_000, label: "recovered after the claim was released",
+      });
+      await p3.waitFor((record) => record.type === "agent_settled", { timeoutMs: 30_000, label: "settle after the claim was released" });
+      assert.equal(p3.records.filter((record) => record.type === "tool_execution_end" && record.toolName === "read").length, 1);
+      await p3.close();
+      assert.equal(latestPendingCheckpoint(sessionId), undefined, "the released claim did not complete the checkpoint");
+      assert.equal(recoveryEntries(sessionId).at(-1).state, "completed");
+      console.log("  held claim failed closed and a released claim recovered");
+    } catch (error) {
+      await p3.close().catch(() => undefined);
+      throw error;
+    }
+  } catch (error) {
+    await p2.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway recovery real PI: a dead owner expired replay claim is taken over safely");
+{
+  const sessionId = "rec-claim-stale";
+  const entries = toolCallEntries({ id: "resp_stale_tool", callId: "call_stale_1", itemId: "fc_stale_1" });
+  const entryTexts = sequenced(entries);
+  let postSeen;
+  const postSeenPromise = new Promise((resolve) => { postSeen = resolve; });
+  simulator.setInference((call) => {
+    const input = Array.isArray(call.body?.input) ? call.body.input : [];
+    const hasToolOutput = input.some((item) => item?.type === "function_call_output");
+    if (hasToolOutput) {
+      return sseResponse(sequenced(textEntries({ id: "resp_stale_done", text: "Executou depois da reivindicacao expirada" })).join(""), { "x-request-id": "req-stale-step2" });
+    }
+    simulator.recovery.put({
+      id: "req-claim-stale",
+      idempotencyKey: call.idempotencyKey,
+      credential: TOKEN_A,
+      status: "uncertain",
+      retry: 0,
+      maxRetries: 3,
+      resumeSupported: true,
+      events: recoveryEventsFrom(entries, "resp_stale_tool"),
+    });
+    const hanging = hangingStream(entryTexts[0], { "x-request-id": "req-claim-stale" });
+    postSeen();
+    return hanging.response;
+  });
+  const p1 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-stale-p1" });
+  await primeRpc(p1);
+  const promptResponse = await p1.request({ type: "prompt", message: "reivindicacao expirada" });
+  assert.equal(promptResponse.success, true, "prompt was rejected");
+  await postSeenPromise;
+  await waitUntil(() => {
+    const checkpoint = latestPendingCheckpoint(sessionId);
+    return checkpoint && checkpoint.logicalId === "req-claim-stale";
+  }, 5_000, "pending checkpoint for the stale claim");
+  await p1.killNow();
+  const checkpoint = latestPendingCheckpoint(sessionId);
+  const key = claimKeyFor(checkpoint, sessionId);
+  writeClaimRecord(key, {
+    pid: 999_999,
+    token: "dead-owner",
+    expiresAt: Date.now() - 1_000,
+    checkpoint,
+    sessionId,
+  });
+  const p2 = createRpcSession({ sessionId, env: piEnv(), flags: readToolFlags, label: "recovery-stale-p2" });
+  try {
+    const recovered = await p2.waitFor((record) => record.type === "message_end" && record.message?.role === "assistant" && record.message?.stopReason === "stop", {
+      timeoutMs: 30_000, label: "recovered after stale claim takeover",
+    });
+    await p2.waitFor((record) => record.type === "agent_settled", { timeoutMs: 30_000, label: "settle after stale claim takeover" });
+    assert.equal(messageText(recovered.record.message), "Executou depois da reivindicacao expirada");
+    assert.equal(p2.records.filter((record) => record.type === "tool_execution_end" && record.toolName === "read").length, 1);
+    await p2.close();
+    assert.equal(latestPendingCheckpoint(sessionId), undefined, "the taken-over claim did not complete the checkpoint");
+    assert.equal(recoveryEntries(sessionId).at(-1).state, "completed");
+    assert.equal(readRecoveryClaim(claimsDir, key)?.state, "settled", "the taken-over claim was not settled");
+    console.log("  stale claim takeover ok");
+  } catch (error) {
+    await p2.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway recovery real PI: pending cancellation persists through reopen and resolves to a confirmed terminal state");
+{
+  const sessionId = "rec-cancel-reopen";
+  const postMark = simulator.inferenceRequests().length;
+  const entries = textEntries({ id: "resp_cancel_reopen", text: "nao" });
+  const entryTexts = sequenced(entries);
+  let postSeen;
+  const postSeenPromise = new Promise((resolve) => { postSeen = resolve; });
+  simulator.setInference((call) => {
+    simulator.recovery.put({
+      id: "req-cancel-reopen",
+      idempotencyKey: call.idempotencyKey,
+      credential: TOKEN_A,
+      status: "running",
+      resumeSupported: true,
+      cancelMode: "pending",
+      events: [],
+    });
+    const hanging = hangingStream(entryTexts[0], { "x-request-id": "req-cancel-reopen" });
+    postSeen();
+    return hanging.response;
+  });
+  const p1 = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "300" }), label: "recovery-cancel-p1" });
+  await primeRpc(p1);
+  const promptResponse = await p1.request({ type: "prompt", message: "cancelar pendente" });
+  assert.equal(promptResponse.success, true, "prompt was rejected");
+  await postSeenPromise;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await p1.request({ type: "abort" }, 20_000);
+  await p1.waitFor((record) => record.type === "agent_settled", { timeoutMs: 20_000, label: "abort settle" });
+  await waitUntil(() => p1.notifications().some((message) => /cancellation pending/i.test(message)), 5_000, "pending cancellation notice");
+  await p1.close();
+  assert.equal(recoveryEntries(sessionId).at(-1).state, "cancel_pending", "pending cancellation was not persisted");
+  const p2 = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "300" }), label: "recovery-cancel-p2" });
+  try {
+    await p2.waitFor((record) => record.type === "extension_ui_request" && record.method === "notify" && /cancellation is pending/i.test(record.message ?? ""), {
+      timeoutMs: 25_000, label: "reopen pending cancellation notice",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(p2.assistantEnds().length, 0, "a pending cancellation produced an assistant message on reopen");
+    assert.equal(recoveryEntries(sessionId).at(-1).state, "cancel_pending", "reopen closed a pending cancellation");
+    await p2.close();
+    simulator.recovery.patch("req-cancel-reopen", { status: "cancelled" });
+    const p3 = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "300" }), label: "recovery-cancel-p3" });
+    try {
+      await p3.waitFor((record) => record.type === "extension_ui_request" && record.method === "notify" && /terminal status cancelled/i.test(record.message ?? ""), {
+        timeoutMs: 25_000, label: "confirmed cancellation notice",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(p3.assistantEnds().length, 0);
+      assert.equal(recoveryEntries(sessionId).at(-1).state, "aborted", "confirmed cancellation did not close the checkpoint");
+      assert.equal(simulator.inferenceRequests().slice(postMark).length, 1, "cancel reopen issued a generation");
+      await p3.close();
+      console.log("  pending cancellation persisted and resolved to aborted");
+    } catch (error) {
+      await p3.close().catch(() => undefined);
+      throw error;
+    }
+  } catch (error) {
+    await p2.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway recovery real PI: a pending cancellation that completes concurrently resolves to the completed outcome");
+{
+  const sessionId = "rec-cancel-concurrent";
+  const entries = textEntries({ id: "resp_cancel_conc", text: "Concluiu durante o cancelamento" });
+  const entryTexts = sequenced(entries);
+  let postSeen;
+  const postSeenPromise = new Promise((resolve) => { postSeen = resolve; });
+  simulator.setInference((call) => {
+    simulator.recovery.put({
+      id: "req-cancel-conc",
+      idempotencyKey: call.idempotencyKey,
+      credential: TOKEN_A,
+      status: "running",
+      resumeSupported: true,
+      cancelMode: "pending",
+      events: [],
+    });
+    const hanging = hangingStream(entryTexts[0], { "x-request-id": "req-cancel-conc" });
+    postSeen();
+    return hanging.response;
+  });
+  const p1 = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "300" }), label: "recovery-cancel-conc-p1" });
+  await primeRpc(p1);
+  const promptResponse = await p1.request({ type: "prompt", message: "cancelar com conclusao concorrente" });
+  assert.equal(promptResponse.success, true, "prompt was rejected");
+  await postSeenPromise;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await p1.request({ type: "abort" }, 20_000);
+  await p1.waitFor((record) => record.type === "agent_settled", { timeoutMs: 20_000, label: "abort settle" });
+  await waitUntil(() => p1.notifications().some((message) => /cancellation pending/i.test(message)), 5_000, "pending cancellation notice");
+  await p1.close();
+  assert.equal(recoveryEntries(sessionId).at(-1).state, "cancel_pending");
+  simulator.recovery.patch("req-cancel-conc", { status: "succeeded", events: recoveryEventsFrom(entries, "resp_cancel_conc") });
+  const reopenMark = simulator.inferenceRequests().length;
+  const p2 = createRpcSession({ sessionId, env: piEnv({ PI_GATEWAY_TEST_RECOVERY_WAIT_MS: "300" }), label: "recovery-cancel-conc-p2" });
+  try {
+    const recovered = await p2.waitFor((record) => record.type === "message_end" && record.message?.role === "assistant" && record.message?.stopReason === "stop", {
+      timeoutMs: 30_000, label: "recovered concurrent completion",
+    });
+    await p2.waitFor((record) => record.type === "agent_settled", { timeoutMs: 30_000, label: "settle concurrent completion" });
+    assert.equal(messageText(recovered.record.message), "Concluiu durante o cancelamento");
+    await p2.close();
+    assert.equal(recoveryEntries(sessionId).at(-1).state, "completed", "concurrent completion did not close the checkpoint");
+    assert.equal(simulator.inferenceRequests().slice(reopenMark).length, 0, "the concurrent-completion reopen issued a generation");
+    console.log("  pending cancellation resolved via concurrent completion");
+  } catch (error) {
+    await p2.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway recovery real PI: unavailable recovery metadata preserves the checkpoint for reopen");
+{
+  const sessionId = "rec-ambiguous";
+  const postMark = simulator.inferenceRequests().length;
+  const entries = textEntries({ id: "resp_ambiguous", text: "Recuperado depois da falha de metadados" });
+  const entryTexts = sequenced(entries);
+  simulator.setInference((call) => {
+    simulator.recovery.put({
+      id: "req-ambiguous",
+      idempotencyKey: call.idempotencyKey,
+      credential: TOKEN_A,
+      status: "uncertain",
+      retry: 0,
+      maxRetries: 3,
+      resumeSupported: true,
+      events: recoveryEventsFrom(entries, "resp_ambiguous"),
+    });
+    return sseResponse(entryTexts[0], { "x-request-id": "req-ambiguous" });
+  });
+  const rpc = createRpcSession({ sessionId, env: piEnv(), label: "recovery-ambig-p1" });
+  try {
+    await primeRpc(rpc);
+    originServer.setIntercept((record) => record.url.startsWith("/v1/requests/")
+      ? { status: 503, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: { code: "upstream_error", message: "temporary metadata outage", retryable: true } }) }
+      : undefined);
+    const { start } = await rpc.promptAndSettle("metadados indisponiveis");
+    originServer.clearIntercept();
+    const ends = rpc.assistantEnds(start);
+    assert.equal(ends.length, 1, "expected one terminal assistant message");
+    const message = ends[0];
+    assert.equal(message.stopReason, "error");
+    assert.deepEqual(message.content, []);
+    assertNonRetryableGatewayMessage(message, "metadata unavailable");
+    assert.match(message.errorMessage, /recovery_blocked/);
+    assert.match(message.errorMessage, /could not be read/);
+    assert.match(message.errorMessage, /Request ID: req-ambiguous/);
+    assert.match(message.errorMessage, /Idempotency-Key: pi-/);
+    assert.equal(recoveryEntries(sessionId).at(-1).state, "pending", "an ambiguous failure closed the checkpoint");
+    await rpc.close();
+    const p2 = createRpcSession({ sessionId, env: piEnv(), label: "recovery-ambig-p2" });
+    try {
+      const recovered = await p2.waitFor((record) => record.type === "message_end" && record.message?.role === "assistant", { timeoutMs: 30_000, label: "recovered after metadata outage" });
+      await p2.waitFor((record) => record.type === "agent_settled", { timeoutMs: 30_000, label: "settle after metadata outage" });
+      assert.equal(messageText(recovered.record.message), "Recuperado depois da falha de metadados");
+      await p2.close();
+      assert.equal(simulator.inferenceRequests().slice(postMark).length, 1, "reopen issued another generation after the outage");
+      assert.equal(recoveryEntries(sessionId).at(-1).state, "completed");
+      console.log("  ambiguous metadata outage preserved the checkpoint");
+    } catch (error) {
+      await p2.close().catch(() => undefined);
+      throw error;
+    }
+    simulator.setInference(() => Response.json({ error: { code: "budget_exhausted", message: "Sem saldo.", binding_rule: "connection.week", retryable: false, request_id: "gw-budget-pi" } }, {
+      status: 429, headers: { "x-request-id": "gw-budget-pi" },
+    }));
+    const p3 = createRpcSession({ sessionId, env: piEnv(), label: "recovery-ambig-p3" });
+    try {
+      await primeRpc(p3);
+      const { start: budgetStart } = await p3.promptAndSettle("orcamento confirmado");
+      const budgetEnds = p3.assistantEnds(budgetStart);
+      assert.equal(budgetEnds.length, 1);
+      assert.equal(budgetEnds[0].stopReason, "error");
+      assert.match(budgetEnds[0].errorMessage, /budget_exhausted/);
+      await p3.close();
+      assert.equal(recoveryEntries(sessionId).at(-1).state, "failed", "a confirmed pre-stream rejection did not close the checkpoint");
+      assert.equal(recoveryEntries(sessionId).at(-1).logicalId, "gw-budget-pi");
+      console.log("  confirmed pre-stream failure closed the checkpoint");
+    } catch (error) {
+      await p3.close().catch(() => undefined);
+      throw error;
+    }
+  } catch (error) {
+    originServer.clearIntercept();
+    await rpc.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 assertGatewaySettingsUnchanged(sandbox, settingsSnapshot);
