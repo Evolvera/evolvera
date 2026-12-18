@@ -14,7 +14,13 @@ const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extens
 const { createGatewayProvider } = await jiti.import(path.join(repoRoot, "extensions/gateway/provider.ts"));
 const { GatewayCatalogStore, projectGatewayCatalog } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
 const { createGatewayInferenceLedger, computeGatewayIdempotencyKey } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference.ts"));
-const { monitorGatewayStream, createStreamTrace } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
+const {
+  monitorGatewayStream, createStreamTrace, GATEWAY_RETRYABLE_TEXT_PATTERNS,
+  sanitizeGatewayErrorText, finalizeGatewayErrorMessage,
+  describeGatewayHttpError, describeGatewayLocalDenial, describeGatewayStreamFailure,
+  describeGatewayCancellation, describeGatewayUnexpectedFailure,
+} = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
+const { GatewayError } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
 
 const ORIGIN = "https://gateway.synthetic.invalid";
 const TOKEN_A = "synthetic-inference-token-a";
@@ -129,6 +135,17 @@ function createHarness(options = {}) {
     return { events, last, result, requests: simulator.inferenceRequests(), ledger: ledger.latest() };
   };
   return { profile, simulator, store, ledger, host, provider, model, run, state, callbacks };
+}
+
+
+function assertNonRetryableMessage(errorMessage, label) {
+  assert.equal(typeof errorMessage, "string", `${label}: missing error message`);
+  for (const pattern of GATEWAY_RETRYABLE_TEXT_PATTERNS) {
+    assert.equal(pattern.test(errorMessage), false, `${label}: message still contains retryable pattern ${pattern}: ${errorMessage}`);
+  }
+  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage }), false, `${label}: PI classifier accepted retry: ${errorMessage}`);
+  assert.equal(/billing/i.test(errorMessage), true, `${label}: missing non-retryable billing marker: ${errorMessage}`);
+  assert.equal(/no automatic retry/i.test(errorMessage), true, `${label}: missing no automatic retry marker: ${errorMessage}`);
 }
 
 function assertEventInvariants(events, expectTerminal = "done") {
@@ -630,14 +647,14 @@ console.log("gateway inference smoke: cut stream and post-200 errors do not fabr
     assert.deepEqual(error.content, []);
     assert.equal(error.stopReason, "error");
     assert.equal(error.errorMessage.includes("after HTTP 200"), true, entry.name);
-    assert.equal(error.errorMessage.includes(entry.nativeMessage), true, `${entry.name} hid the cause`);
-    assert.equal(error.errorMessage.includes("no automatic retry"), true, entry.name);
-    assert.equal(isRetryableAssistantError(error), false, `${entry.name} was classified as retryable`);
+    assert.equal(error.errorMessage.includes("Cause:"), true, `${entry.name} hid the cause`);
+    assertNonRetryableMessage(error.errorMessage, entry.name);
     const diagnostic = result.ledger.diagnostic;
     assert.equal(result.ledger.status, "error");
     assert.equal(diagnostic.phase, "stream");
     assert.equal(diagnostic.code, "stream_error");
     assert.equal(diagnostic.nativeCode, entry.nativeCode);
+    assert.equal(diagnostic.nativeMessage, entry.nativeMessage, `${entry.name} lost the raw cause in diagnostics`);
     assert.equal(diagnostic.recovery.decision, "inspect-by-idempotency-key");
     assert.equal(caseHarness.simulator.inferenceRequests().length, 1, `${entry.name} sent more than one request`);
   }
@@ -652,14 +669,14 @@ console.log("gateway inference smoke: pre-stream error classification");
       status: 429,
       error: { code: "budget_exhausted", message: "A conexão tem US$ 12 livres; a reserva exige US$ 13.", binding_rule: "connection.week", retryable: false, request_id: "req43" },
       headers: { "retry-after": "3", "x-request-id": "req43" },
-      expect: { code: "budget_exhausted", decision: "review-budget", includes: ["out of budget", "budget_exhausted", "HTTP 429", "connection.week", "No automatic retry", "billing"] },
+      expect: { code: "budget_exhausted", decision: "review-budget", includes: ["out of budget", "budget_exhausted", "HTTP 4xx", "connection.week", "No automatic retry", "billing"] },
     },
     {
       name: "rate_limited",
       status: 429,
       error: { code: "rate_limited", message: "Too many requests for this device.", retryable: true },
       headers: { "retry-after": "4", "x-request-id": "req-rate", "x-gateway-cursor": "cursor-rate" },
-      expect: { code: "rate_limited", decision: "manual-retry", includes: ["rate limit", "HTTP 429", "Retry after 4", "No automatic retry", "billing"] },
+      expect: { code: "rate_limited", decision: "manual-retry", includes: ["capacity limit", "HTTP 4xx", "Retry after 4", "No automatic retry", "billing", "capacity deferral"] },
     },
     {
       name: "unauthorized",
@@ -680,7 +697,7 @@ console.log("gateway inference smoke: pre-stream error classification");
       status: 503,
       error: { code: "unavailable", message: "Synthetic transient outage.", retryable: true },
       headers: { "x-request-id": "req-503" },
-      expect: { code: "unavailable", decision: "manual-retry", includes: ["HTTP 503", "unavailable", "No automatic retry", "billing"] },
+      expect: { code: "unavailable", decision: "manual-retry", includes: ["HTTP 5xx", "not ready", "No automatic retry", "billing"] },
     },
     {
       name: "invalid_request",
@@ -708,7 +725,7 @@ console.log("gateway inference smoke: pre-stream error classification");
       status: 500,
       error: { code: "upstream_failure", message: "Synthetic upstream failed.", retryable: false },
       headers: {},
-      expect: { code: "http_error", decision: "inspect-by-idempotency-key", includes: ["HTTP 500", "no automatic retry", "Billing may already be recorded"] },
+      expect: { code: "http_error", decision: "inspect-by-idempotency-key", includes: ["HTTP 5xx", "no automatic retry", "Billing may already be recorded"] },
     },
     {
       name: "redirect",
@@ -731,12 +748,14 @@ console.log("gateway inference smoke: pre-stream error classification");
     for (const fragment of entry.expect.includes) {
       assert.equal(error.errorMessage.includes(fragment), true, `${entry.name} message missing ${fragment}: ${error.errorMessage}`);
     }
-    assert.equal(isRetryableAssistantError(error), false, `${entry.name} was classified as retryable by PI`);
+    assertNonRetryableMessage(error.errorMessage, entry.name);
     const diagnostic = result.ledger.diagnostic;
     assert.equal(result.ledger.status, "error");
     assert.equal(diagnostic.phase, "pre-stream");
     assert.equal(diagnostic.code, entry.expect.code);
     assert.equal(diagnostic.retryable, false);
+    if (entry.status !== undefined) assert.equal(diagnostic.status, entry.status, `${entry.name} diagnostic lost the HTTP status`);
+    if (entry.error) assert.equal(diagnostic.nativeMessage, entry.error.message, `${entry.name} diagnostic lost the native cause`);
     assert.equal(diagnostic.recovery.decision, entry.expect.decision);
     assert.equal(diagnostic.recovery.retryable, false);
     assert.equal(diagnostic.recovery.automatic, false);
@@ -761,8 +780,10 @@ console.log("gateway inference smoke: pre-stream error classification");
   const network = await networkHarness.run("route-resp-a", systemContext([user("hi")]));
   assert.equal(network.events.length, 1);
   assert.equal(network.last.error.errorMessage.includes("network"), true);
-  assert.equal(network.last.error.errorMessage.includes("fetch failed"), true);
+  assert.equal(network.last.error.errorMessage.includes("transport failed"), true);
   assert.equal(network.last.error.errorMessage.includes("Billing may already be recorded"), true);
+  assertNonRetryableMessage(network.last.error.errorMessage, "network");
+  assert.equal(network.ledger.diagnostic.nativeMessage, "synthetic fetch failed");
   assert.equal(isRetryableAssistantError(network.last.error), false);
   assert.equal(network.ledger.diagnostic.code, "network");
   assert.equal(network.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
@@ -777,8 +798,9 @@ console.log("gateway inference smoke: pre-stream error classification");
   });
   const timeout = await timeoutHarness.run("route-resp-a", systemContext([user("hi")]));
   assert.equal(timeout.events.length, 1);
-  assert.equal(timeout.last.error.errorMessage.includes("timed out"), true);
+  assert.equal(timeout.last.error.errorMessage.includes("deadline exceeded"), true);
   assert.equal(timeout.last.error.errorMessage.includes("Billing may already be recorded"), true);
+  assertNonRetryableMessage(timeout.last.error.errorMessage, "timeout");
   assert.equal(isRetryableAssistantError(timeout.last.error), false);
   assert.equal(timeout.ledger.diagnostic.code, "timeout");
   assert.equal(timeout.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
@@ -1407,4 +1429,187 @@ console.log("gateway inference smoke: SSE monitor backpressure and cancellation"
   assert.equal(cancelledSecond, true, "cancelling the monitor did not cancel the upstream stream");
   assert.equal(cancelled, false);
 }
+console.log("gateway inference smoke: central error constructor neutralizes every retryable pattern");
+{
+  const hostile = "internal error internal_error overloaded server_busy servers are currently busy currently experiencing high demand model is at capacity rate limit rate_limit rate_limited too many requests 429 500 502 503 504 520 524 service is temporarily unavailable service unavailable server error server_error provider returned error provider returned an error exceeded request buffer limit while retrying upstream unable to forward upstream upstream request failed upstream_stream_read_error stream was interrupted http/2 stream failed network error connection error connection refused connection lost other side closed fetch failed getaddrinfo ENOTFOUND EAI_AGAIN upstream connect reset before headers socket hang up socket connection was closed timed out timeout terminated websocket closed websocket error ended without stream ended before message_stop stream ended before a terminal response event http2 request did not get a response stream disconnected before completion pending stream has been canceled retry delay you can retry your request try your request again please retry your request ResourceExhausted subscription_sharing_usage_unavailable subscription_sharing_user_unavailable";
+  for (const ambiguous of [false, true]) {
+    const message = finalizeGatewayErrorMessage(`Gateway failure: ${hostile} [internal_error].`, { ambiguous });
+    assertNonRetryableMessage(message, `hostile finalize ambiguous=${ambiguous}`);
+    for (const token of ["internal error", "internal_error", "overloaded", "rate limit", "rate_limit", "429", "500", "503", "timeout", "timed out", "connection refused", "connection error", "fetch failed", "terminated", "getaddrinfo", "ENOTFOUND", "EAI_AGAIN", "socket hang up", "ResourceExhausted", "stream ended before", "ended without", "retry delay", "try your request again"]) {
+      assert.equal(message.toLowerCase().includes(token.toLowerCase()), false, `sanitized message still contains ${token}: ${message}`);
+    }
+    if (ambiguous) assert.equal(message.includes("Billing may already be recorded"), true);
+    else assert.equal(message.includes("billing and quota are unchanged"), true);
+  }
+  const once = finalizeGatewayErrorMessage(`Gateway failure: ${hostile} [internal_error].`, { ambiguous: true });
+  assert.equal(finalizeGatewayErrorMessage(once, { ambiguous: true }), once, "central constructor is not idempotent");
+  const singleTokens = ["internal error", "overloaded", "rate limit", "too many requests", "429", "503", "service unavailable", "server error", "provider returned error", "unable to forward upstream", "upstream_stream_read_error", "stream was interrupted", "http/2 stream failed", "network error", "connection refused", "fetch failed", "getaddrinfo", "ENOTFOUND", "EAI_AGAIN", "socket hang up", "timed out", "timeout", "terminated", "websocket closed", "ended without", "stream ended before message_stop", "stream ended before a terminal response event", "retry delay", "try your request again", "ResourceExhausted"];
+  for (const token of singleTokens) {
+    const result = sanitizeGatewayErrorText(token);
+    for (const pattern of GATEWAY_RETRYABLE_TEXT_PATTERNS) assert.equal(pattern.test(result), false, `sanitize left pattern ${pattern} from ${token}: ${result}`);
+    assert.equal(result.trim().length > 0, true, `sanitize erased ${token}`);
+  }
+  console.log("  central error constructor ok");
+}
+
+console.log("gateway inference smoke: every error family and code is non-retryable");
+{
+  const hostile = "internal error overloaded rate limit 429 timeout connection refused fetch failed terminated";
+  const context = {
+    requestId: "req-sweep", logicalId: "logical-sweep", cursor: "cursor-sweep", idempotencyKey: "pi-sweep",
+    route: { provider: "openai", operation: "responses", routeId: "route-sweep", model: "m" },
+    usage: { reported: false },
+  };
+  const httpCodes = ["configuration", "authentication", "redirect", "timeout", "cancelled", "network", "invalid_contract", "unauthorized", "forbidden", "not_found", "idempotency_conflict", "stale_revision", "invalid_request", "rate_limited", "budget_exhausted", "unavailable", "http_error"];
+  for (const code of httpCodes) {
+    const status = code === "rate_limited" || code === "budget_exhausted" ? 429
+      : code === "unavailable" ? 503
+        : code === "unauthorized" ? 401
+          : code === "forbidden" ? 403
+            : code === "invalid_request" ? 422
+              : code === "not_found" ? 404
+                : code === "idempotency_conflict" ? 409
+                  : code === "stale_revision" ? 412
+                    : code === "timeout" || code === "network" ? undefined : 500;
+    const error = new GatewayError(`synthetic ${hostile}`, {
+      code, status, nativeMessage: `native ${hostile}`, nativeCode: "internal_error", bindingRule: "connection.week", retryAfter: "1",
+    });
+    const description = describeGatewayHttpError(error, context);
+    assertNonRetryableMessage(description.message, `http:${code}`);
+    assert.equal(description.diagnostic.code, code);
+    assert.equal(description.diagnostic.retryable, false);
+    assert.equal(description.diagnostic.recovery.retryable, false);
+    assert.equal(description.diagnostic.recovery.automatic, false);
+    assert.equal(description.diagnostic.nativeMessage.includes("native internal error"), true, `http:${code} lost cause in diagnostics`);
+  }
+  for (const code of ["stream_error", "incomplete_response", "event_too_large", "response_too_large", "event_count_exceeded", "invalid_json", "invalid_response", "internal_error"]) {
+    const description = describeGatewayStreamFailure({
+      code, detail: `detail ${hostile}`, phase: code === "incomplete_response" ? "incomplete" : "stream", status: 200,
+      nativeCode: "internal_error", nativeMessage: `native ${hostile}`, context,
+    });
+    assertNonRetryableMessage(description.message, `stream:${code}`);
+    assert.equal(description.diagnostic.retryable, false);
+    assert.equal(description.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+    assert.equal(description.diagnostic.recovery.automatic, false);
+    assert.equal(description.diagnostic.nativeMessage.includes("native internal error"), true);
+  }
+  for (const cause of ["profile", "user", "other"]) {
+    for (const phase of ["pre-stream", "stream"]) {
+      const description = describeGatewayCancellation(cause, phase, context);
+      assertNonRetryableMessage(description.message, `cancel:${cause}:${phase}`);
+      assert.equal(description.diagnostic.recovery.automatic, false);
+    }
+  }
+  for (const code of ["unsupported_operation", "authentication", "configuration", "stale_route", "profile_inactive", "invalid_request", "internal_error"]) {
+    const description = describeGatewayLocalDenial(code, `reason ${hostile}`, context, "none");
+    assertNonRetryableMessage(description.message, `local:${code}`);
+    assert.equal(description.diagnostic.phase, "local");
+    assert.equal(description.diagnostic.recovery.automatic, false);
+  }
+  for (const requestSent of [false, true]) {
+    const description = describeGatewayUnexpectedFailure(context, { requestSent, innerMessage: `inner ${hostile}` });
+    assertNonRetryableMessage(description.message, `unexpected:${requestSent}`);
+    assert.equal(description.diagnostic.code, requestSent ? "internal_error" : "request_error");
+    assert.equal(description.diagnostic.phase, requestSent ? "stream" : "pre-stream");
+    assert.equal(description.diagnostic.ambiguous, requestSent);
+    assert.equal(description.diagnostic.recovery.decision, requestSent ? "inspect-by-idempotency-key" : "no-retry");
+    assert.equal(description.diagnostic.recovery.automatic, false);
+    assert.equal(description.message.includes("internal_error"), false, "internal_error code leaked into the message");
+    assert.equal(description.message.includes("internal failure"), true);
+  }
+  console.log("  all error families and codes are non-retryable ok");
+}
+
+console.log("gateway inference smoke: injected unexpected failures are non-retryable");
+{
+  const hostile = "unexpected internal error overloaded rate limit 429 500 timeout connection refused fetch failed terminated";
+  const before = createHarness();
+  before.simulator.setInference(() => sse(responsesSse({ text: "never" })));
+  const beforeResult = await before.run("route-resp-a", systemContext([user("hi")]), { onPayload: () => { throw new Error(hostile); } });
+  assert.equal(beforeResult.events.length, 1);
+  assert.equal(beforeResult.last.type, "error");
+  assertNonRetryableMessage(beforeResult.last.error.errorMessage, "unexpected before send");
+  assert.equal(beforeResult.requests.length, 0);
+  assert.equal(beforeResult.ledger.diagnostic.phase, "pre-stream");
+  assert.equal(beforeResult.ledger.diagnostic.code, "request_error");
+  assert.equal(beforeResult.ledger.diagnostic.recovery.decision, "no-retry");
+  assert.equal(beforeResult.ledger.diagnostic.recovery.automatic, false);
+  assert.equal(beforeResult.ledger.diagnostic.nativeMessage.includes("unexpected internal error"), true);
+
+  const outerBefore = createHarness();
+  outerBefore.simulator.setInference(() => sse(responsesSse({ text: "never" })));
+  outerBefore.host.inference.signal = () => { throw new Error(hostile); };
+  const outerResult = await outerBefore.run("route-resp-a", systemContext([user("hi")]));
+  assert.equal(outerResult.events.length, 1);
+  assertNonRetryableMessage(outerResult.last.error.errorMessage, "outer catch before attempt");
+  assert.equal(outerResult.requests.length, 0);
+  assert.equal(outerResult.ledger.mode, "local");
+  assert.equal(outerResult.ledger.status, "error");
+  assert.equal(outerResult.ledger.diagnostic.code, "internal_error");
+  assert.equal(outerResult.last.error.errorMessage.includes("internal_error"), false);
+  assert.equal(outerResult.last.error.errorMessage.includes("internal failure"), true);
+
+  let fetchCalls = 0;
+  const afterSend = createHarness({ fetchImpl: async () => { fetchCalls += 1; return { get status() { throw new Error(hostile); } }; } });
+  const afterResult = await afterSend.run("route-resp-a", systemContext([user("hi")]));
+  assert.equal(fetchCalls, 1);
+  assert.equal(afterResult.events.length, 1);
+  assert.equal(afterResult.last.type, "error");
+  assertNonRetryableMessage(afterResult.last.error.errorMessage, "unexpected after send");
+  assert.equal(afterResult.ledger.diagnostic.phase, "stream");
+  assert.equal(afterResult.ledger.diagnostic.code, "internal_error");
+  assert.equal(afterResult.ledger.diagnostic.ambiguous, true);
+  assert.equal(afterResult.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+  assert.equal(afterResult.ledger.diagnostic.recovery.automatic, false);
+  assert.equal(afterResult.last.error.errorMessage.includes("Billing may already be recorded"), true);
+
+  const duringStream = createHarness();
+  duringStream.simulator.setInference(() => {
+    let first = true;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (first) {
+          first = false;
+          controller.enqueue(encoder.encode(frames([["", { type: "response.created", response: { id: "r1" } }]])));
+          return;
+        }
+        controller.error(new Error(hostile));
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream", "x-request-id": "req-stream-unexpected" } });
+  });
+  const streamResult = await duringStream.run("route-resp-a", systemContext([user("hi")]));
+  assertEventInvariants(streamResult.events, "error");
+  assertNonRetryableMessage(streamResult.last.error.errorMessage, "unexpected during stream");
+  assert.equal(streamResult.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+  assert.equal(streamResult.ledger.diagnostic.recovery.automatic, false);
+  assert.equal(streamResult.requests.length, 1);
+
+  const eventHook = createHarness();
+  eventHook.simulator.setInference(() => sse(responsesSse({ text: "event hook" })));
+  const eventResult = await eventHook.run("route-resp-a", systemContext([user("hi")]), { onProviderStreamEvent: () => { throw new Error(hostile); } });
+  assertEventInvariants(eventResult.events, "error");
+  assertNonRetryableMessage(eventResult.last.error.errorMessage, "unexpected event construction");
+  assert.equal(eventResult.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+
+  const parseFail = createHarness();
+  parseFail.simulator.setInference(() => new Response("not json internal error 500 timeout", { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-parse-unexpected" } }));
+  const parseResult = await parseFail.run("route-resp-a", systemContext([user("hi")]));
+  assert.equal(parseResult.events.length, 1);
+  assert.equal(parseResult.last.type, "error");
+  assertNonRetryableMessage(parseResult.last.error.errorMessage, "unexpected parse");
+  assert.equal(parseResult.ledger.diagnostic.code, "invalid_json");
+  assert.equal(parseResult.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+  assert.equal(parseResult.ledger.diagnostic.recovery.automatic, false);
+
+  const protocolFail = createHarness();
+  protocolFail.simulator.setInference(() => Response.json({ error: { code: "internal_error", message: hostile } }, { status: 200, headers: { "x-request-id": "req-proto-unexpected" } }));
+  const protocolResult = await protocolFail.run("route-resp-a", systemContext([user("hi")]));
+  assertEventInvariants(protocolResult.events, "error");
+  assertNonRetryableMessage(protocolResult.last.error.errorMessage, "unexpected protocol object");
+  assert.equal(protocolResult.ledger.diagnostic.nativeCode, "internal_error");
+  assert.equal(protocolResult.ledger.diagnostic.nativeMessage, hostile);
+  assert.equal(protocolResult.ledger.diagnostic.recovery.decision, "inspect-by-idempotency-key");
+  console.log("  injected unexpected failures non-retryable ok");
+}
+
 console.log("gateway inference smoke: PASS");

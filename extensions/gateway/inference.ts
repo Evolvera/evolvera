@@ -20,6 +20,8 @@ import {
   describeGatewayHttpError,
   describeGatewayLocalDenial,
   describeGatewayStreamFailure,
+  describeGatewayUnexpectedFailure,
+  finalizeGatewayErrorMessage,
   monitorGatewayStream,
   readBoundedText,
   sanitizeGatewayText,
@@ -103,6 +105,7 @@ interface InferenceAttempt {
   hostSignal?: AbortSignal;
   effectiveSignal?: AbortSignal;
   timedOut: boolean;
+  requestSent: boolean;
   sdkSignal?: AbortSignal;
 }
 
@@ -141,6 +144,8 @@ function buildTerminalError(
   diagnostic: GatewayInferenceDiagnostic,
 ): Record<string, unknown> {
   const source = isRecord(base) ? base : baseAssistantMessage(model, stopReason);
+  const ambiguous = diagnostic.ambiguous === true || diagnostic.recovery.decision === "inspect-by-idempotency-key";
+  const finalErrorMessage = finalizeGatewayErrorMessage(errorMessage, { ambiguous });
   const message: Record<string, unknown> = {
     role: "assistant",
     content: [],
@@ -149,7 +154,7 @@ function buildTerminalError(
     model: typeof source.model === "string" ? source.model : model?.id,
     usage: isRecord(source.usage) ? source.usage : zeroUsage(),
     stopReason,
-    errorMessage,
+    errorMessage: finalErrorMessage,
     timestamp: typeof source.timestamp === "number" ? source.timestamp : Date.now(),
   };
   if (typeof source.responseId === "string") message.responseId = source.responseId;
@@ -290,6 +295,7 @@ function createGatewayFetch(
       timeoutController.abort();
     }, Number.isSafeInteger(hosts.inference.timeoutMs) && hosts.inference.timeoutMs! > 0 ? hosts.inference.timeoutMs! : GATEWAY_TIMEOUT_MS);
     const fetchSignal = combineSignals([init.signal ?? undefined, attempt.effectiveSignal, timeoutController.signal]);
+    attempt.requestSent = true;
     let response: Response;
     try {
       response = await fetchImpl(target, {
@@ -307,9 +313,13 @@ function createGatewayFetch(
         attempt.abortedCause = hostAborted ? "profile" : "user";
         error = new GatewayError("Gateway request was cancelled.", { code: "cancelled", cause });
       } else if (attempt.timedOut || init.signal?.aborted) {
-        error = new GatewayError("Gateway request timed out before the response started.", { code: "timeout", cause });
+        error = new GatewayError("Gateway request timed out before the response started.", {
+          code: "timeout", cause, nativeMessage: cause instanceof Error ? cause.message : undefined,
+        });
       } else {
-        error = new GatewayError("Gateway request failed before the response started.", { code: "network", cause });
+        error = new GatewayError("Gateway request failed before the response started.", {
+          code: "network", cause, nativeMessage: cause instanceof Error ? cause.message : undefined,
+        });
       }
       attempt.failure = error;
       throw new GatewayFetchSignal(error);
@@ -446,6 +456,7 @@ export function createGatewayInferenceStream(
     model: typeof route?.model === "string" ? route.model : "",
   };
   let ended = false;
+  let attemptRef: InferenceAttempt | undefined;
   const push = (event: unknown) => {
     if (ended) return;
     stream.push(event);
@@ -535,10 +546,12 @@ export function createGatewayInferenceStream(
       started: false,
       finished: false,
       timedOut: false,
+      requestSent: false,
       ...(userSignal ? { userSignal } : {}),
       ...(hostSignal ? { hostSignal } : {}),
       ...(effectiveSignal ? { effectiveSignal } : {}),
     };
+    attemptRef = attempt;
     ledger.register({ id, requestId, route: routeRef, account: profile.account, mode: "stream" });
 
     const usageForLedger = (): GatewayInferenceUsageInfo => attempt.trace.usageReported ? attempt.trace.reportedUsage : GATEWAY_INFERENCE_UNREPORTED_USAGE;
@@ -654,20 +667,10 @@ export function createGatewayInferenceStream(
           context: failureContext(attempt),
         });
       }
-      const ctx = failureContext(attempt);
-      const message = `Gateway inference failed before the request was sent${innerMessage ? `: ${innerMessage}` : ""} [request_error]. Request ID: ${ctx.logicalId ?? ctx.requestId}. No automatic retry; billing and quota are unchanged by this rejected request.`;
-      return {
-        message,
-        diagnostic: {
-          phase: "pre-stream",
-          code: "request_error",
-          requestId: ctx.requestId,
-          ...(ctx.idempotencyKey ? { idempotencyKey: ctx.idempotencyKey } : {}),
-          retryable: false,
-          recovery: { retryable: false, automatic: false, decision: "no-retry", reason: "The request failed during local setup before reaching the Gateway." },
-          usage: GATEWAY_INFERENCE_UNREPORTED_USAGE,
-        },
-      };
+      return describeGatewayUnexpectedFailure(failureContext(attempt), {
+        requestSent: attempt.requestSent,
+        ...(innerMessage ? { innerMessage } : {}),
+      });
     };
 
     const handleErrorEvent = async (base: unknown, reasonHint: "error" | "aborted"): Promise<void> => {
@@ -743,13 +746,36 @@ export function createGatewayInferenceStream(
     } catch {
       if (!attempt.finished) await handleErrorEvent(baseAssistantMessage(model, "error"), "error");
     }
-  })().catch(() => {
+  })().catch((error) => {
     if (!ended) {
-      const ctx: GatewayFailureContext = { requestId, route: routeRef, usage: GATEWAY_INFERENCE_UNREPORTED_USAGE };
-      const description = describeGatewayLocalDenial("internal_error", "The Gateway inference transport failed unexpectedly.", ctx, "no-retry");
+      const innerMessage = error instanceof Error ? sanitizeGatewayText(error.message) : undefined;
+      const usage = attemptRef?.trace.usageReported ? attemptRef.trace.reportedUsage : GATEWAY_INFERENCE_UNREPORTED_USAGE;
+      const ctx: GatewayFailureContext = {
+        requestId: attemptRef?.requestId ?? requestId,
+        ...(attemptRef?.logicalId ? { logicalId: attemptRef.logicalId } : {}),
+        ...(attemptRef?.trace.cursor ? { cursor: attemptRef.trace.cursor } : {}),
+        ...(attemptRef?.idempotencyKey ? { idempotencyKey: attemptRef.idempotencyKey } : {}),
+        route: routeRef,
+        usage,
+      };
+      const description = attemptRef
+        ? describeGatewayUnexpectedFailure(ctx, { requestSent: attemptRef.requestSent, ...(innerMessage ? { innerMessage } : {}) })
+        : describeGatewayLocalDenial("internal_error", "The Gateway inference transport failed unexpectedly.", ctx, "no-retry");
       try {
-        ledger.register({ id, requestId, route: routeRef, mode: "local" });
-        ledger.update(id, { status: "error", logicalId: requestId, diagnostic: description.diagnostic });
+        if (attemptRef && ledger.get(attemptRef.id)) {
+          ledger.update(attemptRef.id, {
+            status: "error",
+            logicalId: attemptRef.logicalId ?? attemptRef.requestId,
+            ...(attemptRef.trace.cursor !== undefined ? { cursor: attemptRef.trace.cursor } : {}),
+            eventCount: attemptRef.trace.eventCount,
+            usage,
+            mode: attemptRef.mode,
+            diagnostic: description.diagnostic,
+          });
+        } else {
+          ledger.register({ id, requestId, route: routeRef, mode: "local" });
+          ledger.update(id, { status: "error", logicalId: requestId, diagnostic: description.diagnostic });
+        }
       } catch {
         // Ledger updates cannot mask the stream termination.
       }

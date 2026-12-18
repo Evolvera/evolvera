@@ -68,6 +68,7 @@ export interface GatewayInferenceDiagnostic {
   readonly bindingRule?: string;
   readonly retryAfter?: string;
   readonly retryable?: boolean;
+  readonly ambiguous?: boolean;
   readonly recovery: GatewayInferenceRecoveryInfo;
   readonly usage?: GatewayInferenceUsageInfo;
 }
@@ -107,7 +108,6 @@ export interface GatewayInferencePatch {
   readonly logicalId?: string;
   readonly cursor?: string;
   readonly idempotencyKey?: string;
-  readonly cursor?: string;
   readonly responseId?: string;
   readonly eventCount?: number;
   readonly mode?: "stream" | "json" | "local";

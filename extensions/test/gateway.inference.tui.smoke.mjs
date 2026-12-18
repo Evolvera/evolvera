@@ -16,6 +16,15 @@ const piCliPath = path.join(resolvePiSdkRoot(import.meta.url), "dist/bundle/cli.
 const jiti = await createSdkJiti(import.meta.url);
 const retryModule = await import(pathToFileURL(path.join(resolvePiSdkRoot(import.meta.url), "node_modules/@earendil-works/pi-ai/dist/utils/retry.js")).href);
 const isRetryableAssistantError = retryModule.isRetryableAssistantError;
+const { GATEWAY_RETRYABLE_TEXT_PATTERNS } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
+function assertNonRetryableGatewayMessage(message, label) {
+  for (const pattern of GATEWAY_RETRYABLE_TEXT_PATTERNS) {
+    assert.equal(pattern.test(message.errorMessage), false, `${label}: message still contains retryable pattern ${pattern}: ${message.errorMessage}`);
+  }
+  assert.equal(isRetryableAssistantError(message), false, `${label}: PI classifier accepted retry: ${message.errorMessage}`);
+  assert.equal(/billing/i.test(message.errorMessage), true, `${label}: missing billing marker: ${message.errorMessage}`);
+  assert.match(message.errorMessage, /no automatic retry/i, `${label}: missing no automatic retry marker`);
+}
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
 
@@ -51,7 +60,7 @@ const origin = originServer.origin;
 const vaultFile = path.join(sandbox, "test-vault.json");
 const agentDir = path.join(sandbox, "agent");
 const account = gatewayCredentialAccount(origin, IDENTITY_A);
-const SESSIONS = ["inf-session-stream", "inf-session-tool", "inf-session-errors", "inf-session-cache", "inf-session-local", "inf-session-retry", "inf-tui-session"];
+const SESSIONS = ["inf-session-stream", "inf-session-tool", "inf-session-errors", "inf-session-cache", "inf-session-local", "inf-session-retry", "inf-session-unexpected", "inf-tui-session"];
 for (const session of SESSIONS) seedSyntheticSession(sandbox, session, "Seed conversation message.");
 function seedVault(sessionIds) {
   const service = {};
@@ -566,6 +575,7 @@ console.log("gateway inference real PI: stream errors keep diagnosis and do not 
     assert.match(cut.message.errorMessage, /after HTTP 200/);
     assert.match(cut.message.errorMessage, /no automatic retry/);
     assert.match(cut.message.errorMessage, /Idempotency-Key/);
+    assertNonRetryableGatewayMessage(cut.message, "cut stream");
     const cutDiagnostic = (cut.message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
     assert.equal(cutDiagnostic.phase, "incomplete");
     assert.equal(cutDiagnostic.code, "incomplete_response");
@@ -577,8 +587,9 @@ console.log("gateway inference real PI: stream errors keep diagnosis and do not 
     assert.deepEqual(proto.message.content, [], "post-200 error left final text or a false tool in PI");
     assert.match(proto.message.errorMessage, /stream_error/);
     assert.match(proto.message.errorMessage, /after HTTP 200/);
-    assert.match(proto.message.errorMessage, /upstream overloaded/);
+    assert.match(proto.message.errorMessage, /upstream capacity constrained/);
     assert.match(proto.message.errorMessage, /no automatic retry/);
+    assertNonRetryableGatewayMessage(proto.message, "protocol error after start");
     assert.equal(proto.message.usage.input, 12, "consumed usage was lost on the post-200 error");
     const protoDiagnostic = (proto.message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
     assert.equal(protoDiagnostic.phase, "stream");
@@ -592,9 +603,10 @@ console.log("gateway inference real PI: stream errors keep diagnosis and do not 
     assert.equal(budget.message.stopReason, "error");
     assert.match(budget.message.errorMessage, /budget_exhausted/);
     assert.match(budget.message.errorMessage, /out of budget/);
-    assert.match(budget.message.errorMessage, /HTTP 429/);
+    assert.match(budget.message.errorMessage, /HTTP 4xx/);
     assert.match(budget.message.errorMessage, /connection\.week/);
     assert.match(budget.message.errorMessage, /No automatic retry/);
+    assertNonRetryableGatewayMessage(budget.message, "budget exhausted");
     const budgetDiagnostic = (budget.message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
     assert.equal(budgetDiagnostic.phase, "pre-stream");
     assert.equal(budgetDiagnostic.code, "budget_exhausted");
@@ -708,6 +720,7 @@ console.log("gateway inference real PI: local rejection sends no inference reque
     assert.match(message.errorMessage, /authorized catalog snapshot/);
     assert.match(message.errorMessage, /No request was sent/);
     assert.match(message.errorMessage, /Request ID:/);
+    assertNonRetryableGatewayMessage(message, "local rejection");
     const diagnostic = (message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
     assert.equal(diagnostic.phase, "local");
     assert.equal(diagnostic.code, "stale_route");
@@ -736,7 +749,9 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
         code: "rate_limited",
         decision: "manual-retry",
         response: () => Response.json({ error: { code: "rate_limited", message: "Too many requests for this device.", retryable: true } }, { status: 429, headers: { "retry-after": "2", "x-request-id": "gw-rate" } }),
-        expectMessage: [/rate_limited/, /HTTP 429/, /Retry after 2/, /No automatic retry/],
+        expectMessage: [/capacity limit/, /HTTP 4xx/, /Retry after 2/, /No automatic retry/],
+        status: 429,
+        nativeMessage: "Too many requests for this device.",
       },
       {
         name: "unavailable",
@@ -744,7 +759,9 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
         code: "unavailable",
         decision: "manual-retry",
         response: () => Response.json({ error: { code: "unavailable", message: "Synthetic transient outage.", retryable: true } }, { status: 503, headers: { "x-request-id": "gw-unavail" } }),
-        expectMessage: [/HTTP 503/, /unavailable/, /No automatic retry/],
+        expectMessage: [/HTTP 5xx/, /not ready/, /No automatic retry/],
+        status: 503,
+        nativeMessage: "Synthetic transient outage.",
       },
       {
         name: "5xx server",
@@ -752,7 +769,9 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
         code: "http_error",
         decision: "inspect-by-idempotency-key",
         response: () => Response.json({ error: { code: "upstream_failure", message: "Synthetic upstream failed.", retryable: false } }, { status: 500, headers: { "x-request-id": "gw-500" } }),
-        expectMessage: [/HTTP 500/, /no automatic retry/, /Billing may already be recorded/],
+        expectMessage: [/HTTP 5xx/, /no automatic retry/, /Billing may already be recorded/],
+        status: 500,
+        nativeMessage: "Synthetic upstream failed.",
       },
       {
         name: "timeout",
@@ -760,7 +779,7 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
         code: "timeout",
         decision: "inspect-by-idempotency-key",
         response: () => new Promise((resolve) => setTimeout(() => resolve(Response.json({ result: "late" })), 1200)),
-        expectMessage: [/timeout/, /Billing may already be recorded/],
+        expectMessage: [/deadline exceeded/, /Billing may already be recorded/],
       },
     ];
     for (const scenario of scenarios) {
@@ -777,11 +796,13 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
       const message = ends[0];
       assert.equal(message.stopReason, "error", `${scenario.name}: stop=${message.stopReason} content=${JSON.stringify(message.content).slice(0, 200)} err=${message.errorMessage}`);
       for (const pattern of scenario.expectMessage) assert.match(message.errorMessage, pattern, `${scenario.name}: ${message.errorMessage}`);
-      assert.equal(isRetryableAssistantError(message), false, `${scenario.name}: PI classifier accepted a retry`);
+      assertNonRetryableGatewayMessage(message, scenario.name);
       assert.equal(originInferenceCount() - before, 1, `${scenario.name}: expected exactly one origin request`);
       const diagnostic = (message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
       assert.equal(diagnostic.phase, "pre-stream");
       assert.equal(diagnostic.code, scenario.code);
+      if (scenario.status !== undefined) assert.equal(diagnostic.status, scenario.status);
+      if (scenario.nativeMessage !== undefined) assert.equal(diagnostic.nativeMessage, scenario.nativeMessage);
       assert.equal(diagnostic.recovery.decision, scenario.decision);
       assert.equal(diagnostic.recovery.retryable, false);
       assert.equal(diagnostic.recovery.automatic, false);
@@ -805,7 +826,7 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
     assert.equal(networkMessage.stopReason, "error");
     assert.match(networkMessage.errorMessage, /network/);
     assert.match(networkMessage.errorMessage, /Billing may already be recorded/);
-    assert.equal(isRetryableAssistantError(networkMessage), false, "network failure was classified as retryable by PI");
+    assertNonRetryableGatewayMessage(networkMessage, "network failure");
     assert.equal(networkSlice.filter((record) => record.type === "auto_retry_start").length, 0, "network failure triggered PI auto-retry");
     const networkDiagnostic = (networkMessage.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
     assert.equal(networkDiagnostic.phase, "pre-stream");
@@ -821,6 +842,53 @@ console.log("gateway inference real PI: transient Gateway failures never trigger
     console.log("  real PI transient failures do not trigger auto-retry ok");
   } catch (error) {
     originServer.clearIntercept();
+    await rpc.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway inference real PI: unexpected internal failure is non-retryable with one request");
+{
+  const rpc = createRpcSession({
+    sessionId: "inf-session-unexpected",
+    env: piEnv({ PI_GATEWAY_TEST_UNEXPECTED_MARKER: "trigger unexpected internal failure" }),
+    label: "inference-rpc-unexpected",
+  });
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    simulator.setInference(() => sseResponse(responsesSseText("late origin answer", "resp_unexpected")));
+    const originInferenceCount = () => originServer.requests.filter((record) => record.url.startsWith("/v1/inference/")).length;
+    const before = originInferenceCount();
+    const recordsBefore = rpc.records.length;
+    const promptResponse = await rpc.request({ type: "prompt", message: "trigger unexpected internal failure" });
+    assert.equal(promptResponse.success, true, `unexpected failure: prompt rejected: ${redact(JSON.stringify(promptResponse))}`);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: recordsBefore, timeoutMs: 25_000, label: "unexpected internal failure" });
+    const slice = rpc.records.slice(recordsBefore);
+    const ends = slice.filter((record) => record.type === "message_end" && record.message?.role === "assistant").map((record) => record.message);
+    assert.equal(ends.length, 1, "unexpected failure: expected one terminal assistant message");
+    assert.equal(slice.filter((record) => record.type === "auto_retry_start").length, 0, "unexpected failure triggered PI auto-retry");
+    const message = ends[0];
+    assert.equal(message.stopReason, "error");
+    assertNonRetryableGatewayMessage(message, "unexpected internal failure");
+    assert.match(message.errorMessage, /billing may already be recorded/i);
+    assert.match(message.errorMessage, /internal failure/);
+    assert.equal(message.errorMessage.includes("internal_error"), false, "internal_error code leaked into the real PI message");
+    const diagnostic = (message.diagnostics ?? []).find((entry) => entry.type === "gateway_inference_error")?.details;
+    assert.equal(diagnostic.phase, "stream");
+    assert.equal(diagnostic.code, "internal_error");
+    assert.equal(diagnostic.ambiguous, true);
+    assert.equal(diagnostic.recovery.decision, "inspect-by-idempotency-key");
+    assert.equal(diagnostic.recovery.retryable, false);
+    assert.equal(diagnostic.recovery.automatic, false);
+    assert.equal(typeof diagnostic.nativeMessage === "string" && diagnostic.nativeMessage.length > 0, true, "unexpected failure lost the raw cause in diagnostics");
+    assert.equal(originInferenceCount() - before, 1, "unexpected failure: expected exactly one origin request");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(originInferenceCount() - before, 1, "unexpected failure retried after the PI backoff window");
+    assert.equal(rpc.records.slice(recordsBefore).filter((record) => record.type === "message_end" && record.message?.role === "assistant").length, 1);
+    await rpc.close();
+    console.log("  real PI unexpected internal failure ok");
+  } catch (error) {
     await rpc.close().catch(() => undefined);
     throw error;
   }
@@ -880,7 +948,7 @@ console.log("gateway inference real PI: TUI renders stream and errors");
   assert.equal(flat.includes("Idempotency-Key"), true);
   assert.equal(flat.includes("budget_exhausted"), true, "TUI did not render the budget error");
   assert.equal(flat.includes("out of budget"), true);
-  assert.equal(flat.includes("HTTP 429"), true);
+  assert.equal(flat.includes("HTTP 4xx"), true);
   const added = simulator.inferenceRequests().length - mark;
   assert.equal(added, 3, `TUI conversation sent ${added} inference requests instead of 3`);
   const tuiRequests = simulator.inferenceRequests().slice(mark);
