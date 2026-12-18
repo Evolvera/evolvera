@@ -66,6 +66,7 @@ export interface GatewayInferenceDiagnostic {
   readonly nativeCode?: string;
   readonly nativeMessage?: string;
   readonly bindingRule?: string;
+  readonly nextRelease?: string;
   readonly retryAfter?: string;
   readonly retryable?: boolean;
   readonly ambiguous?: boolean;
