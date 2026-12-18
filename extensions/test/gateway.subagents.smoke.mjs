@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { establishIsolation, sandboxRoot } from "./lib/isolated-test.mjs";
 import { resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
@@ -21,11 +22,15 @@ const jiti = createJiti(import.meta.url, {
   },
 });
 const {
-  readGatewaySessionHeader, gatewayDelegationAncestors, isValidGatewaySessionId, GATEWAY_DELEGATION_MAX_DEPTH,
+  GATEWAY_DELEGATION_ENV, GATEWAY_DELEGATION_MAX_DEPTH, isValidGatewaySessionId, isValidDelegationToken,
+  hashDelegationToken, gatewayProfileReferenceGeneration, gatewayDelegationsDir, gatewayPolicyDir,
+  issueDelegationGrant, readDelegationGrant, revokeDelegationGrantsForParent,
+  writeGatewaySessionPolicy, readGatewaySessionPolicy, clearGatewaySessionPolicy, gatewayPolicyActive,
+  readGatewaySessionHeader, gatewayAncestorSessions, requestGatewayDelegationToken,
 } = await jiti.import(path.join(repoRoot, "extensions/gateway/delegation.ts"));
 const {
   classifyGatewayFallback, gatewayAccessActive, gatewayAuthorizedModels, gatewayFallbackChain,
-  gatewayAccessBlockedMessage, gatewayModeConfigured,
+  gatewayAccessBlockedMessage, gatewayModeConfigured, gatewayPolicyForContext,
 } = await jiti.import(path.join(repoRoot, "extensions/gateway/access.ts"));
 const { createGatewayExtension } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
@@ -48,7 +53,7 @@ function seedSession(id, extra = {}) {
   return file;
 }
 
-console.log("gateway subagents smoke: validated parent session delegation headers");
+console.log("gateway subagents smoke: validated session header chain for policy inheritance");
 {
   const parentFile = seedSession("parent-1");
   const childHeader = { parentSession: parentFile };
@@ -76,16 +81,16 @@ console.log("gateway subagents smoke: validated parent session delegation header
   if (trySymlinkFile(outsideNamed, escapingLink, "symlink delegation escape")) {
     assert.equal(readGatewaySessionHeader(escapingLink, [sessionsRoot]), undefined, "a symlink escaping the session root is rejected");
   }
-  assert.deepEqual(gatewayDelegationAncestors(childFile, [sessionsRoot]).map((entry) => [entry.sessionId, entry.depth]), [["child-1", 1], ["parent-1", 2]]);
-  assert.deepEqual(gatewayDelegationAncestors(grandchildFile, [sessionsRoot]).map((entry) => entry.sessionId), ["grandchild-1", "child-1", "parent-1"]);
+  assert.deepEqual(gatewayAncestorSessions(childFile, [sessionsRoot]).map((entry) => [entry.sessionId, entry.depth]), [["child-1", 1], ["parent-1", 2]]);
+  assert.deepEqual(gatewayAncestorSessions(grandchildFile, [sessionsRoot]).map((entry) => entry.sessionId), ["grandchild-1", "child-1", "parent-1"]);
   const escapedOutside = path.join(sandbox, "home", "outside.jsonl");
   const fakeChain = seedSession("chain-1", { parentSession: escapedOutside });
-  assert.deepEqual(gatewayDelegationAncestors(fakeChain, [sessionsRoot]).map((entry) => entry.sessionId), ["chain-1"], "walking stops when an ancestor is outside the session root");
+  assert.deepEqual(gatewayAncestorSessions(fakeChain, [sessionsRoot]).map((entry) => entry.sessionId), ["chain-1"], "walking stops when an ancestor is outside the session root");
   let cycleA = path.join(projectDir, "2026-01-01T00-00-00-000Z_cycle-a.jsonl");
   const cycleBFile = path.join(projectDir, "2026-01-01T00-00-00-000Z_cycle-b.jsonl");
   fs.writeFileSync(cycleA, `${JSON.stringify({ type: "session", version: 3, id: "cycle-a", timestamp: "2026-01-01T00:00:00.000Z", cwd: sandbox, parentSession: cycleBFile })}\n`);
   fs.writeFileSync(cycleBFile, `${JSON.stringify({ type: "session", version: 3, id: "cycle-b", timestamp: "2026-01-01T00:00:00.000Z", cwd: sandbox, parentSession: cycleA })}\n`);
-  assert.deepEqual(gatewayDelegationAncestors(cycleA, [sessionsRoot]).map((entry) => entry.sessionId), ["cycle-a", "cycle-b"], "a cyclic parent chain terminates");
+  assert.deepEqual(gatewayAncestorSessions(cycleA, [sessionsRoot]).map((entry) => entry.sessionId), ["cycle-a", "cycle-b"], "a cyclic parent chain terminates");
   const chainFiles = [];
   let parent = undefined;
   for (let depth = 1; depth <= GATEWAY_DELEGATION_MAX_DEPTH + 2; depth += 1) {
@@ -93,7 +98,7 @@ console.log("gateway subagents smoke: validated parent session delegation header
     chainFiles.push(file);
     parent = file;
   }
-  assert.equal(gatewayDelegationAncestors(chainFiles.at(-1), [sessionsRoot]).length, GATEWAY_DELEGATION_MAX_DEPTH, "ancestor walking is bounded");
+  assert.equal(gatewayAncestorSessions(chainFiles.at(-1), [sessionsRoot]).length, GATEWAY_DELEGATION_MAX_DEPTH, "ancestor walking is bounded");
 }
 
 console.log("gateway subagents smoke: gateway refusal classification");
@@ -158,6 +163,9 @@ console.log("gateway subagents smoke: gateway access chain");
       { provider: "gateway", model: "openai/responses/route-resp-b", level: "inherit" },
     ]);
     assert.equal(gatewayAccessBlockedMessage("detail").includes("Direct providers stay unused"), true);
+    assert.equal(gatewayAccessActive(registry(new Set()), undefined, true), true, "a durable Gateway policy keeps fallback in Gateway mode without catalog or authorization");
+    assert.equal(gatewayAccessActive(undefined, {}, true), true, "a durable Gateway policy blocks without a registry");
+    assert.equal(gatewayAccessActive(registry(new Set()), {}, false), false, "users without Gateway policy or configuration stay direct");
     process.env.PI_GATEWAY_URL = ORIGIN;
     assert.equal(gatewayModeConfigured(), true);
     assert.equal(gatewayAccessActive(registry(new Set())), true, "a configured corporate origin activates gateway fallback even without credentials");
@@ -168,8 +176,107 @@ console.log("gateway subagents smoke: gateway access chain");
   }
 }
 
-console.log("gateway subagents smoke: delegated profile resolution through the vault");
+console.log("gateway subagents smoke: authenticated delegation grants");
 {
+  const parentId = "grant-parent-1";
+  const parentRaw = JSON.stringify({ origin: ORIGIN, account: ACCOUNT });
+  const generation = gatewayProfileReferenceGeneration(parentRaw);
+  assert.match(generation, /^[a-f0-9]{64}$/);
+  assert.notEqual(gatewayProfileReferenceGeneration(JSON.stringify({ origin: ORIGIN, account: "c".repeat(64) })), generation, "a rewritten reference changes the profile generation");
+  const issued = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+  const token = issued.token;
+  assert.equal(isValidDelegationToken(token), true);
+  assert.match(token, /^[a-f0-9]{64}$/);
+  assert.equal(issued.grantId, hashDelegationToken(token));
+  assert.equal(issued.grant.tokenHash, hashDelegationToken(token));
+  assert.equal(issued.grant.parentSessionId, parentId);
+  assert.equal(issued.grant.parentGeneration, generation);
+  assert.equal(issued.grant.revokedAt, null);
+  assert.deepEqual(issued.grant.reference, { origin: ORIGIN, account: ACCOUNT });
+  const dir = gatewayDelegationsDir();
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700, "the delegation directory is private");
+  assert.equal(fs.statSync(path.join(dir, "..")).mode & 0o777, 0o700, "the gateway directory is private");
+  const file = path.join(dir, `${issued.grantId}.json`);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600, "the grant file is private");
+  const rawFile = fs.readFileSync(file, "utf8");
+  assert.equal(rawFile.includes(token), false, "the grant file never stores the token");
+  assert.deepEqual(Object.keys(JSON.parse(rawFile)).sort(), ["createdAt", "parentGeneration", "parentSessionId", "reference", "revokedAt", "tokenHash", "version"]);
+  assert.deepEqual(readDelegationGrant(token), issued.grant);
+  assert.equal(readDelegationGrant("0".repeat(64)), undefined, "an unknown token resolves no grant");
+  assert.equal(readDelegationGrant("../escape"), undefined);
+  assert.equal(readDelegationGrant(token.toUpperCase()), undefined);
+  assert.equal(readDelegationGrant(undefined), undefined);
+  assert.equal(isValidDelegationToken("short"), false);
+  assert.throws(() => issueDelegationGrant({ parentSessionId: "../evil", reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation }), /valid parent session identity/);
+  assert.throws(() => issueDelegationGrant({ parentSessionId: parentId, reference: { origin: "not a url", account: ACCOUNT }, parentGeneration: generation }), /valid holder vault reference/);
+  assert.throws(() => issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: "nope" }), /parent generation digest/);
+
+  const malformedFile = path.join(dir, `${hashDelegationToken("a".repeat(64))}.json`);
+  fs.writeFileSync(malformedFile, "{not json");
+  assert.equal(readDelegationGrant("a".repeat(64)), undefined, "a malformed grant resolves nothing");
+  const mismatch = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+  const mismatchFile = path.join(dir, `${mismatch.grantId}.json`);
+  const mismatchParsed = JSON.parse(fs.readFileSync(mismatchFile, "utf8"));
+  fs.writeFileSync(mismatchFile, JSON.stringify({ ...mismatchParsed, tokenHash: hashDelegationToken("f".repeat(64)) }));
+  assert.equal(readDelegationGrant(mismatch.token), undefined, "a grant whose hash does not match its token is rejected");
+  const linkTarget = path.join(sandbox, "home", "foreign-grant.json");
+  fs.writeFileSync(linkTarget, JSON.stringify(mismatchParsed));
+  const linked = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+  const linkedFile = path.join(dir, `${linked.grantId}.json`);
+  fs.rmSync(linkedFile);
+  if (trySymlinkFile(linkTarget, linkedFile, "symlinked grant escape")) {
+    assert.equal(readDelegationGrant(linked.token), undefined, "a symlinked grant outside the private directory is rejected");
+  }
+
+  const second = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+  const other = issueDelegationGrant({ parentSessionId: "grant-parent-2", reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+  assert.equal(revokeDelegationGrantsForParent(parentId) >= 2, true, "revocation rewrites the unrevoked grants of that parent");
+  const revoked = readDelegationGrant(second.token);
+  assert.equal(typeof revoked?.revokedAt, "number", "revocation is durable on the grant");
+  assert.equal(revokeDelegationGrantsForParent(parentId), 0, "revocation is idempotent");
+  assert.equal(readDelegationGrant(other.token)?.revokedAt, null, "another parent keeps its grant");
+  assert.equal(revokeDelegationGrantsForParent("../evil"), 0);
+}
+
+console.log("gateway subagents smoke: durable gateway session policy");
+{
+  const savedAgent = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = path.join(sandbox, "policy-agent");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const sessionId = "policy-session-1";
+    assert.equal(readGatewaySessionPolicy(sessionId), false);
+    assert.equal(writeGatewaySessionPolicy(sessionId), true);
+    assert.equal(readGatewaySessionPolicy(sessionId), true, "policy persists without the catalog or credential");
+    const dir = gatewayPolicyDir();
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700, "the policy directory is private");
+    const policyFile = path.join(dir, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
+    assert.equal(fs.statSync(policyFile).mode & 0o777, 0o600, "the policy file is private");
+    assert.equal(fs.readdirSync(dir).some((name) => name.includes(sessionId)), false, "the policy file name hashes the session identity");
+    assert.equal(writeGatewaySessionPolicy("../evil"), false);
+    const parentFile = path.join(agentDir, "sessions", "--project--", "2026-01-01T00-00-00-000Z_policy-parent.jsonl");
+    fs.mkdirSync(path.dirname(parentFile), { recursive: true });
+    fs.writeFileSync(parentFile, `${JSON.stringify({ type: "session", version: 3, id: "policy-parent", timestamp: "2026-01-01T00:00:00.000Z", cwd: agentDir })}\n`);
+    assert.equal(gatewayPolicyActive("policy-child", parentFile), false);
+    assert.equal(writeGatewaySessionPolicy("policy-parent"), true);
+    assert.equal(gatewayPolicyActive("policy-child", parentFile), true, "a child inherits the durable policy of its validated parent chain");
+    assert.equal(gatewayPolicyActive("policy-other", path.join(agentDir, "sessions", "forged.jsonl")), false);
+    assert.equal(gatewayPolicyForContext({ sessionManager: { getSessionId: () => "policy-child", getHeader: () => ({ parentSession: parentFile }) } }), true);
+    assert.equal(gatewayPolicyForContext({ sessionManager: { getSessionId: () => "never-configured", getHeader: () => null } }), false);
+    assert.equal(gatewayPolicyForContext({}), false);
+    clearGatewaySessionPolicy(sessionId);
+    assert.equal(readGatewaySessionPolicy(sessionId), false);
+    clearGatewaySessionPolicy(sessionId);
+  } finally {
+    if (savedAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = savedAgent;
+  }
+}
+
+console.log("gateway subagents smoke: authenticated delegated profile and revocation");
+{
+  const savedToken = process.env[GATEWAY_DELEGATION_ENV];
+  delete process.env[GATEWAY_DELEGATION_ENV];
   const seedVaultStore = () => {
     const entries = new Map();
     const calls = [];
@@ -180,9 +287,6 @@ console.log("gateway subagents smoke: delegated profile resolution through the v
       async remove(service, account) { calls.push(["remove", service, account]); entries.delete(`${service}:${account}`); },
     };
   };
-  const parentsFile = seedSession("delegation-parent");
-  const childFile = seedSession("delegation-child", { parentSession: parentsFile });
-  const unrelatedFile = seedSession("delegation-unrelated", { parentSession: path.join(sandbox, "home", "outside.jsonl") });
   const makeExtension = (vault) => {
     const handlers = new Map();
     const providers = new Map();
@@ -205,53 +309,105 @@ console.log("gateway subagents smoke: delegated profile resolution through the v
       ui: { notify(message, type) { notices.push({ message, type }); } },
     };
   };
+  const parentId = "deleg-parent-a";
+  const parentRaw = JSON.stringify({ origin: ORIGIN, account: ACCOUNT });
+  const generation = gatewayProfileReferenceGeneration(parentRaw);
   const vault = seedVaultStore();
-  vault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount("delegation-parent")}`, JSON.stringify({ origin: ORIGIN, account: ACCOUNT }));
+  vault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, parentRaw);
   vault.entries.set(`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN);
-  const { handlers, providers } = makeExtension(vault);
-  const provider = providers.get("gateway");
-  const childCtx = contextFor("delegation-child", { parentSession: childFile });
-  handlers.get("event:session_start")({}, childCtx);
-  const resolved = await provider.auth.apiKey.resolve();
-  assert.equal(resolved?.auth.apiKey, TOKEN, "the delegated child resolves the holder credential from the protected vault");
-  assert.equal(resolved?.auth.baseUrl, ORIGIN);
-  assert.equal(resolved?.env?.PI_GATEWAY_PROFILE, ACCOUNT);
-  assert.equal(resolved?.env?.PI_GATEWAY_ORIGIN, ORIGIN);
-  assert.equal((await provider.auth.apiKey.check())?.source.length > 0, true);
-  assert.equal(vault.calls.some(([kind, , account]) => kind === "remove" && account === `credential:${ACCOUNT}`), false);
 
-  const parentCtx = contextFor("delegation-parent", {});
-  handlers.get("event:session_start")({}, parentCtx);
-  assert.equal((await provider.auth.apiKey.resolve())?.auth.apiKey, TOKEN, "the parent session keeps its own profile");
+  process.env[GATEWAY_DELEGATION_ENV] = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation }).token;
+  try {
+    const child = makeExtension(vault);
+    child.handlers.get("event:session_start")({}, contextFor("deleg-child-a", {}));
+    const resolved = await child.providers.get("gateway").auth.apiKey.resolve();
+    assert.equal(resolved?.auth.apiKey, TOKEN, "the delegated child resolves the holder credential from its authenticated grant");
+    assert.equal(resolved?.auth.apiKey !== undefined && resolved.auth.baseUrl, ORIGIN);
+    assert.equal(resolved?.env?.PI_GATEWAY_PROFILE, ACCOUNT);
+    assert.equal(resolved?.env?.PI_GATEWAY_ORIGIN, ORIGIN);
+    assert.equal(readGatewaySessionPolicy("deleg-child-a"), true, "delegated establishment marks the durable Gateway policy");
+    assert.equal(child.notices === undefined, true);
 
-  const foreignVault = seedVaultStore();
-  foreignVault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount("delegation-parent")}`, JSON.stringify({ origin: ORIGIN, account: ACCOUNT }));
-  foreignVault.entries.set(`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN);
-  const foreign = makeExtension(foreignVault);
-  const isolatedCtx = contextFor("isolated-worker", {});
-  foreign.handlers.get("event:session_start")({}, isolatedCtx);
-  assert.equal(await foreign.providers.get("gateway").auth.apiKey.resolve(), undefined, "an isolated session without a profile or validated parent fails clearly");
-  assert.equal(await foreign.providers.get("gateway").auth.apiKey.check(), undefined);
+    delete process.env[GATEWAY_DELEGATION_ENV];
+    const forged = makeExtension(vault);
+    const forgedParent = seedSession("forged-parent");
+    forged.handlers.get("event:session_start")({}, contextFor("forged-child", { parentSession: forgedParent }));
+    assert.equal(await forged.providers.get("gateway").auth.apiKey.resolve(), undefined, "a session header pointing at another session resolves no credential without a delegation token");
+    assert.equal(readGatewaySessionPolicy("forged-child"), false, "a session without Gateway policy stays direct");
+  } finally {
+    if (savedToken === undefined) delete process.env[GATEWAY_DELEGATION_ENV];
+    else process.env[GATEWAY_DELEGATION_ENV] = savedToken;
+  }
 
-  const escaped = makeExtension(foreignVault);
-  escaped.handlers.get("event:session_start")({}, contextFor("escaped-child", { parentSession: unrelatedFile }));
-  assert.equal(await escaped.providers.get("gateway").auth.apiKey.resolve(), undefined, "a parent reference outside the session root never delegates");
+  process.env[GATEWAY_DELEGATION_ENV] = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation }).token;
+  try {
+    const child = makeExtension(vault);
+    child.handlers.get("event:session_start")({}, contextFor("deleg-child-revoked", {}));
+    assert.equal((await child.providers.get("gateway").auth.apiKey.resolve())?.auth.apiKey, TOKEN);
+    revokeDelegationGrantsForParent(parentId);
+    await assert.rejects(async () => child.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "a revoked grant resolves no credential on the next use");
 
-  const grandchildFile = seedSession("delegation-grandchild", { parentSession: childFile });
-  const grand = makeExtension(vault);
-  grand.handlers.get("event:session_start")({}, contextFor("delegation-grandchild", { parentSession: grandchildFile }));
-  const grandResolved = await grand.providers.get("gateway").auth.apiKey.resolve();
-  assert.equal(grandResolved?.auth.apiKey, TOKEN, "a persisted nested child resolves through the validated ancestor chain");
+    const changedRef = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+    process.env[GATEWAY_DELEGATION_ENV] = changedRef.token;
+    vault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, JSON.stringify({ origin: ORIGIN, account: "c".repeat(64) }));
+    const switched = makeExtension(vault);
+    switched.handlers.get("event:session_start")({}, contextFor("deleg-child-switched", {}));
+    await assert.rejects(async () => switched.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "a changed parent reference invalidates the delegation");
 
-  const logoutCtx = contextFor("delegation-child", { parentSession: childFile });
-  logoutCtx.ui.confirm = async () => true;
-  handlers.get("event:session_start")({}, logoutCtx);
-  assert.equal((await provider.auth.apiKey.resolve())?.auth.apiKey, TOKEN, "the delegated child restores the holder profile again");
-  await handlers.get("command:gateway").handler("logout", logoutCtx);
-  assert.equal(await provider.auth.apiKey.resolve(), undefined, "logout clears the delegated session");
-  assert.equal(vault.entries.get(`pi.gateway.device.v1:credential:${ACCOUNT}`), TOKEN, "a delegated child never removes the holder credential");
-  assert.equal(vault.entries.has(`pi.gateway.device.v1:${gatewayProfileAccount("delegation-parent")}`), true);
-  assert.equal(logoutCtx.notices.some((entry) => /Gateway disconnected from this PI session/.test(entry.message)), true);
+    vault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, parentRaw);
+    const wrongGeneration = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: "d".repeat(64) });
+    process.env[GATEWAY_DELEGATION_ENV] = wrongGeneration.token;
+    const stale = makeExtension(vault);
+    stale.handlers.get("event:session_start")({}, contextFor("deleg-child-stale", {}));
+    await assert.rejects(async () => stale.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "a stale parent generation invalidates the delegation");
+
+    const logoutGrant = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+    process.env[GATEWAY_DELEGATION_ENV] = logoutGrant.token;
+    const loggingOut = makeExtension(vault);
+    const logoutCtx = contextFor("deleg-child-logout", {});
+    loggingOut.handlers.get("event:session_start")({}, logoutCtx);
+    assert.equal((await loggingOut.providers.get("gateway").auth.apiKey.resolve())?.auth.apiKey, TOKEN);
+    await loggingOut.handlers.get("command:gateway").handler("logout", contextFor("deleg-child-logout", {}));
+    assert.equal(vault.entries.get(`pi.gateway.device.v1:credential:${ACCOUNT}`), TOKEN, "a delegated logout never removes the holder credential");
+    assert.equal(vault.entries.has(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`), true);
+    assert.equal(readGatewaySessionPolicy("deleg-child-logout"), false, "explicit logout clears the delegated session policy");
+    await assert.rejects(async () => loggingOut.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "logout clears the delegated session");
+    assert.equal(vault.calls.filter(([kind]) => kind === "remove").length, 0, "a delegated logout performs no vault removal");
+  } finally {
+    if (savedToken === undefined) delete process.env[GATEWAY_DELEGATION_ENV];
+    else process.env[GATEWAY_DELEGATION_ENV] = savedToken;
+  }
+
+  delete process.env[GATEWAY_DELEGATION_ENV];
+  try {
+    const parentVault = seedVaultStore();
+    parentVault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, parentRaw);
+    parentVault.entries.set(`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN);
+    const parent = makeExtension(parentVault);
+    parent.handlers.get("event:session_start")({}, contextFor(parentId, {}));
+    assert.equal((await parent.providers.get("gateway").auth.apiKey.resolve())?.auth.apiKey, TOKEN);
+    assert.equal(readGatewaySessionPolicy(parentId), true, "an established holder profile marks the durable Gateway policy");
+    const brokered = await requestGatewayDelegationToken(parentId);
+    assert.match(brokered?.token ?? "", /^[a-f0-9]{64}$/);
+    assert.equal(readDelegationGrant(brokered.token)?.parentSessionId, parentId);
+    assert.equal(readDelegationGrant(brokered.token)?.parentGeneration, generation);
+    assert.equal(await requestGatewayDelegationToken("unknown-session"), undefined);
+
+    process.env[GATEWAY_DELEGATION_ENV] = brokered.token;
+    const delegated = makeExtension(parentVault);
+    delegated.handlers.get("event:session_start")({}, contextFor("deleg-child-brokered", {}));
+    assert.equal((await delegated.providers.get("gateway").auth.apiKey.resolve())?.auth.apiKey, TOKEN, "a brokered grant authenticates the delegated child");
+
+    await parent.handlers.get("command:gateway").handler("logout", contextFor(parentId, {}));
+    assert.equal(typeof readDelegationGrant(brokered.token)?.revokedAt, "number", "parent logout revokes every grant of that parent durably");
+    assert.equal(readGatewaySessionPolicy(parentId), false, "explicit parent logout clears its durable policy");
+    assert.equal(parentVault.entries.get(`pi.gateway.device.v1:credential:${ACCOUNT}`), undefined);
+    await assert.rejects(async () => delegated.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "the delegated child loses access after the parent logout");
+    assert.equal(await requestGatewayDelegationToken(parentId), undefined, "a logged-out parent issues no new delegation");
+  } finally {
+    if (savedToken === undefined) delete process.env[GATEWAY_DELEGATION_ENV];
+    else process.env[GATEWAY_DELEGATION_ENV] = savedToken;
+  }
 }
 
 console.log("gateway subagents smoke: fallback router links subagents to the holder access");
@@ -394,6 +550,60 @@ console.log("gateway subagents smoke: corporate failures block without selecting
   } finally {
     if (savedGatewayUrl === undefined) delete process.env.PI_GATEWAY_URL;
     else process.env.PI_GATEWAY_URL = savedGatewayUrl;
+  }
+}
+
+console.log("gateway subagents smoke: durable gateway policy fails closed without catalog or credential");
+{
+  const savedEnv = process.env.PI_GATEWAY_URL;
+  const savedAgent = process.env.PI_CODING_AGENT_DIR;
+  delete process.env.PI_GATEWAY_URL;
+  const agentDir = path.join(sandbox, "fallback-policy-agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const sessionId = "policy-fallback-session";
+    writeGatewaySessionPolicy(sessionId);
+    const thinkingMap = { off: null, low: "low", medium: "medium", high: "high" };
+    const directModels = [
+      { provider: "openai-codex", id: "gpt-6-luna", api: "openai-responses", reasoning: true, thinkingLevelMap: thinkingMap },
+      { provider: "openai", id: "gpt-6-luna", api: "openai-responses", reasoning: true, thinkingLevelMap: thinkingMap },
+    ];
+    const state = { gatewayModels: [], configured: new Set(["openai-codex", "openai"]), refreshCalls: 0 };
+    const registry = {
+      getAll: () => [...state.gatewayModels, ...directModels],
+      find: (provider, id) => [...state.gatewayModels, ...directModels].find((model) => model.provider === provider && model.id === id),
+      hasConfiguredAuth: (model) => state.configured.has(model.provider),
+      refresh: async () => { state.refreshCalls += 1; },
+    };
+    const virtualModels = new Map();
+    const pi = { registerVirtualModel(model) { virtualModels.set(`${model.provider}/${model.id}`, model); }, on() {}, appendEntry() {}, events: { emit() {} } };
+    fallbackModule.default(pi);
+    const luna = virtualModels.get("fallback/luna");
+    const request = { model: { provider: "fallback", id: "luna" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" };
+    const policyCtx = { modelRegistry: registry, sessionManager: { getSessionId: () => sessionId, getHeader: () => null } };
+    await assert.rejects(async () => await luna.route(request, policyCtx), (error) => {
+      assert.match(error.message, /Gateway access is configured/);
+      assert.match(error.message, /Direct providers stay unused/);
+      assert.equal(fallbackModule.classifyFallbackError({ stopReason: "error", errorMessage: error.message }), "none");
+      return true;
+    }, "a durable Gateway policy blocks the fallback while the catalog is empty");
+    assert.equal(state.refreshCalls, 1, "the blocked fallback attempted only the authorized refresh");
+    const directCtx = { modelRegistry: registry, sessionManager: { getSessionId: () => "never-configured-session", getHeader: () => null } };
+    const direct = await luna.route(request, directCtx);
+    assert.equal(direct.model.provider, "openai-codex", "a session without Gateway policy keeps the original direct chain");
+    const parentFile = path.join(agentDir, "sessions", "--p--", "2026-01-01T00-00-00-000Z_policy-fallback-session.jsonl");
+    fs.mkdirSync(path.dirname(parentFile), { recursive: true });
+    fs.writeFileSync(parentFile, `${JSON.stringify({ type: "session", version: 3, id: "policy-fallback-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: agentDir })}\n`);
+    const childCtx = { modelRegistry: registry, sessionManager: { getSessionId: () => "policy-fallback-child", getHeader: () => ({ parentSession: parentFile }) } };
+    await assert.rejects(async () => await luna.route(request, childCtx), /Gateway access is configured/, "an in-process child inherits the fail-closed policy");
+    state.gatewayModels = [{ provider: "gateway", id: "openai/responses/route-resp-a", api: "openai-responses", reasoning: true, thinkingLevelMap: thinkingMap }];
+    state.configured = new Set(["gateway", "openai-codex", "openai"]);
+    const routed = await luna.route(request, policyCtx);
+    assert.equal(routed.model.provider, "gateway", "the policy continues routing through authorized Gateway routes once available");
+  } finally {
+    if (savedEnv === undefined) delete process.env.PI_GATEWAY_URL; else process.env.PI_GATEWAY_URL = savedEnv;
+    if (savedAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = savedAgent;
   }
 }
 

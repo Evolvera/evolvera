@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { cleanEnvironment, establishIsolation, networkGuardEnvironment, sandboxRoot } from "./lib/isolated-test.mjs";
 import { createSdkJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
@@ -19,6 +20,7 @@ const isRetryableAssistantError = retryModule.isRetryableAssistantError;
 const { GATEWAY_RETRYABLE_TEXT_PATTERNS } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
+const { readGatewaySessionPolicy, readDelegationGrant, gatewayDelegationsDir } = await jiti.import(path.join(repoRoot, "extensions/gateway/delegation.ts"));
 
 const TOKEN_A = "synthetic-subagents-device-token-a";
 const TOKEN_B = "synthetic-subagents-device-token-b";
@@ -69,16 +71,26 @@ const vaultFile = path.join(sandbox, "test-vault.json");
 const ledgerFile = path.join(sandbox, "ledger.jsonl");
 const agentDir = path.join(sandbox, "agent");
 
-const SESSIONS = ["sub-parent", "sub-budget", "sub-alt", "sub-revoked", "sub-uncertain", "sub-isolated", "sub-direct", "sub-tui"];
-for (const session of SESSIONS) seedSyntheticSession(sandbox, session, "Seed conversation message.");
+const SESSIONS = [
+  "sub-parent", "sub-budget", "sub-alt", "sub-revoked", "sub-uncertain", "sub-isolated", "sub-direct", "sub-tui",
+  "sub-proc-parent", "sub-proc-child-1", "sub-proc-child-2", "sub-forged", "sub-failclosed", "sub-credloss", "sub-refreshload",
+];
+const sessionFiles = {};
+for (const session of SESSIONS) sessionFiles[session] = seedSyntheticSession(sandbox, session, "Seed conversation message.");
+const seededLines = fs.readFileSync(sessionFiles["sub-forged"], "utf8").split("\n").filter(Boolean);
+fs.writeFileSync(sessionFiles["sub-forged"], [
+  JSON.stringify({ type: "session", version: 3, id: "sub-forged", timestamp: "2026-01-01T00:00:00.000Z", cwd: sandbox, parentSession: sessionFiles["sub-proc-parent"] }),
+  ...seededLines.slice(1),
+].join("\n") + "\n");
 const vaultService = {};
-for (const session of ["sub-parent", "sub-budget", "sub-alt", "sub-tui"]) vaultService[gatewayProfileAccount(session)] = JSON.stringify({ origin, account: accountA });
+for (const session of ["sub-parent", "sub-budget", "sub-alt", "sub-tui", "sub-proc-parent", "sub-failclosed", "sub-credloss", "sub-refreshload"]) vaultService[gatewayProfileAccount(session)] = JSON.stringify({ origin, account: accountA });
 vaultService[gatewayProfileAccount("sub-revoked")] = JSON.stringify({ origin: revokedOrigin, account: accountB });
 vaultService[gatewayProfileAccount("sub-uncertain")] = JSON.stringify({ origin: uncertainOrigin, account: accountC });
 vaultService[`credential:${accountA}`] = TOKEN_A;
 vaultService[`credential:${accountB}`] = TOKEN_B;
 vaultService[`credential:${accountC}`] = TOKEN_C;
 fs.writeFileSync(vaultFile, JSON.stringify({ "pi.gateway.device.v1": vaultService }), { mode: 0o600 });
+const vaultSnapshot = fs.readFileSync(vaultFile, "utf8");
 fs.writeFileSync(path.join(agentDir, "settings.json"), `${JSON.stringify({
   theme: "dark",
   retry: { enabled: true, maxRetries: 2, baseDelayMs: 15, maxAgentDelayMs: 2_000, provider: { maxRetries: 2, maxRetryDelayMs: 200 } },
@@ -119,6 +131,7 @@ function piEnv(overrides = {}) {
     NODE_EXTRA_CA_CERTS: certificate.certPath,
     PI_GATEWAY_TEST_VAULT_FILE: vaultFile,
     PI_GATEWAY_TEST_LEDGER_FILE: ledgerFile,
+    PI_GATEWAY_TEST_CHILD_LOG_DIR: sandbox,
     ...guard.env,
     ...overrides,
   };
@@ -133,6 +146,7 @@ const transcripts = [];
 const processes = [];
 const baseFlags = ["--offline", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates"];
 const spawnFlags = [...baseFlags, "--tools", "spawn_child"];
+const processFlags = [...baseFlags, "--tools", "spawn_child,spawn_child_process,child_process_prompt,child_process_status,stop_child_process,delegation_token_probe"];
 const noToolsFlags = [...baseFlags, "--no-tools"];
 
 function runProcess(command, args, { env, input, timeoutMs = 90_000 } = {}) {
@@ -282,6 +296,11 @@ async function runTui({ sessionId, env, steps, label, flags = noToolsFlags }) {
   return { transcript, result };
 }
 
+function createGate() {
+  let release;
+  const promise = new Promise((resolve) => { release = resolve; });
+  return { promise, release };
+}
 function frames(entries) {
   return entries.map(([event, data]) => `${event ? `event: ${event}\n` : ""}data: ${JSON.stringify(data)}\n\n`).join("");
 }
@@ -695,6 +714,298 @@ console.log("gateway subagents real PI: isolated worker without profile fails cl
   } catch (error) {
     await direct.close().catch(() => undefined);
     throw error;
+  }
+}
+
+console.log("gateway subagents real PI: delegated child process authenticates by grant and parent logout revokes and cancels");
+{
+  const rpc = createRpcSession({ sessionId: "sub-proc-parent", env: piEnv(), flags: processFlags, label: "subagents-rpc-child-process" });
+  let holdGate = null;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    const originBase = originServer.requests.length;
+    const artifactTexts = () => {
+      const artifacts = {};
+      const walk = (dir, prefix) => {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) walk(full, `${prefix}${entry.name}/`);
+          else artifacts[`${prefix}${entry.name}`] = fs.readFileSync(full, "utf8");
+        }
+      };
+      walk(path.join(sandbox, "agent", "sessions"), "sessions/");
+      for (const name of fs.readdirSync(sandbox)) {
+        if (/^child-sub-proc-child-.*\.json$/.test(name)) artifacts[name] = fs.readFileSync(path.join(sandbox, name), "utf8");
+      }
+      if (fs.existsSync(ledgerFile)) artifacts["ledger.jsonl"] = fs.readFileSync(ledgerFile, "utf8");
+      if (fs.existsSync(vaultFile)) artifacts["vault.json"] = fs.readFileSync(vaultFile, "utf8");
+      artifacts["rpc-records.json"] = JSON.stringify(rpc.records);
+      artifacts["simulator-requests.json"] = JSON.stringify(simulator.requests());
+      artifacts["simulator-inference.json"] = JSON.stringify(simulator.inferenceRequests());
+      return artifacts;
+    };
+    const hex64ByArtifact = () => {
+      const out = {};
+      for (const [name, text] of Object.entries(artifactTexts())) out[name] = [...new Set(text.match(/[a-f0-9]{64}/g) ?? [])].slice(0, 120);
+      return out;
+    };
+    const holdFrames = () => frames([
+      ["", { type: "response.created", response: { id: "resp_child_hold" } }],
+      ["", { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_hold", role: "assistant", content: [] } }],
+      ["", { type: "response.output_text.delta", output_index: 0, delta: "trabalho em andamento" }],
+    ]);
+    simulator.setInference((call) => {
+      if (inputItems(call.body).at(-1)?.type === "function_call_output") return sseResponse(responsesSseText("parent acknowledged", "resp_parent_ack"));
+      const text = lastUserText(call.body);
+      if (text === "delegated child ok") return sseResponse(toolCallsSse([{ call_id: "call_proc_1", name: "spawn_child_process", args: { sessionId: "sub-proc-child-2", prompt: "child process task" } }]));
+      if (text === "hold child") {
+        return sseResponse(toolCallsSse([{
+          call_id: "call_proc_2", name: "spawn_child_process",
+          args: { sessionId: "sub-proc-child-1", prompt: "child process hold work", followUpPrompt: "child process after logout" },
+        }]));
+      }
+      if (text === "child status 2") return sseResponse(toolCallsSse([{ call_id: "call_status_2", name: "child_process_status", args: { sessionId: "sub-proc-child-2" } }]));
+      if (text === "child status 1") return sseResponse(toolCallsSse([{ call_id: "call_status_1", name: "child_process_status", args: { sessionId: "sub-proc-child-1" } }]));
+      if (text === "token probe") return sseResponse(toolCallsSse([{ call_id: "call_probe", name: "delegation_token_probe", args: { hex64ByArtifact: hex64ByArtifact() } }]));
+      if (text === "child process task") return sseResponse(responsesSseText("child process done", "resp_child_proc_done"));
+      if (text === "child process hold work") {
+        holdGate = createGate();
+        const prefix = holdFrames();
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode(prefix));
+            await holdGate.promise;
+            try { controller.close(); } catch { /* the child already cancelled the stream */ }
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "x-request-id": "gw-hold" } });
+      }
+      return sseResponse(responsesSseText("unexpected", "resp_other"));
+    });
+    const promptTool = async (message, toolName) => {
+      const start = rpc.records.length;
+      await rpc.request({ type: "prompt", message }, 30_000);
+      await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: start, timeoutMs: 30_000, label: message });
+      const ends = rpc.records.slice(start).filter((record) => record.type === "tool_execution_end" && record.toolName === toolName);
+      return ends.at(-1)?.result?.content?.map((block) => block?.text ?? "").join("") ?? "";
+    };
+    const spawned = await promptTool("delegated child ok", "spawn_child_process");
+    assert.match(spawned, /child process started for sub-proc-child-2/);
+    let status = null;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const done = simulator.inferenceRequests().some((call) => lastUserText(call.body) === "child process task");
+      if (done) break;
+      await sleep(200);
+    }
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const raw = await promptTool("child status 2", "child_process_status");
+      try { status = JSON.parse(raw); } catch { status = null; }
+      if (status?.messages?.some((message) => message.text.includes("child process done"))) break;
+      await sleep(250);
+    }
+    assert.ok(status, "the child process status was not readable");
+    const childDone = status.messages.find((message) => message.text.includes("child process done"));
+    assert.ok(childDone, `the delegated child process did not answer through the Gateway: ${redact(JSON.stringify(status.messages))}`);
+    assert.equal(childDone.provider, "gateway");
+    assert.equal(childDone.model, ID_RESP_A);
+    assert.equal(childDone.stopReason, "stop");
+    const childTaskCall = simulator.inferenceRequests().find((call) => lastUserText(call.body) === "child process task");
+    assert.ok(childTaskCall, "the delegated child process did not reach the Gateway");
+    assert.equal(childTaskCall.authorization, `Bearer ${TOKEN_A}`);
+    assert.equal(childTaskCall.routeId, "route-resp-a");
+    assertNoSecrets(`${status.stdout}\n${status.stderr}`, "child process output");
+    const probeRaw = await promptTool("token probe", "delegation_token_probe");
+    const probe = JSON.parse(probeRaw);
+    assert.ok(Object.keys(probe.matches ?? {}).length > 0, "the token probe inspected no artifact");
+    assert.deepEqual(Object.entries(probe.matches).filter(([, present]) => present).map(([name]) => name), [], "the delegation token leaked into an artifact");
+
+    const holdSpawn = await promptTool("hold child", "spawn_child_process");
+    assert.match(holdSpawn, /child process started for sub-proc-child-1/);
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      if (simulator.inferenceRequests().some((call) => lastUserText(call.body) === "child process hold work")) break;
+      await sleep(200);
+    }
+    assert.ok(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "child process hold work"), "the held child request never reached the Gateway");
+    const originInference = () => originServer.requests.filter((entry) => entry.method === "POST" && entry.url.startsWith("/v1/inference/")).length;
+    const beforeLogout = originInference();
+    const logout = await rpc.prompt("/gateway logout");
+    assert.equal(logout.notifications.some((notification) => /Gateway disconnected from this PI session/.test(notification.message)), true);
+    const delegationDir = gatewayDelegationsDir(path.join(sandbox, "agent"));
+    const grantFiles = fs.existsSync(delegationDir) ? fs.readdirSync(delegationDir).filter((name) => name.endsWith(".json")) : [];
+    assert.ok(grantFiles.length > 0, "no delegation grant was written for the child process");
+    const rawGrants = grantFiles.map((name) => JSON.parse(fs.readFileSync(path.join(delegationDir, name), "utf8")));
+    assert.equal(rawGrants.every((grant) => typeof grant.revokedAt === "number"), true, "parent logout did not durably revoke every delegation grant");
+    assert.equal(readGatewaySessionPolicy("sub-proc-parent"), false, "parent logout did not clear its durable Gateway policy");
+    const childLog = () => {
+      const file = path.join(sandbox, "child-sub-proc-child-1.json");
+      return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+    };
+    let held = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      held = childLog();
+      if (held?.messages?.length >= 2) break;
+      await sleep(250);
+    }
+    assert.ok(held && held.messages.length >= 2, `the held child did not finish after revocation: ${redact(JSON.stringify(held?.messages ?? []))}`);
+    const cancelledMessage = held.messages[0];
+    assert.equal(["aborted", "error"].includes(cancelledMessage.stopReason), true, "the in-flight child work was not cancelled");
+    assert.match(`${cancelledMessage.errorMessage ?? ""} ${cancelledMessage.text ?? ""}`, /cancel/i);
+    const afterLogoutMessage = held.messages.at(-1);
+    assert.equal(afterLogoutMessage.stopReason, "error", "the post-logout child request was not denied");
+    assert.match(afterLogoutMessage.errorMessage ?? "", /Gateway delegation for this session is no longer valid|Gateway access is configured/);
+    assert.equal(afterLogoutMessage.errorMessage.includes(TOKEN_A), false);
+    const afterLogout = originInference();
+    assert.equal(afterLogout, beforeLogout, "a request carrying the old credential left after the parent logout");
+    assert.equal(originServer.requests.slice(originBase).some((entry) => entry.method === "POST" && entry.url.startsWith("/v1/chat/completions")), false, "a direct provider request left during the delegated flow");
+    if (holdGate) holdGate.release();
+    const closed = await rpc.close();
+    assertNoSecrets(JSON.stringify(closed.records), "child process parent records");
+    console.log("  delegated child process grant, revocation and cancellation ok");
+  } catch (error) {
+    if (holdGate) holdGate.release();
+    await rpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+}
+
+console.log("gateway subagents real PI: forged session header resolves no credential");
+{
+  const rpc = createRpcSession({ sessionId: "sub-forged", env: piEnv(), flags: noToolsFlags, label: "subagents-rpc-forged" });
+  try {
+    const status = await rpc.prompt("/gateway status");
+    assert.equal(status.notifications.some((notification) => /Configure a Gateway device credential with \/gateway login/.test(notification.message)), true, `a forged session header resolved a credential: ${redact(JSON.stringify(status.notifications))}`);
+    assert.equal(status.notifications.some((notification) => /Connected to/.test(notification.message)), false);
+    assert.equal(readGatewaySessionPolicy("sub-forged"), false, "a forged session acquired a durable Gateway policy");
+    const policyDir = path.join(sandbox, "agent", "gateway", "policy");
+    const forgedPolicyFile = path.join(policyDir, `${createHash("sha256").update("sub-forged").digest("hex")}.json`);
+    assert.equal(fs.existsSync(forgedPolicyFile), false);
+    await rpc.setModel("luna", "fallback");
+    const mark = simulator.inferenceRequests().length;
+    const run = await rpc.promptAndSettle("forged header probe", 30_000);
+    assert.equal(simulator.inferenceRequests().length, mark, "a forged session header reached the Gateway");
+    const message = assistantEnds(rpc, run.start).at(-1);
+    assert.equal(message.stopReason, "error");
+    assert.match(message.errorMessage, /Gateway access is configured/);
+    assert.match(message.errorMessage, /Direct providers stay unused/);
+    await rpc.close();
+    console.log("  forged session header resolved no credential ok");
+  } catch (error) {
+    await rpc.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+console.log("gateway subagents real PI: durable gateway policy fails closed without catalog or credential");
+{
+  const directEnv = () => {
+    const env = piEnv();
+    delete env.PI_GATEWAY_URL;
+    return env;
+  };
+  const rpc = createRpcSession({ sessionId: "sub-failclosed", env: directEnv(), flags: noToolsFlags, label: "subagents-rpc-failclosed" });
+  try {
+    await rpc.refreshCatalog();
+    assert.equal(readGatewaySessionPolicy("sub-failclosed"), true, "an established Gateway profile did not mark the durable policy");
+    const unauthorize = { active: false };
+    originServer.setIntercept((record) => {
+      if (!unauthorize.active || record.method !== "GET" || !record.url.startsWith("/v1/models")) return undefined;
+      return { status: 401, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: { code: "unauthorized", message: "Synthetic credential revoked.", retryable: false } }) };
+    });
+    unauthorize.active = true;
+    const refresh = await rpc.prompt("/gateway refresh");
+    unauthorize.active = false;
+    originServer.clearIntercept();
+    assert.equal(refresh.notifications.some((notification) => /Gateway request failed|unauthorized|reauthenticate/i.test(notification.message)), true, "the unauthorized refresh was not reported");
+    assert.equal(readGatewaySessionPolicy("sub-failclosed"), true, "an authorization loss is not an intentional logout and must keep the Gateway policy");
+    await rpc.setModel("luna", "fallback");
+    const mark = simulator.inferenceRequests().length;
+    const originPosts = originServer.requests.filter((entry) => entry.method === "POST").length;
+    const run = await rpc.promptAndSettle("fail closed probe", 30_000);
+    assert.equal(simulator.inferenceRequests().length, mark, "the fail-closed fallback reached the Gateway");
+    assert.equal(originServer.requests.filter((entry) => entry.method === "POST").length, originPosts, "the fail-closed fallback sent a provider request");
+    const message = assistantEnds(rpc, run.start).at(-1);
+    assert.equal(message.stopReason, "error");
+    assert.match(message.errorMessage, /Gateway access is configured/);
+    assert.match(message.errorMessage, /Direct providers stay unused/);
+    await rpc.close();
+    console.log("  fail-closed fallback blocked during cleared catalog and lost credential ok");
+  } catch (error) {
+    await rpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+
+  const seedRpc = createRpcSession({ sessionId: "sub-credloss", env: directEnv(), flags: noToolsFlags, label: "subagents-rpc-credloss-seed" });
+  try {
+    await seedRpc.refreshCatalog();
+    assert.equal(readGatewaySessionPolicy("sub-credloss"), true, "the Gateway policy was not established before credential loss");
+  } finally {
+    await seedRpc.close().catch(() => undefined);
+  }
+  const stored = JSON.parse(fs.readFileSync(vaultFile, "utf8"));
+  delete stored["pi.gateway.device.v1"][`credential:${accountA}`];
+  fs.writeFileSync(vaultFile, JSON.stringify(stored), { mode: 0o600 });
+  const credRpc = createRpcSession({ sessionId: "sub-credloss", env: directEnv(), flags: noToolsFlags, label: "subagents-rpc-credloss" });
+  try {
+    await credRpc.setModel("luna", "fallback");
+    const mark = simulator.inferenceRequests().length;
+    const originPosts = originServer.requests.filter((entry) => entry.method === "POST").length;
+    const run = await credRpc.promptAndSettle("credential loss probe", 30_000);
+    assert.equal(simulator.inferenceRequests().length, mark, "the credential-loss fallback reached the Gateway");
+    assert.equal(originServer.requests.filter((entry) => entry.method === "POST").length, originPosts, "the credential-loss fallback sent a provider request");
+    const message = assistantEnds(credRpc, run.start).at(-1);
+    assert.equal(message.stopReason, "error");
+    assert.match(message.errorMessage, /Gateway access is configured|Gateway has no active profile/);
+    await credRpc.close();
+    console.log("  fail-closed fallback blocked on credential loss ok");
+  } catch (error) {
+    await credRpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+
+  const gate = createGate();
+  const gated = { active: true };
+  originServer.setIntercept(async (record) => {
+    if (gated.active && record.method === "GET" && (record.url.startsWith("/v1/models") || record.url.startsWith("/v1/providers"))) await gate.promise;
+    return undefined;
+  });
+  simulator.setInference((call) => {
+    if (lastUserText(call.body).includes("refresh in progress probe")) return sseResponse(responsesSseText("refresh route ok", "resp_refreshload"));
+    return sseResponse(responsesSseText("unexpected", "resp_other"));
+  });
+  const loadRpc = createRpcSession({ sessionId: "sub-refreshload", env: directEnv(), flags: noToolsFlags, label: "subagents-rpc-refreshload" });
+  try {
+    const originBase = originServer.requests.length;
+    await loadRpc.setModel("luna", "fallback");
+    const start = loadRpc.records.length;
+    await loadRpc.request({ type: "prompt", message: "refresh in progress probe" }, 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(originServer.requests.slice(originBase).some((entry) => entry.method === "POST" && entry.url.startsWith("/v1/chat/completions")), false, "the fallback used a direct provider while the catalog refresh was in progress");
+    assert.equal(originServer.requests.slice(originBase).some((entry) => entry.method === "POST" && entry.url.startsWith("/v1/inference/")), false, "the fallback sent a Gateway request before the catalog refresh completed");
+    gate.release();
+    await loadRpc.waitFor((record) => record.type === "agent_settled", { fromIndex: start, timeoutMs: 30_000, label: "refresh in progress settle" });
+    const message = assistantEnds(loadRpc, start).at(-1);
+    assert.equal(message.stopReason, "stop");
+    assert.equal(message.provider, "gateway");
+    assert.equal(messageText(message), "refresh route ok");
+    await loadRpc.close();
+    console.log("  fallback waited for the authorized refresh instead of a direct provider ok");
+  } catch (error) {
+    gate.release();
+    await loadRpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    gated.active = false;
+    gate.release();
+    originServer.clearIntercept();
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
   }
 }
 

@@ -6,14 +6,19 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
+import { GATEWAY_DELEGATION_ENV, requestGatewayDelegationToken } from "../../gateway/delegation.js";
 
 interface ChildMessage {
   role?: unknown;
   content?: unknown;
   stopReason?: unknown;
   errorMessage?: unknown;
+  provider?: unknown;
+  model?: unknown;
 }
 
 function assistantText(message: ChildMessage | undefined): string {
@@ -24,7 +29,154 @@ function assistantText(message: ChildMessage | undefined): string {
     .join("");
 }
 
+interface ChildProcessHandle {
+  child: ChildProcessWithoutNullStreams;
+  stdout: string;
+  stderr: string;
+  records: Record<string, unknown>[];
+  pending: Map<string, { resolve: (value: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }>;
+  sequence: number;
+  settledWaiters: (() => void)[];
+  request(payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>>;
+  waitSettled(timeoutMs?: number): Promise<void>;
+}
+
 export default function gatewaySubagentSpawnExtension(pi: ExtensionAPI): void {
+  const childProcesses = new Map<string, ChildProcessHandle>();
+  const issuedTokens = new Set<string>();
+
+  function childExecutable(): string | undefined {
+    const configured = process.env.PI_GATEWAY_TEST_PI_CLI;
+    if (configured && existsSync(configured)) return configured;
+    const argvPath = process.argv[1];
+    return argvPath && existsSync(argvPath) && argvPath.endsWith("cli.js") ? argvPath : undefined;
+  }
+
+  function startChildProcess(sessionId: string, prompt: string, cwd: string): ChildProcessHandle | string {
+    const cli = childExecutable();
+    if (!cli) return "child PI CLI is unavailable for the test spawn";
+    if (childProcesses.has(sessionId)) return `child process already running: ${sessionId}`;
+    return sessionId;
+  }
+
+  function childLogPath(sessionId: string): string | undefined {
+    const dir = process.env.PI_GATEWAY_TEST_CHILD_LOG_DIR;
+    if (!dir) return undefined;
+    return join(dir, `child-${sessionId}.json`);
+  }
+
+  function snapshot(status: Record<string, unknown>): void {
+    const dir = process.env.PI_GATEWAY_TEST_CHILD_LOG_DIR;
+    if (!dir) return;
+    try {
+      mkdirSync(dir, { recursive: true });
+      const file = childLogPath(String(status.sessionId));
+      if (file) writeFileSync(file, JSON.stringify(status), { mode: 0o600 });
+    } catch {
+      // Child evidence capture is best effort.
+    }
+  }
+
+  function statusOf(sessionId: string, handle: ChildProcessHandle | undefined): Record<string, unknown> {
+    if (!handle) return { sessionId, missing: true };
+    const messages = handle.records
+      .filter((record) => record.type === "message_end" && (record.message as { role?: unknown } | undefined)?.role === "assistant")
+      .map((record) => record.message as ChildMessage)
+      .map((message) => ({
+        provider: message.provider, model: message.model, stopReason: message.stopReason,
+        errorMessage: typeof message.errorMessage === "string" ? message.errorMessage.slice(0, 400) : undefined,
+        text: assistantText(message),
+      }));
+    const settled = handle.records.filter((record) => record.type === "agent_settled").length;
+    return {
+      sessionId, exited: handle.child.exitCode !== null, settled, messages,
+      stdout: handle.stdout.slice(-32_000), stderr: handle.stderr.slice(-32_000),
+    };
+  }
+
+  function createHandle(sessionId: string, cli: string, prompt: string, cwd: string, token: string, followUpPrompt?: string): ChildProcessHandle | string {
+    const env = { ...process.env, [GATEWAY_DELEGATION_ENV]: token };
+    delete env.PI_GATEWAY_URL;
+    const child = spawn(process.execPath, [cli, "--mode", "rpc", "--offline", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-tools", "--session-id", sessionId], {
+      cwd, env, stdio: ["pipe", "pipe", "pipe"],
+    });
+    const pending = new Map<string, { resolve: (value: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }>();
+    let settleWaiters: (() => void)[] = [];
+    const handle: ChildProcessHandle = {
+      child, stdout: "", stderr: "", records: [], pending, sequence: 0, settledWaiters: settleWaiters,
+      waitSettled(timeoutMs = 20_000) {
+        const existing = handle.records.filter((record) => record.type === "agent_settled").length;
+        if (existing > 0) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, timeoutMs);
+          settleWaiters.push(() => { clearTimeout(timer); resolve(); });
+        });
+      },
+      request(payload, timeoutMs = 25_000) {
+        const id = payload.id ?? `child-request-${++handle.sequence}`;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error(`child process ${payload.type} timed out`));
+          }, timeoutMs);
+          pending.set(id, { resolve, timer });
+          child.stdin.write(`${JSON.stringify({ ...payload, id })}\n`);
+        });
+      },
+    };
+    let buffer = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      handle.stdout += chunk;
+      buffer += chunk;
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+        let record: Record<string, unknown>;
+        try { record = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+        handle.records.push(record);
+        if (record.type === "agent_settled") {
+          for (const waiter of settleWaiters.splice(0)) waiter();
+        }
+        snapshot(statusOf(sessionId, handle));
+        if (record.type === "response" && typeof record.id === "string" && pending.has(record.id)) {
+          const entry = pending.get(record.id)!;
+          clearTimeout(entry.timer);
+          pending.delete(record.id);
+          entry.resolve(record);
+        }
+      }
+    });
+    child.stderr.on("data", (chunk: string) => { handle.stderr += chunk; snapshot(statusOf(sessionId, handle)); });
+    child.once("exit", () => {
+      for (const entry of pending.values()) clearTimeout(entry.timer);
+      pending.clear();
+      for (const waiter of settleWaiters.splice(0)) waiter();
+      snapshot(statusOf(sessionId, handle));
+    });
+    childProcesses.set(sessionId, handle);
+    void (async () => {
+      try {
+        await handle.request({ type: "set_model", provider: "fallback", modelId: "luna" });
+        await handle.request({ type: "prompt", message: prompt });
+        if (followUpPrompt) {
+          await handle.waitSettled();
+          await handle.request({ type: "prompt", message: followUpPrompt });
+        }
+      } catch {
+        // The status tool reports the failure through the captured records.
+      }
+    })();
+    return handle;
+  }
+
+  function handleFor(sessionId: string): ChildProcessHandle | undefined {
+    return childProcesses.get(sessionId);
+  }
+
   pi.registerTool({
     name: "spawn_child",
     label: "Spawn Child",
@@ -96,5 +248,102 @@ export default function gatewaySubagentSpawnExtension(pi: ExtensionAPI): void {
         }
       }
     },
+  });
+
+  pi.registerTool({
+    name: "spawn_child_process",
+    label: "Spawn Child Process",
+    description: "Spawn a separate child PI process holding a delegation grant for the parent session.",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "Child process session id." }),
+      prompt: Type.String({ description: "Child prompt." }),
+      followUpPrompt: Type.Optional(Type.String({ description: "Prompt sent after the first child run settles." })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const cli = childExecutable();
+      if (!cli) return { isError: true, content: [{ type: "text", text: startChildProcess(params.sessionId, params.prompt, ctx.cwd) as string }] };
+      if (childProcesses.has(params.sessionId)) return { isError: true, content: [{ type: "text", text: `child process already running: ${params.sessionId}` }] };
+      const issued = await requestGatewayDelegationToken(ctx.sessionManager.getSessionId());
+      if (!issued) return { isError: true, content: [{ type: "text", text: "delegation is unavailable for this session" }] };
+      issuedTokens.add(issued.token);
+      const started = createHandle(params.sessionId, cli, params.prompt, ctx.cwd, issued.token, typeof params.followUpPrompt === "string" ? params.followUpPrompt : undefined);
+      if (typeof started === "string") return { isError: true, content: [{ type: "text", text: started }] };
+      return { content: [{ type: "text", text: `child process started for ${params.sessionId}` }], details: { sessionId: params.sessionId } };
+    },
+  });
+
+  pi.registerTool({
+    name: "child_process_prompt",
+    label: "Child Process Prompt",
+    description: "Send one prompt to a running child PI process.",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "Child process session id." }),
+      message: Type.String({ description: "Prompt message." }),
+    }),
+    async execute(_toolCallId, params) {
+      const handle = handleFor(params.sessionId);
+      if (!handle) return { isError: true, content: [{ type: "text", text: `unknown child process: ${params.sessionId}` }] };
+      try {
+        await handle.request({ type: "prompt", message: params.message }, 10_000);
+        return { content: [{ type: "text", text: `prompt sent to ${params.sessionId}` }] };
+      } catch (error) {
+        return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : "child prompt failed" }] };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "child_process_status",
+    label: "Child Process Status",
+    description: "Read the captured child process session outcome without secrets.",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "Child process session id." }),
+    }),
+    async execute(_toolCallId, params) {
+      const handle = handleFor(params.sessionId);
+      if (!handle) return { isError: true, content: [{ type: "text", text: `unknown child process: ${params.sessionId}` }] };
+      return { content: [{ type: "text", text: JSON.stringify(statusOf(params.sessionId, handle)) }] };
+    },
+  });
+
+  pi.registerTool({
+    name: "stop_child_process",
+    label: "Stop Child Process",
+    description: "Stop a child PI process started by this extension.",
+    parameters: Type.Object({
+      sessionId: Type.String({ description: "Child process session id." }),
+    }),
+    async execute(_toolCallId, params) {
+      const handle = handleFor(params.sessionId);
+      if (!handle) return { content: [{ type: "text", text: `no child process: ${params.sessionId}` }] };
+      handle.child.kill("SIGTERM");
+      const timer = setTimeout(() => { try { handle.child.kill("SIGKILL"); } catch { /* already gone */ } }, 1_000);
+      timer.unref?.();
+      childProcesses.delete(params.sessionId);
+      return { content: [{ type: "text", text: `stopped ${params.sessionId}` }] };
+    },
+  });
+
+  pi.registerTool({
+    name: "delegation_token_probe",
+    label: "Delegation Token Probe",
+    description: "Report whether any issued delegation token appears among candidate hex strings per artifact.",
+    parameters: Type.Object({
+      hex64ByArtifact: Type.Record(Type.String(), Type.Array(Type.String())),
+    }),
+    async execute(_toolCallId, params) {
+      const matches: Record<string, boolean> = {};
+      for (const [name, candidates] of Object.entries(params.hex64ByArtifact ?? {})) {
+        matches[name] = Array.isArray(candidates) && candidates.some((candidate) => issuedTokens.has(candidate));
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ matches }) }] };
+    },
+  });
+
+  pi.on("session_shutdown", () => {
+    for (const handle of childProcesses.values()) {
+      try { handle.child.kill("SIGTERM"); } catch { /* already gone */ }
+    }
+    childProcesses.clear();
   });
 }
