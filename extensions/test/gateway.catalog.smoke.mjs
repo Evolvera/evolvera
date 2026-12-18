@@ -606,5 +606,58 @@ console.log("gateway catalog smoke: provider publication and authorization");
   console.log("  provider ok");
 }
 
+console.log("gateway catalog smoke: late response after profile switch");
+{
+  const profileKeyA = { origin: ORIGIN, account: "e".repeat(64), credential: tokenA };
+  const profileKeyB = { origin: ORIGIN, account: "f".repeat(64), credential: tokenB };
+  const simulator = createGatewaySimulator({
+    accounts: [
+      { credential: tokenA, profile: profileA, providers: providersA, routes: [routeClaudeDirect], revision: "rev-sw-1" },
+      { credential: tokenB, profile: profileB, providers: [{ id: "anthropic", health: "healthy", operations: ["messages"] }], routes: [{ ...routeClaudeDirect, route_id: "route-anthropic-b1" }], revision: "rev-sw-b1" },
+    ],
+  });
+  const store = new GatewayCatalogStore();
+  let activeProfile = profileKeyA;
+  const discover = (client, profile) => store.discover({
+    client,
+    profile,
+    signal: new AbortController().signal,
+    isProfileActive: () => activeProfile.account === profile.account,
+  });
+  const clientA = clientFor(simulator, tokenA);
+  const firstA = await discover(clientA, profileKeyA);
+  assert.equal(firstA.status, "updated");
+  store.commit(firstA.snapshot);
+  simulator.setCatalog(tokenA, { revision: "rev-sw-2", routes: [routeClaudeDirect, routeClaudeOpenRouter] });
+  const gate = createGate();
+  let entered = false;
+  let resolveEntered;
+  const enteredPromise = new Promise((resolve) => { resolveEntered = resolve; });
+  const slowClient = clientFor(simulator, tokenA, withInterceptor(simulator.fetch, async (input, init) => {
+    if (!entered && String(input) === `${ORIGIN}/v1/models`) {
+      entered = true;
+      resolveEntered();
+      await gate.promise;
+      return simulator.fetch(input, { ...init, signal: undefined });
+    }
+    return undefined;
+  }));
+  const lateA = discover(slowClient, profileKeyA);
+  await enteredPromise;
+  activeProfile = profileKeyB;
+  store.invalidate({ clearSnapshot: true, account: profileKeyA.account, origin: profileKeyA.origin });
+  const switched = await discover(clientFor(simulator, tokenB), profileKeyB);
+  assert.equal(switched.status, "updated");
+  store.commit(switched.snapshot);
+  gate.release();
+  const lateOutcome = await lateA;
+  assert.equal(lateOutcome.status, "stale");
+  assert.equal(lateOutcome.snapshot, undefined);
+  assert.equal(store.current.profile.account, profileKeyB.account);
+  assert.deepEqual(store.models().map((model) => model.route.route_id), ["route-anthropic-b1"]);
+  assert.equal(store.models().some((model) => model.route.route_id === routeClaudeDirect.route_id), false, "late response from the previous person reappeared");
+  console.log("  late profile switch discard ok");
+}
+
 assert.equal(sandbox.startsWith("/"), true);
 console.log("gateway catalog smoke: PASS");
