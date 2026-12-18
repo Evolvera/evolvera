@@ -53,6 +53,17 @@ class TestFileVault implements GatewayVault {
   }
 }
 
+function ledgerRecorder(file: string | undefined): ((record: unknown) => void) | undefined {
+  if (!file) return undefined;
+  return (record) => {
+    try {
+      fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+    } catch {
+      // Ledger recording is best-effort test evidence.
+    }
+  };
+}
+
 export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
   // Test-only override: the synthetic HTTPS simulator listens on loopback
   // 127.0.0.1. The production entry point never enables allowLoopback.
@@ -73,5 +84,8 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
       return baseFetch(input, init);
     };
   }
-  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}) })(pi);
+  const extension = createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}) });
+  const record = ledgerRecorder(process.env.PI_GATEWAY_TEST_LEDGER_FILE);
+  if (record) extension.inferenceLedger.onChange(record);
+  extension(pi);
 }

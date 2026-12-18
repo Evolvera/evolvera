@@ -29,6 +29,7 @@ import {
   type GatewayFailureDescription,
   type GatewayStreamTrace,
 } from "./inference-transport.js";
+import { isValidGatewaySessionId } from "./delegation.js";
 import {
   createJsonScanState,
   extractGatewayJsonError,
@@ -67,9 +68,16 @@ function combineSignals(signals: Array<AbortSignal | undefined>): AbortSignal | 
   return AbortSignal.any(present);
 }
 
+export interface GatewayInferenceSessionInfo {
+  readonly sessionId: string;
+  readonly parentSessionId?: string;
+  readonly delegated?: boolean;
+}
+
 export interface GatewayInferenceHost {
   readonly ledger: GatewayInferenceLedger;
   signal?(): AbortSignal | undefined;
+  session?(): GatewayInferenceSessionInfo | undefined;
   fetchImpl?: typeof fetch;
   limits?: Partial<GatewayInferenceLimits>;
   timeoutMs?: number;
@@ -445,6 +453,28 @@ export function createGatewayInferenceStream(
 ): any {
   const stream = new AssistantMessageEventStream();
   const ledger = hosts.inference.ledger;
+  let sessionInfo: GatewayInferenceSessionInfo | undefined;
+  try {
+    sessionInfo = hosts.inference.session?.();
+  } catch {
+    sessionInfo = undefined;
+  }
+  const requestedSessionId = isRecord(options) && typeof options.sessionId === "string" && isValidGatewaySessionId(options.sessionId)
+    ? options.sessionId
+    : undefined;
+  const sessionId = requestedSessionId ?? sessionInfo?.sessionId;
+  const ownerSessionId = sessionInfo
+    ? (sessionInfo.delegated ? sessionInfo.parentSessionId ?? sessionInfo.sessionId : sessionInfo.sessionId)
+    : undefined;
+  const delegated = !!ownerSessionId && !!sessionId && sessionId !== ownerSessionId;
+  const parentSessionId = delegated ? ownerSessionId : undefined;
+  const sessionPatch = sessionId
+    ? {
+      sessionId,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(delegated ? { delegated: true } : {}),
+    }
+    : {};
   const limits: GatewayInferenceLimits = { ...GATEWAY_INFERENCE_LIMITS, ...(hosts.inference.limits ?? {}) };
   const id = randomUUID();
   const requestId = randomUUID();
@@ -470,7 +500,7 @@ export function createGatewayInferenceStream(
   const failLocal = (code: string, reason: string, decision?: "none" | "reauthenticate" | "review-access" | "review-budget"): void => {
     const ctx: GatewayFailureContext = { requestId, route: routeRef, usage: GATEWAY_INFERENCE_UNREPORTED_USAGE };
     const description = describeGatewayLocalDenial(code, reason, ctx, decision ?? "none");
-    ledger.register({ id, requestId, route: routeRef, mode: "local" });
+    ledger.register({ id, requestId, route: routeRef, mode: "local", ...sessionPatch });
     ledger.update(id, { status: "error", logicalId: requestId, diagnostic: description.diagnostic });
     push({ type: "error", reason: "error", error: buildTerminalError(model, baseAssistantMessage(model, "error"), "error", description.message, description.diagnostic) });
     end();
@@ -552,7 +582,7 @@ export function createGatewayInferenceStream(
       ...(effectiveSignal ? { effectiveSignal } : {}),
     };
     attemptRef = attempt;
-    ledger.register({ id, requestId, route: routeRef, account: profile.account, mode: "stream" });
+    ledger.register({ id, requestId, route: routeRef, account: profile.account, mode: "stream", ...sessionPatch });
 
     const usageForLedger = (): GatewayInferenceUsageInfo => attempt.trace.usageReported ? attempt.trace.reportedUsage : GATEWAY_INFERENCE_UNREPORTED_USAGE;
     const finishRecord = (patch: Record<string, unknown>): void => {
@@ -773,7 +803,7 @@ export function createGatewayInferenceStream(
             diagnostic: description.diagnostic,
           });
         } else {
-          ledger.register({ id, requestId, route: routeRef, mode: "local" });
+          ledger.register({ id, requestId, route: routeRef, mode: "local", ...sessionPatch });
           ledger.update(id, { status: "error", logicalId: requestId, diagnostic: description.diagnostic });
         }
       } catch {
