@@ -1,5 +1,6 @@
 import { GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID } from "./contract.js";
 import type { GatewayInferenceDiagnostic } from "./inference-state.js";
+import { gatewayPolicyActive } from "./delegation.js";
 
 const VIRTUAL_MODEL_API = "pi-virtual";
 const ALTERNATIVE_PLAN_SYMBOL = Symbol.for("pi.gateway.alternativePlans");
@@ -102,12 +103,37 @@ function gatewayCredentialReady(registry: GatewayRegistryLike, models: readonly 
   return false;
 }
 
-/** Gateway access governs fallback and delegation only while corporate access is configured or authorized. */
-export function gatewayAccessActive(registry: GatewayRegistryLike | undefined, env: Record<string, string | undefined> = process.env): boolean {
-  if (gatewayModeConfigured(env)) return true;
+/**
+ * Gateway access governs fallback while the corporate origin is configured, the session carries a
+ * durable Gateway policy, or the registry publishes authorized Gateway routes. A session Gateway
+ * policy keeps access fail-closed while the catalog or credential is temporarily unavailable.
+ */
+export function gatewayAccessActive(
+  registry: GatewayRegistryLike | undefined,
+  env: Record<string, string | undefined> = process.env,
+  policy = false,
+): boolean {
+  if (policy || gatewayModeConfigured(env)) return true;
   if (!registry) return false;
   const models = gatewayAuthorizedModels(registry);
   return models.length > 0 && gatewayCredentialReady(registry, models);
+}
+
+export interface GatewayPolicyContextLike {
+  sessionManager?: { getSessionId?(): string; getHeader?(): { parentSession?: unknown } | null | undefined };
+}
+
+/** Durable Gateway policy of the requesting session, inherited from a validated ancestor session. */
+export function gatewayPolicyForContext(ctx: unknown): boolean {
+  try {
+    const sessionManager = (ctx as GatewayPolicyContextLike | undefined)?.sessionManager;
+    const sessionId = sessionManager?.getSessionId?.();
+    const header = sessionManager?.getHeader?.();
+    const parentSession = typeof header?.parentSession === "string" ? header.parentSession : undefined;
+    return gatewayPolicyActive(sessionId, parentSession);
+  } catch {
+    return false;
+  }
 }
 
 export function gatewayFallbackChain(registry: GatewayRegistryLike | undefined): readonly GatewayFallbackStep[] {

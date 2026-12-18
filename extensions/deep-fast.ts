@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { gatewayAccessActive } from "./gateway/access";
+import { gatewayAccessActive, gatewayPolicyForContext } from "./gateway/access";
 
 // Deep fast is a speed preference for the subagents that do the bulk of the work. It leaves the
 // configured model setup alone: the chains keep their configured primaries, and this mode only
@@ -136,7 +136,7 @@ export default function deepFast(pi: ExtensionAPI, settingsPath = () => join(get
       const arg = rawArgs.trim().toLowerCase();
       const enabled = deepFastEnabled(settingsPath());
       const ready = fastModelUsable(ctx.modelRegistry);
-      const gateway = gatewayAccessActive(ctx.modelRegistry as never);
+      const gateway = gatewayAccessActive(ctx.modelRegistry as never, process.env, gatewayPolicyForContext(ctx));
       const show = () => ctx.ui.notify(
         gateway
           ? `Deep fast: ${enabled ? "ON" : "OFF"} · inactive while Gateway access is configured; subagents use the authorized Gateway routes`

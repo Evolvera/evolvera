@@ -4,7 +4,7 @@ import { VIRTUAL_MODEL_STATE_ENTRY, type ExtensionAPI, type ModelRegistry } from
 import { resolveDeepFastChain } from "./deep-fast";
 import {
   classifyGatewayFallback, gatewayAccessActive, gatewayAccessBlockedMessage, gatewayFallbackChain,
-  recordGatewayAlternativePlan, refreshGatewayCatalog,
+  gatewayPolicyForContext, recordGatewayAlternativePlan, refreshGatewayCatalog,
 } from "./gateway/access";
 
 type Level = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -92,8 +92,9 @@ function effectiveFallbackChain(
   chainId: string,
   configuredChain: FallbackChain,
   registry: ModelRegistry | undefined,
+  policy: boolean,
 ): FallbackChain {
-  if (gatewayAccessActive(registry as never)) return gatewayFallbackChain(registry as never) as unknown as FallbackChain;
+  if (gatewayAccessActive(registry as never, process.env, policy)) return gatewayFallbackChain(registry as never) as unknown as FallbackChain;
   return resolveDeepFastChain(chainId, configuredChain, registry);
 }
 
@@ -208,7 +209,7 @@ export default function modelFallbackExtension(pi: ExtensionAPI): void {
             const desiredLevel = step.level === "inherit" ? request.thinkingLevel : step.level;
             return { model, thinkingLevel: clampThinkingLevel(model, desiredLevel as any), state: routedState };
           };
-          if (gatewayAccessActive(registry as never)) {
+          if (gatewayAccessActive(registry as never, process.env, gatewayPolicyForContext(ctx))) {
             const blocked = (unavailable: string[]) => new Error(gatewayAccessBlockedMessage(
               unavailable.length
                 ? `Fallback chain '${id}' has no eligible Gateway route: ${unavailable.join("; ")}.`
@@ -246,7 +247,7 @@ export default function modelFallbackExtension(pi: ExtensionAPI): void {
     // route() does, with the same registry.
     let settleRegistry: ModelRegistry | undefined;
     try { settleRegistry = ctx.modelRegistry; } catch { settleRegistry = lastKnownGoodRegistry; }
-    const chain = effectiveFallbackChain(chainId, configuredChain, settleRegistry);
+    const chain = effectiveFallbackChain(chainId, configuredChain, settleRegistry, gatewayPolicyForContext(ctx));
 
     let branch: any[];
     try {
