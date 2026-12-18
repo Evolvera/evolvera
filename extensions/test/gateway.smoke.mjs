@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { establishIsolation, sandboxRoot } from "./lib/isolated-test.mjs";
-import { loadJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
+import { createSdkJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
 
 await establishIsolation(import.meta.url);
 const repoRoot = path.resolve(import.meta.dirname, "../..");
@@ -14,8 +14,7 @@ const originalAllowed = process.env.PI_GATEWAY_ALLOWED_ORIGINS;
 const sdkRoot = resolvePiSdkRoot(import.meta.url);
 const sdk = await import(pathToFileURL(path.join(sdkRoot, "dist/index.js")).href);
 const { loadExtensions } = await import(pathToFileURL(path.join(sdkRoot, "dist/core/extensions/loader.js")).href);
-const { createJiti } = await loadJiti(import.meta.url);
-const jiti = createJiti(import.meta.url, { fsCache: false });
+const jiti = await createSdkJiti(import.meta.url);
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { GatewayClient, GatewayError } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
 const { createGatewayExtension } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));

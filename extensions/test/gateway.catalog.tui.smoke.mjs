@@ -8,7 +8,7 @@ import {
   networkGuardEnvironment,
   sandboxRoot,
 } from "./lib/isolated-test.mjs";
-import { loadJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
+import { createSdkJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
 import {
   assertGatewaySettingsUnchanged,
   createTestCertificate,
@@ -25,8 +25,7 @@ const sandbox = sandboxRoot();
 const ptyDriverPath = path.join(repoRoot, "extensions/test/lib/pty-session.py");
 const vaultExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway-test-vault-extension.ts");
 const piCliPath = path.join(resolvePiSdkRoot(import.meta.url), "dist/bundle/cli.js");
-const { createJiti } = await loadJiti(import.meta.url);
-const jiti = createJiti(import.meta.url, { fsCache: false });
+const jiti = await createSdkJiti(import.meta.url);
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { projectGatewayCatalog, GATEWAY_CATALOG_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
 

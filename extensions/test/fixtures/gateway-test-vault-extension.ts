@@ -57,5 +57,21 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
   // Test-only override: the synthetic HTTPS simulator listens on loopback
   // 127.0.0.1. The production entry point never enables allowLoopback.
   const vault = process.env.PI_GATEWAY_TEST_VAULT_KIND === "native" ? new NativeGatewayVault() : new TestFileVault();
-  createGatewayExtension({ vault, allowLoopback: true })(pi);
+  const timeoutMs = Number(process.env.PI_GATEWAY_TEST_INFERENCE_TIMEOUT_MS);
+  const inference = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : undefined;
+  const unexpectedMarker = process.env.PI_GATEWAY_TEST_UNEXPECTED_MARKER;
+  let fetchImpl: typeof fetch | undefined;
+  if (unexpectedMarker) {
+    const baseFetch = globalThis.fetch;
+    fetchImpl = async (input, init) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (body.includes(unexpectedMarker)) {
+        const response = await baseFetch(input, init);
+        await response.body?.cancel().catch(() => undefined);
+        return { get status() { throw new Error("synthetic unexpected failure: internal error overloaded rate limit 429 500 timeout connection refused fetch failed terminated"); } } as unknown as Response;
+      }
+      return baseFetch(input, init);
+    };
+  }
+  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}) })(pi);
 }

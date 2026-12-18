@@ -37,9 +37,25 @@ export interface GatewaySimulatorCatalogPatch {
   routes?: readonly GatewayRoute[];
 }
 
+export interface GatewaySimulatorInferenceCall {
+  provider: string;
+  operation: string;
+  routeId: string | null;
+  idempotencyKey: string | null;
+  requestId: string | null;
+  authorization: string | null;
+  accept: string | null;
+  body: unknown;
+  rawBody: string;
+}
+
+export type GatewaySimulatorInferenceHandler = (call: GatewaySimulatorInferenceCall) => Response | Promise<Response> | undefined;
+
 export interface GatewaySimulator {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   requests(): readonly GatewaySimulatorRequest[];
+  inferenceRequests(): readonly GatewaySimulatorInferenceCall[];
+  setInference(handler: GatewaySimulatorInferenceHandler | undefined): void;
   revoke(credential?: string): void;
   setCatalog(credential: string | undefined, patch: GatewaySimulatorCatalogPatch): void;
   catalog(credential: string | undefined): { revision: string; providers: readonly GatewayProvider[]; routes: readonly GatewayRoute[] } | undefined;
@@ -53,6 +69,7 @@ export interface GatewaySimulatorOptions {
   accounts?: readonly GatewaySimulatorAccount[];
   pageSize?: number;
   revision?: string;
+  inference?: GatewaySimulatorInferenceHandler;
 }
 
 interface SimulatorState {
@@ -156,6 +173,8 @@ function representationEtag(endpoint: string, principal: string, revision: strin
 
 export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): GatewaySimulator {
   const calls: GatewaySimulatorRequest[] = [];
+  const inferenceCalls: GatewaySimulatorInferenceCall[] = [];
+  let inferenceHandler: GatewaySimulatorInferenceHandler | undefined = options.inference;
   const pageSize = Math.max(1, Math.trunc(options.pageSize ?? 100));
   const configuredAccounts: GatewaySimulatorAccount[] = options.accounts
     ? [...options.accounts]
@@ -252,6 +271,30 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
         if (!headers.has("x-gateway-route") || !headers.has("idempotency-key")) {
           return finish(Response.json({ error: { code: "invalid_request", message: "Synthetic request headers are incomplete.", retryable: false } }, { status: 422 }));
         }
+        const segments = url.pathname.slice(`${GATEWAY_API_PREFIX}/inference/`.length).split("/");
+        const provider = decodeURIComponent(segments[0] ?? "");
+        const operation = decodeURIComponent(segments.slice(1).join("/"));
+        const rawBody = typeof init.body === "string"
+          ? init.body
+          : init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+        let body: unknown;
+        try { body = rawBody ? JSON.parse(rawBody) : undefined; } catch { body = undefined; }
+        const inferenceCall: GatewaySimulatorInferenceCall = {
+          provider,
+          operation,
+          routeId: headers.get("x-gateway-route"),
+          idempotencyKey: headers.get("idempotency-key"),
+          requestId: headers.get("x-request-id"),
+          authorization,
+          accept: headers.get("accept"),
+          body,
+          rawBody,
+        };
+        inferenceCalls.push(inferenceCall);
+        if (inferenceHandler) {
+          const scripted = await inferenceHandler(inferenceCall);
+          if (scripted) return finish(scripted);
+        }
         if (headers.get("accept") === "text/event-stream") {
           return finish(new Response('data: {"type":"message","content":"synthetic"}\n\n', { headers: { "content-type": "text/event-stream" } }));
         }
@@ -261,6 +304,12 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
     },
     requests() {
       return calls.map((call) => ({ ...call }));
+    },
+    inferenceRequests() {
+      return inferenceCalls.map((call) => ({ ...call }));
+    },
+    setInference(handler) {
+      inferenceHandler = handler;
     },
     revoke(credential?: string) {
       if (credential) revoked.add(credential);

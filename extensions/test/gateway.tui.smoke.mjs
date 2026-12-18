@@ -9,7 +9,7 @@ import {
   networkGuardEnvironment,
   sandboxRoot,
 } from "./lib/isolated-test.mjs";
-import { loadJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
+import { createSdkJiti, resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
 // The macOS native Keychain helper (extensions/gateway/vault.swift) is not
 // exercised on Linux; macOS native storage remains unverified by this suite.
 import {
@@ -31,8 +31,7 @@ const vaultExtensionPath = path.join(repoRoot, "extensions/test/fixtures/gateway
 // The fixture enables the test-only allowLoopback override for the synthetic
 // HTTPS simulator on 127.0.0.1; production gatewayExtension never enables it.
 const piCliPath = path.join(resolvePiSdkRoot(import.meta.url), "dist/bundle/cli.js");
-const { createJiti } = await loadJiti(import.meta.url);
-const jiti = createJiti(import.meta.url, { fsCache: false });
+const jiti = await createSdkJiti(import.meta.url);
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 
 const tokenA = "synthetic-device-token-a";

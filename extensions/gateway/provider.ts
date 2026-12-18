@@ -1,6 +1,7 @@
 import { GatewayError, type GatewayClient } from "./client.js";
 import type { GatewayCatalogModel, GatewayCatalogProfile, GatewayCatalogStore } from "./catalog.js";
 import { GATEWAY_PROVIDER_ID } from "./contract.js";
+import { createGatewayInferenceLedger, createGatewayInferenceStream, type GatewayInferenceHost } from "./inference.js";
 
 export interface GatewayProviderHost {
   readonly catalog: GatewayCatalogStore;
@@ -9,6 +10,7 @@ export interface GatewayProviderHost {
   clientFor(profile: GatewayCatalogProfile): GatewayClient;
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   onForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
+  readonly inference?: GatewayInferenceHost;
 }
 
 interface RefreshCredentialLike {
@@ -42,57 +44,16 @@ export interface GatewayProvider {
   streamSimple(model: GatewayCatalogModel, context: unknown, options?: unknown): unknown;
 }
 
-function createAssistantErrorStream(model: Partial<GatewayCatalogModel>, message: string) {
-  const queue: unknown[] = [];
-  const waiting: Array<(value: { value: unknown; done: boolean }) => void> = [];
-  let done = false;
-  let resolveResult: (value: unknown) => void = () => undefined;
-  const resultPromise = new Promise((resolve) => { resolveResult = resolve; });
-  const deliver = (event: unknown) => {
-    const waiter = waiting.shift();
-    if (waiter) waiter({ value: event, done: false });
-    else queue.push(event);
-  };
-  const errorMessage = {
-    role: "assistant",
-    content: [],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    stopReason: "error",
-    errorMessage: message,
-    timestamp: Date.now(),
-  };
-  deliver({ type: "error", reason: "error", error: errorMessage });
-  done = true;
-  resolveResult(errorMessage);
-  while (waiting.length) waiting.shift()!({ value: undefined, done: true });
-  return {
-    result: () => resultPromise,
-    end(result?: unknown) {
-      done = true;
-      if (result !== undefined) resolveResult(result);
-      while (waiting.length) waiting.shift()!({ value: undefined, done: true });
-    },
-    async *[Symbol.asyncIterator]() {
-      while (true) {
-        if (queue.length) yield queue.shift();
-        else if (done) return;
-        else {
-          const next = await new Promise<{ value: unknown; done: boolean }>((resolve) => waiting.push(resolve));
-          if (next.done) return;
-          yield next.value;
-        }
-      }
-    },
-  };
-}
-
-const TRANSPORT_ERROR = "Gateway inference transport is not part of this catalog delivery; no request was sent.";
-
 export function createGatewayProvider(host: GatewayProviderHost): GatewayProvider {
-  const stream = (model: GatewayCatalogModel) => createAssistantErrorStream(model, TRANSPORT_ERROR);
+  const inference = host.inference ?? { ledger: createGatewayInferenceLedger() };
+  const inferenceHosts = {
+    catalog: host.catalog,
+    activeProfile: () => host.activeProfile(),
+    isProfileActive: (candidate: GatewayCatalogProfile) => host.isProfileActive(candidate),
+    onUnauthorized: (error: GatewayError, candidate: GatewayCatalogProfile) => host.onUnauthorized(error, candidate),
+    onForbidden: (error: GatewayError, candidate: GatewayCatalogProfile) => host.onForbidden(error, candidate),
+    inference,
+  };
   return {
     id: GATEWAY_PROVIDER_ID,
     name: "Gateway",
@@ -160,7 +121,7 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
         throw error;
       }
     },
-    stream: (model) => stream(model),
-    streamSimple: (model) => stream(model),
+    stream: (model, context, options) => createGatewayInferenceStream(inferenceHosts, model, context, options, false),
+    streamSimple: (model, context, options) => createGatewayInferenceStream(inferenceHosts, model, context, options, true),
   };
 }
