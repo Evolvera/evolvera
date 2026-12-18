@@ -1,7 +1,8 @@
 import { GatewayError, type GatewayClient } from "./client.js";
 import type { GatewayCatalogModel, GatewayCatalogProfile, GatewayCatalogStore } from "./catalog.js";
 import { GATEWAY_PROVIDER_ID } from "./contract.js";
-import { createGatewayInferenceLedger, createGatewayInferenceStream, type GatewayInferenceHost } from "./inference.js";
+import { createGatewayInferenceLedger, type GatewayInferenceHost } from "./inference.js";
+import { createGatewayResilientStream } from "./alternatives.js";
 
 export interface GatewayProviderHost {
   readonly catalog: GatewayCatalogStore;
@@ -121,7 +122,7 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
         throw error;
       }
     },
-    stream: (model, context, options) => createGatewayInferenceStream(inferenceHosts, model, context, options, false),
-    streamSimple: (model, context, options) => createGatewayInferenceStream(inferenceHosts, model, context, options, true),
+    stream: (model, context, options) => createGatewayResilientStream(inferenceHosts, model, context, options, false),
+    streamSimple: (model, context, options) => createGatewayResilientStream(inferenceHosts, model, context, options, true),
   };
 }
