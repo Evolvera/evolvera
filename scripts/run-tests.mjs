@@ -28,6 +28,7 @@ const tmpdirProprioPadrao = new Set([
   "codex-fast-mode.smoke.mjs", "communication-style.smoke.mjs", "gateway.smoke.mjs", "gateway.tui.smoke.mjs",
   "gateway.catalog.smoke.mjs", "gateway.catalog.tui.smoke.mjs",
   "gateway.inference.smoke.mjs", "gateway.inference.tui.smoke.mjs",
+  "gateway.subagents.smoke.mjs", "gateway.subagents.tui.smoke.mjs",
   // Own mkdtemp agent dir; the mode is pure payload rewriting plus a raced cancel request.
   "persistent-reasoning.smoke.mjs",
   "execution-mode.smoke.mjs", "native-compaction-routing.smoke.mjs",
