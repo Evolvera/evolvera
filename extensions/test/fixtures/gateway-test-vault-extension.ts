@@ -59,6 +59,13 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
   const vault = process.env.PI_GATEWAY_TEST_VAULT_KIND === "native" ? new NativeGatewayVault() : new TestFileVault();
   const timeoutMs = Number(process.env.PI_GATEWAY_TEST_INFERENCE_TIMEOUT_MS);
   const inference = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : undefined;
+  const recoveryPollMs = Number(process.env.PI_GATEWAY_TEST_RECOVERY_POLL_MS);
+  const recoveryWaitMs = Number(process.env.PI_GATEWAY_TEST_RECOVERY_WAIT_MS);
+  const recovery = {
+    ...(Number.isSafeInteger(recoveryPollMs) && recoveryPollMs > 0 ? { pollIntervalMs: recoveryPollMs } : {}),
+    ...(Number.isSafeInteger(recoveryWaitMs) && recoveryWaitMs > 0 ? { waitTimeoutMs: recoveryWaitMs } : {}),
+  };
+  const recoveryOption = Object.keys(recovery).length > 0 ? { recovery } : {};
   const unexpectedMarker = process.env.PI_GATEWAY_TEST_UNEXPECTED_MARKER;
   let fetchImpl: typeof fetch | undefined;
   if (unexpectedMarker) {
@@ -73,5 +80,5 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
       return baseFetch(input, init);
     };
   }
-  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}) })(pi);
+  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}), ...recoveryOption })(pi);
 }

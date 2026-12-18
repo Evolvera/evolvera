@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { GatewayError } from "./client.js";
 import { GATEWAY_API_PREFIX, SYNTHETIC_PROFILE, type GatewayProvider, type GatewayRoute } from "./contract.js";
+import {
+  createGatewayRecoverySimulator,
+  type GatewaySimulatorRecoveryControl,
+  type GatewaySimulatorRecoveryInput,
+} from "./recovery-simulator.js";
 
 export interface GatewaySimulatorRequest {
   method: string;
@@ -59,6 +64,7 @@ export interface GatewaySimulator {
   revoke(credential?: string): void;
   setCatalog(credential: string | undefined, patch: GatewaySimulatorCatalogPatch): void;
   catalog(credential: string | undefined): { revision: string; providers: readonly GatewayProvider[]; routes: readonly GatewayRoute[] } | undefined;
+  recovery: GatewaySimulatorRecoveryControl;
 }
 
 export interface GatewaySimulatorOptions {
@@ -70,6 +76,7 @@ export interface GatewaySimulatorOptions {
   pageSize?: number;
   revision?: string;
   inference?: GatewaySimulatorInferenceHandler;
+  recovery?: readonly GatewaySimulatorRecoveryInput[];
 }
 
 interface SimulatorState {
@@ -175,6 +182,7 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
   const calls: GatewaySimulatorRequest[] = [];
   const inferenceCalls: GatewaySimulatorInferenceCall[] = [];
   let inferenceHandler: GatewaySimulatorInferenceHandler | undefined = options.inference;
+  const recovery = createGatewayRecoverySimulator(options.recovery ?? []);
   const pageSize = Math.max(1, Math.trunc(options.pageSize ?? 100));
   const configuredAccounts: GatewaySimulatorAccount[] = options.accounts
     ? [...options.accounts]
@@ -234,6 +242,9 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
       const authorization = headers.get("authorization");
       const ifNoneMatch = headers.get("if-none-match");
       const method = init.method ?? "GET";
+      const rawBody = typeof init.body === "string"
+        ? init.body
+        : init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
       const record: GatewaySimulatorRequest = {
         method,
         path: `${url.pathname}${url.search}`,
@@ -261,6 +272,19 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
       if (url.pathname === `${GATEWAY_API_PREFIX}/me` && method === "GET") {
         return finish(Response.json(state.profile, { headers: { "content-type": "application/json" } }));
       }
+      if (url.pathname.startsWith(`${GATEWAY_API_PREFIX}/requests/`) || url.pathname.startsWith(`${GATEWAY_API_PREFIX}/jobs/`)) {
+        const token = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : undefined;
+        const handled = recovery.handle({
+          method,
+          pathname: url.pathname,
+          query: url.searchParams,
+          headers,
+          rawBody,
+          ...(token ? { token } : {}),
+        });
+        if (handled) return finish(handled);
+        return finish(Response.json({ error: "not_found", message: "Synthetic recovery route not found.", retryable: false }, { status: 404 }));
+      }
       if ((url.pathname === `${GATEWAY_API_PREFIX}/providers` || url.pathname === `${GATEWAY_API_PREFIX}/models`) && method === "GET") {
         return finish(catalogResponse(state, url.pathname, url, ifNoneMatch));
       }
@@ -274,9 +298,6 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
         const segments = url.pathname.slice(`${GATEWAY_API_PREFIX}/inference/`.length).split("/");
         const provider = decodeURIComponent(segments[0] ?? "");
         const operation = decodeURIComponent(segments.slice(1).join("/"));
-        const rawBody = typeof init.body === "string"
-          ? init.body
-          : init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
         let body: unknown;
         try { body = rawBody ? JSON.parse(rawBody) : undefined; } catch { body = undefined; }
         const inferenceCall: GatewaySimulatorInferenceCall = {
@@ -331,5 +352,6 @@ export function createGatewaySimulator(options: GatewaySimulatorOptions = {}): G
         routes: target.routes.map((route) => ({ ...route })),
       };
     },
+    recovery,
   };
 }
