@@ -53,6 +53,8 @@ export interface GatewayClientOptions {
   credentials: GatewayCredentialSource;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Test-harness-only loopback override; production callers must leave it unset. */
+  allowLoopback?: boolean;
 }
 
 export interface GatewayHttpResult<T> {
@@ -71,5 +73,13 @@ export interface GatewayProfileFixture {
 export const SYNTHETIC_PROFILE: GatewayProfileFixture = Object.freeze({
   fixture: "synthetic-profile",
   api_prefix: GATEWAY_API_PREFIX,
-  profile: Object.freeze({ kind: "synthetic", display_name: "Synthetic PI profile", scope: "test-only" }),
+  profile: Object.freeze({
+    kind: "synthetic",
+    display_name: "Synthetic PI profile",
+    scope: "test-only",
+    issuer: "synthetic-issuer",
+    identity: "synthetic-user@example.invalid",
+    organization: "synthetic-organization",
+    device: "synthetic-device",
+  }),
 });

@@ -12,6 +12,7 @@ import {
   type GatewayRoute,
   type GatewayUsage,
 } from "./contract.js";
+import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
 
 export type GatewayErrorCode =
   | "configuration"
@@ -72,17 +73,12 @@ function isRecord(value: unknown): value is JsonRecord {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseBaseUrl(value: string): URL {
-  let url: URL;
+function parseBaseUrl(value: string, allowLoopback: boolean): URL {
   try {
-    url = new URL(value);
+    return parseGatewayOrigin(value, { allowLoopback });
   } catch (cause) {
-    throw new GatewayError("Gateway URL must be an absolute HTTPS origin.", { code: "configuration", cause });
+    throw new GatewayError(cause instanceof Error && cause.message ? cause.message : GATEWAY_ORIGIN_ERROR, { code: "configuration", cause });
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-    throw new GatewayError("Gateway URL must be an HTTPS origin without path, query, or credentials.", { code: "configuration" });
-  }
-  return url;
 }
 
 function validOperation(value: unknown): value is GatewayOperation {
@@ -212,7 +208,7 @@ export class GatewayClient {
   private readonly authorizedRoutes = new Map<string, Pick<GatewayRoute, "provider" | "operation">>();
 
   constructor(options: GatewayClientOptions) {
-    const url = parseBaseUrl(options.baseUrl);
+    const url = parseBaseUrl(options.baseUrl, options.allowLoopback ?? false);
     this.origin = url.origin;
     this.credentials = options.credentials;
     this.timeoutMs = options.timeoutMs ?? GATEWAY_TIMEOUT_MS;
