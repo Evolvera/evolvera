@@ -130,12 +130,14 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
         || env?.PI_GATEWAY_ORIGIN !== profile.origin) {
         return;
       }
+      let operationGeneration: number | undefined;
       try {
         const outcome = await host.catalog.discover({
           client: host.clientFor(profile),
           profile,
           signal: context.signal,
           isProfileActive: () => host.isProfileActive(profile),
+          onGeneration: (generation) => { operationGeneration = generation; },
         });
         if (outcome.status !== "updated" || !outcome.snapshot) return;
         const snapshot = outcome.snapshot;
@@ -147,13 +149,13 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
           },
         });
       } catch (error) {
-        if (error instanceof GatewayError && error.code === "unauthorized") {
-          await host.onUnauthorized(error, profile);
-          throw error;
-        }
-        if (error instanceof GatewayError && error.code === "forbidden") {
-          await host.onForbidden(error, profile);
-          throw error;
+        if (error instanceof GatewayError && (error.code === "unauthorized" || error.code === "forbidden")) {
+          const late = operationGeneration === undefined
+            || !host.catalog.isCurrent(operationGeneration)
+            || !host.isProfileActive(profile);
+          if (late) return;
+          if (error.code === "unauthorized") await host.onUnauthorized(error, profile);
+          else await host.onForbidden(error, profile);
         }
         throw error;
       }

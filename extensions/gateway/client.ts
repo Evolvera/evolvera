@@ -16,6 +16,10 @@ import {
 } from "./contract.js";
 import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
 
+/** Hard bounds for catalog pagination; exceeding them invalidates the whole response. */
+export const GATEWAY_CATALOG_MAX_PAGES = 200;
+export const GATEWAY_CATALOG_MAX_ITEMS = 20_000;
+
 export type GatewayErrorCode =
   | "configuration"
   | "authentication"
@@ -291,12 +295,18 @@ export class GatewayClient {
 
   async listProviders(options: { etag?: string; signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayProvider[]>> {
     const providers = new Map<string, GatewayProvider>();
+    const visitedCursors = new Set<string>();
     let revision: string | undefined;
     let cursor: string | undefined;
     let first = true;
     let firstEtag: string | undefined;
     let requestId = "";
+    let pages = 0;
     while (true) {
+      if (pages >= GATEWAY_CATALOG_MAX_PAGES) {
+        throw contractError(`Gateway provider catalog exceeded the maximum of ${GATEWAY_CATALOG_MAX_PAGES} pages.`);
+      }
+      pages += 1;
       const query = new URLSearchParams();
       if (cursor) query.set("cursor", cursor);
       const result = await this.request(`/providers${query.toString() ? `?${query}` : ""}`, "GET", undefined, parseProvidersPage, {
@@ -324,9 +334,15 @@ export class GatewayClient {
           continue;
         }
         providers.set(provider.id, provider);
+        if (providers.size > GATEWAY_CATALOG_MAX_ITEMS) {
+          throw contractError(`Gateway provider catalog exceeded the maximum of ${GATEWAY_CATALOG_MAX_ITEMS} items.`);
+        }
       }
       if (page.next_cursor === null) break;
-      if (page.next_cursor === cursor) throw contractError("Gateway provider catalog pagination did not advance.");
+      if (visitedCursors.has(page.next_cursor)) {
+        throw contractError("Gateway provider catalog pagination repeated a cursor (did not advance).");
+      }
+      visitedCursors.add(page.next_cursor);
       cursor = page.next_cursor;
       first = false;
     }
@@ -338,12 +354,18 @@ export class GatewayClient {
   async listModels(options: { etag?: string; signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayModels>> {
     const items: GatewayRoute[] = [];
     const seen = new Map<string, GatewayRoute>();
+    const visitedCursors = new Set<string>();
     let revision: string | undefined;
     let cursor: string | undefined;
     let first = true;
     let firstEtag: string | undefined;
     let requestId = "";
+    let pages = 0;
     while (true) {
+      if (pages >= GATEWAY_CATALOG_MAX_PAGES) {
+        throw contractError(`Gateway model catalog exceeded the maximum of ${GATEWAY_CATALOG_MAX_PAGES} pages.`);
+      }
+      pages += 1;
       const query = new URLSearchParams();
       if (cursor) query.set("cursor", cursor);
       const result = await this.request(`/models${query.toString() ? `?${query}` : ""}`, "GET", undefined, parseModelsPage, {
@@ -381,9 +403,15 @@ export class GatewayClient {
         seen.set(identity, route);
         seen.set(`route-id\0${route.route_id}`, route);
         items.push(route);
+        if (items.length > GATEWAY_CATALOG_MAX_ITEMS) {
+          throw contractError(`Gateway model catalog exceeded the maximum of ${GATEWAY_CATALOG_MAX_ITEMS} items.`);
+        }
       }
       if (page.next_cursor === null) break;
-      if (page.next_cursor === cursor) throw contractError("Gateway model catalog pagination did not advance.");
+      if (visitedCursors.has(page.next_cursor)) {
+        throw contractError("Gateway model catalog pagination repeated a cursor (did not advance).");
+      }
+      visitedCursors.add(page.next_cursor);
       cursor = page.next_cursor;
       first = false;
     }

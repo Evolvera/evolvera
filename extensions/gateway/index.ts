@@ -233,10 +233,11 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
     }
 
     async function handleCatalogUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
-      catalog.invalidate({ clearSnapshot: true, account: profile.account, origin: profile.origin });
+      if (!isProfileActive(profile)) return;
+      catalog.invalidateForProfile(profile);
       const state = session;
       if (state) state.catalogError = error;
-      if (state && isProfileActive(profile)) {
+      if (state) {
         try {
           await clearStoredProfile(state, dependencies.vault);
         } catch {
@@ -248,7 +249,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
     }
 
     async function handleCatalogForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
-      catalog.invalidate({ clearSnapshot: true, account: profile.account, origin: profile.origin });
+      if (!isProfileActive(profile)) return;
+      catalog.invalidateForProfile(profile);
       if (session) session.catalogError = error;
       session?.notify?.("Gateway catalog permission denied; gateway models were removed. Review Gateway access and run /gateway refresh or /gateway login.", "warning");
     }
@@ -472,6 +474,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
           return;
         }
         if (command === "refresh") {
+          let requestAccount: string | undefined;
           try {
             await awaitPendingRefresh(state);
             if (!await restoreProfile(state, dependencies.vault)) {
@@ -491,10 +494,13 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             if (!ctx.modelRegistry?.refresh) {
               throw new GatewayError("PI model registry is unavailable; cannot publish the Gateway catalog.", { code: "configuration" });
             }
+            requestAccount = state.reference?.account ?? state.account;
             const outcome = await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+            if (state.credential !== undefined && (state.reference?.account ?? state.account) !== requestAccount) return;
             const unchanged = catalog.outcome?.status === "not-modified";
             ctx.ui.notify(`Gateway catalog ${unchanged ? "unchanged" : "refreshed"} (revision ${outcome.revision ?? "unknown"}, ${outcome.modelCount} model(s)).`, "info");
           } catch (error) {
+            if (requestAccount !== undefined && state.credential !== undefined && (state.reference?.account ?? state.account) !== requestAccount) return;
             if (!await cleanupUnauthorized(ctx, state, error)) return;
             reportError(ctx, error);
           }

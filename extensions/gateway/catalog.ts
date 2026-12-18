@@ -292,6 +292,28 @@ export class GatewayCatalogStore {
     }
   }
 
+  /**
+   * Defensive invalidation for an authorization failure attributed to `profile`.
+   * Private validators for that profile are always dropped, but the published snapshot is
+   * cleared (and the active refresh invalidated) only when it belongs to that same profile,
+   * so a late error from a previous identity never erases another person's catalog.
+   */
+  invalidateForProfile(profile: GatewayCatalogProfile): boolean {
+    for (const key of [...this.etags.keys()]) {
+      if (key.startsWith(`${profile.origin}\0${profile.account}\0`)) this.etags.delete(key);
+    }
+    const ownsSnapshot = !!this.snapshot
+      && this.snapshot.profile.origin === profile.origin
+      && this.snapshot.profile.account === profile.account;
+    if (!ownsSnapshot) return false;
+    this.generation += 1;
+    this.controller?.abort();
+    this.controller = undefined;
+    this.snapshot = undefined;
+    this.lastOutcome = undefined;
+    return true;
+  }
+
   commit(snapshot: GatewayCatalogSnapshot): void {
     this.snapshot = snapshot;
     if (snapshot.providersEtag) this.etags.set(etagKey(snapshot.profile, "providers"), { etag: snapshot.providersEtag, revision: snapshot.revision });
@@ -310,8 +332,10 @@ export class GatewayCatalogStore {
     signal: AbortSignal;
     isProfileActive: () => boolean;
     now?: () => number;
+    onGeneration?: (generation: number) => void;
   }): Promise<GatewayCatalogOutcome> {
     const generation = ++this.generation;
+    input.onGeneration?.(generation);
     this.controller?.abort();
     const controller = new AbortController();
     this.controller = controller;

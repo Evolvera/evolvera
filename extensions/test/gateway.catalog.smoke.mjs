@@ -14,7 +14,7 @@ const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extens
 const { GatewayClient, GatewayError } = await jiti.import(path.join(repoRoot, "extensions/gateway/client.ts"));
 const { GatewayCatalogStore, projectGatewayCatalog, gatewayRouteModelId, GATEWAY_CATALOG_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
 const { createGatewayProvider } = await jiti.import(path.join(repoRoot, "extensions/gateway/provider.ts"));
-const { GATEWAY_EXTENSION_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
+const { createGatewayExtension, GATEWAY_EXTENSION_COMPATIBILITY } = await jiti.import(path.join(repoRoot, "extensions/gateway/index.ts"));
 
 const ORIGIN = "https://gateway.synthetic.invalid";
 const tokenA = "synthetic-catalog-token-a";
@@ -657,6 +657,366 @@ console.log("gateway catalog smoke: late response after profile switch");
   assert.deepEqual(store.models().map((model) => model.route.route_id), ["route-anthropic-b1"]);
   assert.equal(store.models().some((model) => model.route.route_id === routeClaudeDirect.route_id), false, "late response from the previous person reappeared");
   console.log("  late profile switch discard ok");
+}
+
+console.log("gateway catalog smoke: pagination bounds");
+{
+  const profileKey = { origin: ORIGIN, account: "9".repeat(64), credential: tokenA };
+  const makeRoutes = (count) => Array.from({ length: count }, (_, index) => ({ ...routeClaudeDirect, route_id: `route-bound-${index}` }));
+  const manyProviders = Array.from({ length: 201 }, (_, index) => ({ id: `provider-bound-${index}`, health: "healthy", operations: ["chat"] }));
+  const providersBound = [{ id: "anthropic", health: "healthy", operations: ["messages"] }];
+
+  // Cursor cycle A->B->A in providers is a contract error and keeps the previous snapshot.
+  const cycleSim = createGatewaySimulator({
+    accounts: [{ credential: tokenA, profile: profileA, providers: providersA, routes: [routeClaudeDirect, routeClaudeOpenRouter, routeOpenAi], revision: "rev-cycle-1" }],
+  });
+  const store = new GatewayCatalogStore();
+  const goodClient = clientFor(cycleSim, tokenA);
+  const seeded = await store.discover({ client: goodClient, profile: profileKey, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(seeded.status, "updated");
+  store.commit(seeded.snapshot);
+  const cycleProvidersFetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/v1/providers")) {
+      const cursor = new URL(url).searchParams.get("cursor");
+      const next = cursor === null ? "cursor-A" : cursor === "cursor-A" ? "cursor-B" : "cursor-A";
+      return Response.json({ revision: "rev-cycle-2", providers: providersA, next_cursor: next });
+    }
+    return cycleSim.fetch(input, init);
+  };
+  await assert.rejects(
+    store.discover({ client: clientFor(cycleSim, tokenA, cycleProvidersFetch), profile: profileKey, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /repeated a cursor/.test(error.message) && /did not advance/.test(error.message),
+  );
+  assert.equal(store.current.revision, "rev-cycle-1");
+  assert.equal(store.models().length, 3);
+  assert.equal(store.outcome.status, "updated");
+
+  // Cursor cycle A->B->A in models is a contract error and keeps the previous snapshot.
+  const cycleModelsFetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/v1/models")) {
+      const cursor = new URL(url).searchParams.get("cursor");
+      const route = cursor === "cursor-B" ? routeClaudeOpenRouter : routeClaudeDirect;
+      const next = cursor === null ? "cursor-A" : cursor === "cursor-A" ? "cursor-B" : "cursor-A";
+      return Response.json({ revision: "rev-cycle-2", items: [route], next_cursor: next });
+    }
+    return cycleSim.fetch(input, init);
+  };
+  const cycleModelsClient = clientFor(cycleSim, tokenA, cycleModelsFetch);
+  await cycleModelsClient.listProviders();
+  await assert.rejects(cycleModelsClient.listModels(), (error) => error instanceof GatewayError && error.code === "invalid_contract" && /repeated a cursor/.test(error.message));
+  await assert.rejects(
+    store.discover({ client: clientFor(cycleSim, tokenA, cycleModelsFetch), profile: profileKey, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /repeated a cursor/.test(error.message),
+  );
+  assert.equal(store.current.revision, "rev-cycle-1");
+  assert.equal(store.models().length, 3);
+  // Private ETag of the preserved snapshot is still valid.
+  const afterCycle = await store.discover({ client: goodClient, profile: profileKey, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(afterCycle.status, "not-modified");
+  console.log("  cursor cycles ok");
+
+  // Never-ending cursor hits the documented page limit for models and providers.
+  const pageLimitSim = createGatewaySimulator({
+    pageSize: 1,
+    accounts: [{ credential: tokenA, profile: profileA, providers: providersBound, routes: [routeClaudeDirect], revision: "rev-pages-base" }],
+  });
+  const pageProfile = { origin: ORIGIN, account: "8".repeat(64), credential: tokenA };
+  const pageStore = new GatewayCatalogStore();
+  const pageSeeded = await pageStore.discover({ client: clientFor(pageLimitSim, tokenA), profile: pageProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(pageSeeded.status, "updated");
+  pageStore.commit(pageSeeded.snapshot);
+  pageLimitSim.setCatalog(tokenA, { revision: "rev-pages-big", routes: makeRoutes(201) });
+  const pageLimitClient = clientFor(pageLimitSim, tokenA);
+  await pageLimitClient.listProviders();
+  await assert.rejects(pageLimitClient.listModels(), (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 200 pages/.test(error.message));
+  await assert.rejects(
+    pageStore.discover({ client: clientFor(pageLimitSim, tokenA), profile: pageProfile, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 200 pages/.test(error.message),
+  );
+  assert.equal(pageStore.current.revision, "rev-pages-base");
+  assert.equal(pageStore.models().length, 1);
+
+  const providerPageSim = createGatewaySimulator({
+    pageSize: 1,
+    accounts: [{ credential: tokenA, profile: profileA, providers: providersBound, routes: [], revision: "rev-provider-pages-base" }],
+  });
+  const providerPageStore = new GatewayCatalogStore();
+  const providerSeeded = await providerPageStore.discover({ client: clientFor(providerPageSim, tokenA), profile: pageProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(providerSeeded.status, "updated");
+  providerPageStore.commit(providerSeeded.snapshot);
+  providerPageSim.setCatalog(tokenA, { revision: "rev-provider-pages-big", providers: manyProviders });
+  await assert.rejects(clientFor(providerPageSim, tokenA).listProviders(), (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 200 pages/.test(error.message));
+  await assert.rejects(
+    providerPageStore.discover({ client: clientFor(providerPageSim, tokenA), profile: pageProfile, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 200 pages/.test(error.message),
+  );
+  assert.equal(providerPageStore.current.revision, "rev-provider-pages-base");
+  assert.equal(providerPageStore.models().length, 0);
+  console.log("  page limit ok");
+
+  // Accumulated items above the documented limit are rejected for models and providers.
+  const itemProfile = { origin: ORIGIN, account: "7".repeat(64), credential: tokenA };
+  const itemSim = createGatewaySimulator({
+    pageSize: 20_000,
+    accounts: [{ credential: tokenA, profile: profileA, providers: providersBound, routes: [routeClaudeDirect], revision: "rev-items-base" }],
+  });
+  const itemStore = new GatewayCatalogStore();
+  const itemSeeded = await itemStore.discover({ client: clientFor(itemSim, tokenA), profile: itemProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(itemSeeded.status, "updated");
+  itemStore.commit(itemSeeded.snapshot);
+  itemSim.setCatalog(tokenA, { revision: "rev-items-big", routes: makeRoutes(20_001) });
+  const itemClient = clientFor(itemSim, tokenA);
+  await itemClient.listProviders();
+  await assert.rejects(itemClient.listModels(), (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 20000 items/.test(error.message));
+  await assert.rejects(
+    itemStore.discover({ client: clientFor(itemSim, tokenA), profile: itemProfile, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 20000 items/.test(error.message),
+  );
+  assert.equal(itemStore.current.revision, "rev-items-base");
+  assert.equal(itemStore.models().length, 1);
+
+  const manyItemProviders = Array.from({ length: 20_001 }, (_, index) => ({ id: `provider-item-${index}`, health: "healthy", operations: ["chat"] }));
+  const itemProviderSim = createGatewaySimulator({
+    pageSize: 20_000,
+    accounts: [{ credential: tokenA, profile: profileA, providers: providersBound, routes: [routeClaudeDirect], revision: "rev-provider-items-base" }],
+  });
+  const itemProviderStore = new GatewayCatalogStore();
+  const itemProviderSeeded = await itemProviderStore.discover({ client: clientFor(itemProviderSim, tokenA), profile: itemProfile, signal: new AbortController().signal, isProfileActive: () => true });
+  assert.equal(itemProviderSeeded.status, "updated");
+  itemProviderStore.commit(itemProviderSeeded.snapshot);
+  itemProviderSim.setCatalog(tokenA, { revision: "rev-provider-items-big", providers: manyItemProviders });
+  await assert.rejects(clientFor(itemProviderSim, tokenA).listProviders(), (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 20000 items/.test(error.message));
+  await assert.rejects(
+    itemProviderStore.discover({ client: clientFor(itemProviderSim, tokenA), profile: itemProfile, signal: new AbortController().signal, isProfileActive: () => true }),
+    (error) => error instanceof GatewayError && error.code === "invalid_contract" && /exceeded the maximum of 20000 items/.test(error.message),
+  );
+  assert.equal(itemProviderStore.current.revision, "rev-provider-items-base");
+  assert.equal(itemProviderStore.models().length, 1);
+  console.log("  item limit ok");
+}
+
+console.log("gateway catalog smoke: late authorization errors after profile switch");
+{
+  const origin = "https://gateway.synthetic.invalid";
+  const savedGatewayUrl = process.env.PI_GATEWAY_URL;
+  const savedAllowed = process.env.PI_GATEWAY_ALLOWED_ORIGINS;
+  process.env.PI_GATEWAY_URL = origin;
+  delete process.env.PI_GATEWAY_ALLOWED_ORIGINS;
+
+  const lateProfileA = { origin, account: "1".repeat(64), credential: tokenA };
+  const lateProfileB = { origin, account: "2".repeat(64), credential: tokenB };
+  const routeB = { ...routeClaudeDirect, route_id: "route-anthropic-b9" };
+
+  function createMemoryVault() {
+    const store = new Map();
+    return {
+      store,
+      async read(service, account) { return store.get(`${service}:${account}`); },
+      async write(service, account, value) { store.set(`${service}:${account}`, value); },
+      async remove(service, account) { store.delete(`${service}:${account}`); },
+    };
+  }
+
+  function createHarness(simulator) {
+    const vault = createMemoryVault();
+    const handlers = new Map();
+    const control = { handler: async () => undefined };
+    let provider;
+    const api = {
+      registerCommand(name, command) { handlers.set(`command:${name}`, command); },
+      on(name, handler) { handlers.set(`event:${name}`, handler); },
+      registerProvider(value) { provider = value; },
+    };
+    const fetchImpl = async (input, init) => {
+      const override = await control.handler(String(input), init);
+      if (override) return override;
+      return simulator.fetch(input, init);
+    };
+    createGatewayExtension({ vault, fetchImpl })(api);
+    const notices = [];
+    const state = { secret: tokenA };
+    const registryCalls = [];
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      sessionManager: { getSessionId() { return "synthetic-session-late"; } },
+      ui: {
+        async input() { return undefined; },
+        async confirm() { return true; },
+        async custom(factory) {
+          let result;
+          const component = factory({}, { fg(_color, value) { return value; } }, {
+            matches(data, action) {
+              if (action === "tui.select.confirm") return data === "\r";
+              if (action === "tui.select.cancel") return data === "\u001b";
+              return false;
+            },
+          }, (value) => { result = value; });
+          component.handleInput(state.secret);
+          component.handleInput("\r");
+          return result;
+        },
+        notify(message, type) { notices.push({ message, type }); },
+      },
+    };
+    ctx.modelRegistry = {
+      async refresh(options = {}) {
+        const errors = new Map();
+        const resolved = await provider.auth.apiKey.resolve();
+        const credential = resolved ? { type: "api_key", key: resolved.auth.apiKey, env: resolved.env } : undefined;
+        const signal = options.signal ?? new AbortController().signal;
+        const call = { options, signal, aborted: false, errors };
+        registryCalls.push(call);
+        try {
+          await provider.refreshModels({
+            credential,
+            allowNetwork: options.allowNetwork ?? true,
+            force: options.force,
+            signal,
+            publish: async (publication) => { publication.update?.(); return true; },
+          });
+        } catch (error) {
+          errors.set("gateway", error);
+        }
+        call.aborted = signal.aborted;
+        return { aborted: signal.aborted, errors };
+      },
+    };
+    const command = (args) => handlers.get("command:gateway").handler(args, ctx);
+    const login = (token) => {
+      state.secret = token;
+      return command("login");
+    };
+    const refresh = () => command("refresh");
+    const start = async () => {
+      await handlers.get("event:session_start")(undefined, ctx);
+    };
+    return { vault, control, provider: () => provider, ctx, state, notices, registryCalls, login, refresh, start };
+  }
+
+  function createLateSimulator() {
+    return createGatewaySimulator({
+      accounts: [
+        { credential: tokenA, profile: profileA, providers: [{ id: "anthropic", health: "healthy", operations: ["messages"] }], routes: [routeClaudeDirect], revision: "rev-late-a1" },
+        { credential: tokenB, profile: profileB, providers: [{ id: "anthropic", health: "healthy", operations: ["messages"] }], routes: [routeB], revision: "rev-late-b1" },
+      ],
+    });
+  }
+
+  for (const lateStatus of [401, 403]) {
+    const simulator = createLateSimulator();
+    const harness = createHarness(simulator);
+    await harness.start();
+    await harness.login(tokenA);
+    assert.deepEqual(harness.provider().getModels().map((model) => model.id), ["anthropic/messages/route-anthropic-a1"]);
+    const gateA = createGate();
+    const gateB = createGate();
+    let enteredA = false;
+    let resolveEnteredA;
+    const enteredAPromise = new Promise((resolve) => { resolveEnteredA = resolve; });
+    let enteredB = false;
+    let resolveEnteredB;
+    const enteredBPromise = new Promise((resolve) => { resolveEnteredB = resolve; });
+    harness.control.handler = async (url, init) => {
+      const authorization = new Headers(init?.headers).get("authorization");
+      if (!enteredA && url === `${origin}/v1/providers` && authorization === `Bearer ${tokenA}`) {
+        enteredA = true;
+        resolveEnteredA();
+        await gateA.promise;
+        return Response.json({ error: { code: lateStatus === 401 ? "unauthorized" : "forbidden", message: "synthetic late failure", retryable: false } }, { status: lateStatus });
+      }
+      if (!enteredB && url === `${origin}/v1/models` && authorization === `Bearer ${tokenB}`) {
+        enteredB = true;
+        resolveEnteredB();
+        await gateB.promise;
+        return simulator.fetch(url, { ...init, signal: undefined });
+      }
+      return undefined;
+    };
+    const refreshA = harness.refresh();
+    await enteredAPromise;
+    const loginB = harness.login(tokenB);
+    await enteredBPromise;
+    const bCall = harness.registryCalls.at(-1);
+    const callsBeforeLate = harness.registryCalls.length;
+    assert.equal(callsBeforeLate, 3);
+    assert.equal(bCall.signal.aborted, false);
+    const drafts = [...harness.vault.store.entries()];
+    assert.equal(drafts.some(([, value]) => value === tokenB), true, "profile B credential missing during its refresh");
+    gateA.release();
+    await refreshA;
+    assert.equal(bCall.signal.aborted, false, `late ${lateStatus} aborted the active refresh of the new profile`);
+    assert.equal(harness.registryCalls.length, callsBeforeLate, `late ${lateStatus} triggered another provider refresh`);
+    assert.equal(harness.provider().getModels().length, 0, "profile B catalog was published by the late profile A error");
+    assert.equal([...harness.vault.store.entries()].some(([, value]) => value === tokenB), true, `late ${lateStatus} cleared profile B credential`);
+    assert.equal(harness.state.secret, tokenB);
+    gateB.release();
+    await loginB;
+    assert.deepEqual(harness.provider().getModels().map((model) => model.id), ["anthropic/messages/route-anthropic-b9"], `late ${lateStatus} broke profile B publication`);
+    assert.equal(harness.notices.some((notice) => /rejected the device credential|permission denied|gateway models were removed/i.test(notice.message)), false, `late ${lateStatus} notified the new profile`);
+    harness.control.handler = async () => undefined;
+    const mark = simulator.requests().length;
+    await harness.refresh();
+    const after = simulator.requests().slice(mark);
+    assert.equal(after.length, 2);
+    assert.equal(after.every((record) => record.ifNoneMatch !== null && record.status === 304), true, `late ${lateStatus} destroyed the private ETag of the new profile`);
+    assert.match(harness.notices.at(-1).message, /Gateway catalog unchanged \(revision rev-late-b1, 1 model\(s\)\)/);
+    assert.equal([...harness.vault.store.entries()].some(([, value]) => value === tokenB), true);
+    console.log(`  late ${lateStatus} after switch ok`);
+  }
+
+  // Legitimate 401 for the active profile still removes models, clears validators and credential.
+  {
+    const simulator = createLateSimulator();
+    const harness = createHarness(simulator);
+    await harness.start();
+    await harness.login(tokenB);
+    assert.deepEqual(harness.provider().getModels().map((model) => model.id), ["anthropic/messages/route-anthropic-b9"]);
+    simulator.revoke(tokenB);
+    const mark = simulator.requests().length;
+    await harness.refresh();
+    const records = simulator.requests().slice(mark);
+    assert.equal(records.length, 1);
+    assert.ok(records[0].ifNoneMatch, "legitimate revocation did not send the cached ETag");
+    assert.equal(records[0].status, 401);
+    assert.equal(harness.provider().getModels().length, 0, "legitimate 401 kept gateway models");
+    assert.equal(harness.notices.some((notice) => /rejected the device credential/.test(notice.message)), true);
+    assert.equal(harness.notices.some((notice) => /gateway models were removed/.test(notice.message)), true);
+    assert.equal([...harness.vault.store.entries()].some(([, value]) => value === tokenB), false, "legitimate 401 kept the local credential");
+    const noticesBefore = harness.notices.length;
+    await harness.refresh();
+    const configure = harness.notices.slice(noticesBefore).map((notice) => notice.message).join("\n");
+    assert.match(configure, /Configure a Gateway device credential/);
+    console.log("  active-profile 401 ok");
+  }
+
+  // Legitimate 403 for the active profile removes models but keeps the local credential.
+  {
+    const simulator = createLateSimulator();
+    const harness = createHarness(simulator);
+    await harness.start();
+    await harness.login(tokenB);
+    assert.deepEqual(harness.provider().getModels().map((model) => model.id), ["anthropic/messages/route-anthropic-b9"]);
+    harness.control.handler = async (url) => url === `${origin}/v1/providers`
+      ? Response.json({ error: { code: "forbidden", message: "synthetic permission denied", retryable: false } }, { status: 403 })
+      : undefined;
+    await harness.refresh();
+    assert.equal(harness.provider().getModels().length, 0, "legitimate 403 kept gateway models");
+    assert.equal(harness.notices.some((notice) => /permission denied; gateway models were removed/.test(notice.message)), true);
+    assert.equal(harness.notices.some((notice) => /\[forbidden\]/.test(notice.message)), true);
+    assert.equal([...harness.vault.store.entries()].some(([, value]) => value === tokenB), true, "legitimate 403 removed the local credential");
+    harness.control.handler = async () => undefined;
+    await harness.refresh();
+    assert.deepEqual(harness.provider().getModels().map((model) => model.id), ["anthropic/messages/route-anthropic-b9"]);
+    console.log("  active-profile 403 ok");
+  }
+
+  if (savedGatewayUrl === undefined) delete process.env.PI_GATEWAY_URL;
+  else process.env.PI_GATEWAY_URL = savedGatewayUrl;
+  if (savedAllowed === undefined) delete process.env.PI_GATEWAY_ALLOWED_ORIGINS;
+  else process.env.PI_GATEWAY_ALLOWED_ORIGINS = savedAllowed;
 }
 
 assert.equal(sandbox.startsWith("/"), true);
