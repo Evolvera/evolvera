@@ -50,11 +50,52 @@ export interface GatewayModels {
   next_cursor: string | null;
 }
 
+export type GatewayUsageMeasurement = "measured" | "derived" | "estimated" | "absent";
+
+export interface GatewayOfficialQuota {
+  source?: string | null;
+  unit?: string | null;
+  group?: string | null;
+  used?: string | number | null;
+  remaining?: string | number | null;
+  reset_at?: string | null;
+  observed_at?: string | null;
+  valid_until?: string | null;
+  status?: string | null;
+  quality?: string | null;
+}
+
+export interface GatewayUsageWindowState {
+  used?: string | null;
+  reserved?: string | null;
+  free?: string | null;
+  limitingRule?: string | null;
+  resetsAt?: string | null;
+  quality?: string | null;
+}
+
 export interface GatewayUsage {
-  available_usd: string;
-  binding_rule: string;
-  pending_usd: string;
-  official_quota: string;
+  route_id?: string;
+  available_usd: string | null;
+  binding_rule: string | null;
+  pending_usd: string | null;
+  official_quota: GatewayOfficialQuota | string | null;
+  official_quota_reason?: string | null;
+  used_usd?: string | null;
+  reserved_usd?: string | null;
+  monthly_used_usd?: string | null;
+  monthly_cap_usd?: string | null;
+  weekly_used_usd?: string | null;
+  weekly_cap_usd?: string | null;
+  next_release?: string | null;
+  reset_at?: string | null;
+  as_of?: string | null;
+  timezone?: string | null;
+  unavailable?: readonly string[];
+  usage?: GatewayUsageWindowState | null;
+  tokens?: GatewayUsageWindowState | null;
+  concurrency?: GatewayUsageWindowState | null;
+  quality?: string | null;
 }
 
 export interface GatewayCredentialSource {

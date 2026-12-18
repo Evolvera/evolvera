@@ -74,12 +74,14 @@ export async function createSdkJiti(importMetaUrl) {
   const packageRoot = resolvePiSdkRoot(importMetaUrl);
   const { createJiti } = await loadJiti(importMetaUrl);
   const dist = path.join(packageRoot, "node_modules", "@earendil-works", "pi-ai", "dist");
+  const tui = path.join(packageRoot, "node_modules", "@earendil-works", "pi-tui", "dist", "index.js");
   return createJiti(importMetaUrl, {
     fsCache: false,
     alias: {
       "@earendil-works/pi-ai": path.join(dist, "compat.js"),
       "@earendil-works/pi-ai/compat": path.join(dist, "compat.js"),
       "@earendil-works/pi-ai/models": path.join(dist, "models.js"),
+      "@earendil-works/pi-tui": tui,
     },
   });
 }

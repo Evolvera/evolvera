@@ -73,5 +73,7 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
       return baseFetch(input, init);
     };
   }
-  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}) })(pi);
+  const nowValue = Number(process.env.PI_GATEWAY_TEST_NOW);
+  const now = Number.isFinite(nowValue) && nowValue > 0 ? () => nowValue : undefined;
+  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}), ...(now ? { now } : {}) })(pi);
 }
