@@ -19,17 +19,21 @@ export async function startSimulatorOrigin(simulator, certificate, options = {})
   const requests = [];
   let intercept;
   const server = https.createServer({ key: certificate.key, cert: certificate.cert }, async (request, response) => {
+    response.once("error", () => undefined);
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const record = {
       method: request.method,
       url: request.url,
       authorization: request.headers.authorization ?? null,
+      ifNoneMatch: request.headers["if-none-match"] ?? null,
+      status: 0,
     };
     requests.push(record);
     try {
       const injected = intercept ? await intercept(record) : undefined;
       if (injected) {
+        record.status = injected.status;
         response.writeHead(injected.status, injected.headers);
         response.end(injected.body);
         return;
@@ -48,9 +52,11 @@ export async function startSimulatorOrigin(simulator, certificate, options = {})
       const responseHeaders = {};
       syntheticResponse.headers.forEach((value, name) => { responseHeaders[name] = value; });
       const payload = Buffer.from(await syntheticResponse.arrayBuffer());
+      record.status = syntheticResponse.status;
       response.writeHead(syntheticResponse.status, responseHeaders);
       response.end(payload);
     } catch (error) {
+      record.status = 500;
       response.writeHead(500, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { code: "simulator_error", message: error instanceof Error ? error.message : "Simulator failed." } }));
     }

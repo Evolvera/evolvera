@@ -344,6 +344,8 @@ try {
   assert.match(loginA.transcript, /Connected to https:\/\/127\.0\.0\.1/);
   expectNewOriginRequests(start, [
     { path: "/v1/me", auth: tokenA },
+    { path: "/v1/providers", auth: tokenA },
+    { path: "/v1/models", auth: tokenA },
     { path: "/v1/me", auth: tokenA },
     { path: "/v1/providers", auth: tokenA },
   ]);
@@ -395,6 +397,8 @@ try {
   assert.equal(resumedStatus.notifications.at(-1).message.includes("provider-b"), false);
   assert.equal(resumedStatus.notifications.at(-1).message.includes("b***"), false);
   expectNewOriginRequests(start, [
+    { path: "/v1/providers", auth: tokenA },
+    { path: "/v1/models", auth: tokenA },
     { path: "/v1/me", auth: tokenA },
     { path: "/v1/providers", auth: tokenA },
   ]);
@@ -536,6 +540,8 @@ try {
   assert.equal(loginB.transcript.includes(tokenB), false);
   expectNewOriginRequests(start, [
     { path: "/v1/me", auth: tokenB },
+    { path: "/v1/providers", auth: tokenB },
+    { path: "/v1/models", auth: tokenB },
     { path: "/v1/me", auth: tokenB },
     { path: "/v1/providers", auth: tokenB },
   ]);
@@ -564,7 +570,11 @@ try {
   assert.equal(afterSwitch.includes("a***"), false, "switched window still exposed the previous identity");
   assert.match(afterSwitch, /providers: provider-b/);
   expectNewOriginRequests(start, [
+    { path: "/v1/providers", auth: tokenA },
+    { path: "/v1/models", auth: tokenA },
     { path: "/v1/me", auth: tokenB },
+    { path: "/v1/providers", auth: tokenB },
+    { path: "/v1/models", auth: tokenB },
     { path: "/v1/me", auth: tokenB },
     { path: "/v1/providers", auth: tokenB },
   ]);
@@ -586,7 +596,11 @@ try {
     ]),
   });
   assert.equal(loginLogoutA.transcript.includes(tokenA), false);
-  expectNewOriginRequests(start, [{ path: "/v1/me", auth: tokenA }]);
+  expectNewOriginRequests(start, [
+    { path: "/v1/me", auth: tokenA },
+    { path: "/v1/providers", auth: tokenA },
+    { path: "/v1/models", auth: tokenA },
+  ]);
   guard.assertNoViolations();
 
   start = originServer.requests.length;
@@ -596,6 +610,15 @@ try {
     env: piEnv(),
     label: "rpc-logout-a",
   });
+  const resumedLogoutStatus = await rpcLogoutA.prompt("/gateway status");
+  assert.match(resumedLogoutStatus.notifications.at(-1).message, /providers: provider-a/);
+  expectNewOriginRequests(start, [
+    { path: "/v1/providers", auth: tokenA },
+    { path: "/v1/models", auth: tokenA },
+    { path: "/v1/me", auth: tokenA },
+    { path: "/v1/providers", auth: tokenA },
+  ]);
+  start = originServer.requests.length;
   const logoutResult = await rpcLogoutA.prompt("/gateway logout");
   assert.equal(logoutResult.response.success, true);
   assert.match(logoutResult.notifications.at(-1).message, /Gateway disconnected from this PI session; the device credential was not revoked/);
@@ -650,6 +673,8 @@ try {
   const recoveredStatus = await rpcScope.prompt("/gateway status");
   assert.match(recoveredStatus.notifications.at(-1).message, /providers: provider-b/);
   expectNewOriginRequests(start, [
+    { path: "/v1/providers", auth: tokenB },
+    { path: "/v1/models", auth: tokenB },
     { path: "/v1/me", auth: tokenB },
     { path: "/v1/providers", auth: tokenB },
     { path: "/v1/me", auth: tokenB },
@@ -677,6 +702,8 @@ try {
   assert.equal(loginRevoke.transcript.includes(tokenD), false);
   expectNewOriginRequests(start, [
     { path: "/v1/me", auth: tokenD },
+    { path: "/v1/providers", auth: tokenD },
+    { path: "/v1/models", auth: tokenD },
     { path: "/v1/me", auth: tokenD },
     { path: "/v1/providers", auth: tokenD },
   ]);
@@ -694,9 +721,8 @@ try {
   assert.equal(revokedState.data.sessionId, "synthetic-session-revoke");
   assert.equal(revokedState.data.messageCount, 1);
   const revokedStatus = await rpcRevoke.prompt("/gateway status");
-  assert.match(revokedStatus.notifications.at(-1).message, /rejected the device credential/);
-  assert.match(revokedStatus.notifications.at(-1).message, /\[unauthorized\]/);
-  expectNewOriginRequests(start, [{ path: "/v1/me", auth: tokenD }]);
+  assert.match(revokedStatus.notifications.at(-1).message, /Configure a Gateway device credential/);
+  expectNewOriginRequests(start, [{ path: "/v1/providers", auth: tokenD }]);
   assert.equal(Object.values(readVaultStore(vaultFile)["pi.gateway.device.v1"] ?? {}).some((value) => value === tokenD), false);
   const disconnectedStatus = await rpcRevoke.prompt("/gateway status");
   assert.match(disconnectedStatus.notifications.at(-1).message, /Configure a Gateway device credential/);
@@ -731,6 +757,8 @@ try {
   assert.match(ephemeralRun.transcript, /Native Gateway credential storage is unavailable\. Use \/gateway login --ephemeral/);
   expectNewOriginRequests(start, [
     { path: "/v1/me", auth: tokenE },
+    { path: "/v1/providers", auth: tokenE },
+    { path: "/v1/models", auth: tokenE },
     { path: "/v1/me", auth: tokenE },
     { path: "/v1/providers", auth: tokenE },
   ]);
@@ -763,7 +791,7 @@ try {
     assertNoSecrets(fs.readFileSync(file, "utf8"), `session history ${path.basename(file)}`);
   }
   for (const record of originServer.requests) {
-    assert.equal(["/v1/me", "/v1/providers"].includes(record.url), true, `unexpected Gateway endpoint: ${record.url}`);
+    assert.equal(["/v1/me", "/v1/providers", "/v1/models"].includes(record.url), true, `unexpected Gateway endpoint: ${record.url}`);
     assert.match(record.authorization ?? "", /^Bearer synthetic-/);
     assert.notEqual(record.authorization, `Bearer ${originKeySentinel}`);
     assert.notEqual(record.authorization, `Bearer ${personalSentinel}`);
