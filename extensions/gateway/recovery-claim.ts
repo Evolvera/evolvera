@@ -19,7 +19,6 @@ export interface GatewayRecoveryClaimRecord {
   readonly owner: GatewayRecoveryClaimOwner;
   readonly state: "claimed" | "settled";
   readonly createdAt: number;
-  readonly expiresAt: number;
   readonly settledAt?: number;
   readonly outcome?: string;
 }
@@ -34,8 +33,7 @@ export type GatewayRecoveryClaimAcquisition =
   | { readonly acquired: true; readonly handle: GatewayRecoveryClaimHandle }
   | { readonly acquired: false; readonly reason: "held" | "unavailable"; readonly owner?: GatewayRecoveryClaimOwner };
 
-export const GATEWAY_RECOVERY_CLAIM_TTL_MS = 10 * 60 * 1000;
-const TAKEOVER_STALE_MS = 5_000;
+const CLAIM_MAX_FILE_BYTES = 64 * 1024;
 
 export function gatewayRecoveryClaimKey(input: {
   origin: string;
@@ -47,7 +45,7 @@ export function gatewayRecoveryClaimKey(input: {
 }): string {
   return createHash("sha256")
     .update(JSON.stringify([
-      "pi.gateway.recovery.claim.v1",
+      "pi.gateway.recovery.claim.v2",
       input.origin,
       input.account,
       input.sessionId,
@@ -66,8 +64,6 @@ function isSafeKey(key: string): boolean {
   return /^[a-f0-9]{32,128}$/.test(key);
 }
 
-const CLAIM_MAX_FILE_BYTES = 64 * 1024;
-
 function bounded(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= max;
 }
@@ -83,13 +79,11 @@ function parseClaim(value: unknown): GatewayRecoveryClaimRecord | undefined {
     || !bounded(record.sessionId, 200)
     || !(record.logicalId === undefined || bounded(record.logicalId, 200))
     || !owner || typeof owner !== "object" || Array.isArray(owner)
-    || typeof (owner as Record<string, unknown>).pid !== "number"
     || !Number.isSafeInteger((owner as Record<string, unknown>).pid)
     || !bounded((owner as Record<string, unknown>).host, 256)
     || !bounded((owner as Record<string, unknown>).token, 128)
     || !(record.state === "claimed" || record.state === "settled")
     || typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)
-    || typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)
     || !(record.settledAt === undefined || (typeof record.settledAt === "number" && Number.isFinite(record.settledAt)))
     || !(record.outcome === undefined || bounded(record.outcome, 64))) {
     return undefined;
@@ -108,22 +102,63 @@ export function readRecoveryClaim(directory: string, key: string): GatewayRecove
   }
 }
 
-function processAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+function processState(pid: number): "alive" | "dead" | "unknown" {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
+  if (pid === process.pid) return "alive";
   try {
     process.kill(pid, 0);
-    return true;
+    return "alive";
   } catch (error) {
-    return (error as { code?: string }).code === "EPERM";
+    const code = (error as { code?: string }).code;
+    if (code === "ESRCH") return "dead";
+    if (code === "EPERM") return "alive";
+    return "unknown";
   }
 }
 
-export function recoveryClaimStale(record: GatewayRecoveryClaimRecord, now: number): boolean {
-  if (record.state === "settled") return false;
-  if (now >= record.expiresAt) return true;
+function ownerProvablyDead(record: GatewayRecoveryClaimRecord): boolean {
   if (record.owner.host !== os.hostname()) return false;
-  if (record.owner.pid === process.pid) return false;
-  return !processAlive(record.owner.pid);
+  if (!bounded(record.owner.token, 128)) return false;
+  return processState(record.owner.pid) === "dead";
+}
+
+type ExclusiveCreate = "created" | "exists" | "failed";
+
+function createExclusive(target: string, record: GatewayRecoveryClaimRecord): ExclusiveCreate {
+  const payload = JSON.stringify(record);
+  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, payload, { mode: 0o600 });
+    try {
+      fs.linkSync(temp, target);
+      return "created";
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === "EEXIST") return "exists";
+      if (code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EPERM" || code === "EXDEV") {
+        try {
+          const fd = fs.openSync(target, "wx", 0o600);
+          try {
+            fs.writeFileSync(fd, payload);
+          } finally {
+            fs.closeSync(fd);
+          }
+          return "created";
+        } catch (openError) {
+          return (openError as { code?: string }).code === "EEXIST" ? "exists" : "failed";
+        }
+      }
+      return "failed";
+    }
+  } catch {
+    return "failed";
+  } finally {
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      // The temporary file is already removed.
+    }
+  }
 }
 
 export function acquireRecoveryClaim(input: {
@@ -133,14 +168,14 @@ export function acquireRecoveryClaim(input: {
   logicalId?: string;
   idempotencyKey: string;
   sessionId: string;
-  ttlMs?: number;
   now?: number;
 }): GatewayRecoveryClaimAcquisition {
   if (!isSafeKey(input.key)) return { acquired: false, reason: "unavailable" };
-  const now = input.now ?? Date.now();
-  const ttlMs = Number.isSafeInteger(input.ttlMs) && (input.ttlMs ?? 0) > 0
-    ? Math.min(input.ttlMs!, 24 * 60 * 60 * 1000)
-    : GATEWAY_RECOVERY_CLAIM_TTL_MS;
+  try {
+    fs.mkdirSync(input.directory, { recursive: true, mode: 0o700 });
+  } catch {
+    return { acquired: false, reason: "unavailable" };
+  }
   const token = randomUUID();
   const record: GatewayRecoveryClaimRecord = {
     version: 1,
@@ -151,87 +186,44 @@ export function acquireRecoveryClaim(input: {
     sessionId: input.sessionId,
     owner: { pid: process.pid, host: os.hostname(), token },
     state: "claimed",
-    createdAt: now,
-    expiresAt: now + ttlMs,
+    createdAt: input.now ?? Date.now(),
   };
-  try {
-    fs.mkdirSync(input.directory, { recursive: true, mode: 0o700 });
-  } catch {
-    return { acquired: false, reason: "unavailable" };
-  }
   const target = claimPath(input.directory, input.key);
-  const temp = path.join(input.directory, `.${input.key}.${process.pid}.${token}.tmp`);
-  const cleanup = () => { try { fs.unlinkSync(temp); } catch { /* removed */ } };
-  try {
-    fs.writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
-    try {
-      fs.linkSync(temp, target);
-      return { acquired: true, handle: { path: target, key: input.key, token } };
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      if (code === "EEXIST") {
-        // fall through to inspect the existing claim
-      } else if (code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EPERM" || code === "EXDEV") {
-        try {
-          const fd = fs.openSync(target, "wx", 0o600);
-          try { fs.writeFileSync(fd, JSON.stringify(record)); } finally { fs.closeSync(fd); }
-          return { acquired: true, handle: { path: target, key: input.key, token } };
-        } catch (openError) {
-          if ((openError as { code?: string }).code !== "EEXIST") return { acquired: false, reason: "unavailable" };
-        }
-      } else {
-        return { acquired: false, reason: "unavailable" };
-      }
-    }
-  } catch {
-    return { acquired: false, reason: "unavailable" };
-  } finally {
-    cleanup();
-  }
+  const attempt = createExclusive(target, record);
+  if (attempt === "created") return { acquired: true, handle: { path: target, key: input.key, token } };
+  if (attempt === "failed") return { acquired: false, reason: "unavailable" };
   const existing = readRecoveryClaim(input.directory, input.key);
-  if (!existing) {
-    try {
-      const fd = fs.openSync(target, "wx", 0o600);
-      try { fs.writeFileSync(fd, JSON.stringify(record)); } finally { fs.closeSync(fd); }
-      return { acquired: true, handle: { path: target, key: input.key, token } };
-    } catch {
-      return { acquired: false, reason: "held" };
-    }
-  }
-  if (!recoveryClaimStale(existing, now)) {
-    return { acquired: false, reason: "held", owner: existing.owner };
-  }
-  const takeover = `${target}.takeover`;
-  let lockFd: number;
+  if (!existing) return { acquired: false, reason: "held" };
+  if (existing.state === "settled") return { acquired: false, reason: "held", owner: existing.owner };
+  if (!ownerProvablyDead(existing)) return { acquired: false, reason: "held", owner: existing.owner };
+  const tombstone = `${target}.tomb-${createHash("sha256").update(existing.owner.token).digest("hex").slice(0, 24)}`;
+  let election: number;
   try {
-    try {
-      const stats = fs.statSync(takeover);
-      if (now - stats.mtimeMs > TAKEOVER_STALE_MS) fs.unlinkSync(takeover);
-    } catch {
-      // no stale takeover lock to clear
-    }
-    lockFd = fs.openSync(takeover, "wx", 0o600);
+    election = fs.openSync(tombstone, "wx", 0o600);
   } catch {
-    const current = readRecoveryClaim(input.directory, input.key);
-    if (current && !recoveryClaimStale(current, now)) return { acquired: false, reason: "held", owner: current.owner };
     return { acquired: false, reason: "held", owner: existing.owner };
   }
   try {
-    fs.closeSync(lockFd);
-    const again = readRecoveryClaim(input.directory, input.key);
-    if (again && !recoveryClaimStale(again, now)) return { acquired: false, reason: "held", owner: again.owner };
-    const replacement = path.join(input.directory, `.${input.key}.${token}.takeover.tmp`);
-    try {
-      fs.writeFileSync(replacement, JSON.stringify(record), { mode: 0o600 });
-      fs.renameSync(replacement, target);
-      return { acquired: true, handle: { path: target, key: input.key, token } };
-    } catch {
-      try { fs.unlinkSync(replacement); } catch { /* removed */ }
-      return { acquired: false, reason: "unavailable" };
-    }
+    fs.writeFileSync(election, JSON.stringify({ version: 1, key: input.key, owner: existing.owner, takenAt: Date.now() }), { mode: 0o600 });
   } finally {
-    try { fs.unlinkSync(takeover); } catch { /* removed */ }
+    try {
+      fs.closeSync(election);
+    } catch {
+      // The election marker is closed.
+    }
   }
+  const current = readRecoveryClaim(input.directory, input.key);
+  if (!current || current.state !== "claimed" || current.owner.token !== existing.owner.token) {
+    return { acquired: false, reason: "held", owner: existing.owner };
+  }
+  try {
+    fs.unlinkSync(target);
+  } catch {
+    return { acquired: false, reason: "held", owner: existing.owner };
+  }
+  const takeover = createExclusive(target, record);
+  if (takeover !== "created") return { acquired: false, reason: takeover === "exists" ? "held" : "unavailable" };
+  return { acquired: true, handle: { path: target, key: input.key, token } };
 }
 
 export function settleRecoveryClaim(handle: GatewayRecoveryClaimHandle, outcome: string, now = Date.now()): void {
@@ -242,21 +234,20 @@ export function settleRecoveryClaim(handle: GatewayRecoveryClaimHandle, outcome:
       ...current,
       state: "settled",
       settledAt: now,
-      outcome,
-      expiresAt: Number.MAX_SAFE_INTEGER,
+      outcome: bounded(outcome, 64) ? outcome : "unknown",
     };
     const temp = `${handle.path}.${handle.token}.settled`;
     fs.writeFileSync(temp, JSON.stringify(settled), { mode: 0o600 });
     fs.renameSync(temp, handle.path);
   } catch {
-    // The claim remains until it expires or its owner is gone.
+    // Only the claim owner can settle it; a failed settle leaves the claim held.
   }
 }
 
 export function releaseRecoveryClaim(handle: GatewayRecoveryClaimHandle): void {
   try {
     const current = readRecoveryClaim(path.dirname(handle.path), handle.key);
-    if (current && current.owner.token !== handle.token) return;
+    if (!current || current.owner.token !== handle.token) return;
     fs.unlinkSync(handle.path);
   } catch {
     // The claim is already gone.

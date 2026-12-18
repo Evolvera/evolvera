@@ -82,7 +82,7 @@ export interface GatewayDependencies {
   fetchImpl?: typeof fetch;
   allowLoopback?: boolean;
   inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits>; timeoutMs?: number };
-  recovery?: Partial<GatewayRecoveryTiming> & { claimTtlMs?: number };
+  recovery?: Partial<GatewayRecoveryTiming>;
 }
 
 const GATEWAY_RECOVERY_TRIGGER_TYPE = "gateway-recovery-trigger";
@@ -390,9 +390,6 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         return { sessionId: sm.getSessionId(), leafId: typeof sm.getLeafId === "function" ? sm.getLeafId() : null };
       },
       ...(dependencies.recovery ? { timing: dependencies.recovery } : {}),
-      ...(Number.isSafeInteger(dependencies.recovery?.claimTtlMs) && (dependencies.recovery?.claimTtlMs ?? 0) > 0
-        ? { claimTtlMs: dependencies.recovery!.claimTtlMs! }
-        : {}),
       claimDirectory: () => recoveryClaimDirectory(currentContext),
       refreshBranch: () => {
         const ctx = currentContext;

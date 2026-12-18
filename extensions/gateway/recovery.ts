@@ -467,7 +467,6 @@ export interface GatewayRecoveryControllerOptions {
   readonly status?: (text: string | undefined) => void;
   readonly notify?: (message: string, type?: "info" | "warning" | "error") => void;
   readonly claimDirectory?: () => string | undefined;
-  readonly claimTtlMs?: number;
   readonly refreshBranch?: () => readonly GatewayRecoveryBranchEntry[] | undefined;
 }
 
@@ -489,14 +488,12 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
   private readonly options: GatewayRecoveryControllerOptions;
   private readonly timing: GatewayRecoveryTiming;
   private readonly pending = new Map<string, GatewayRecoveryCheckpoint>();
-  private readonly claimTtlMs?: number;
   private prepared?: PreparedReplay;
   private claim?: { readonly handle: GatewayRecoveryClaimHandle; readonly stepId: string };
 
   constructor(options: GatewayRecoveryControllerOptions) {
     this.options = options;
     this.timing = recoveryTiming(options.timing);
-    if (Number.isSafeInteger(options.claimTtlMs) && (options.claimTtlMs ?? 0) > 0) this.claimTtlMs = options.claimTtlMs;
   }
 
   pendingForStep(stepId: string): GatewayRecoveryCheckpoint | undefined {
@@ -800,10 +797,7 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     } catch {
       return { kind: "unavailable", code: "recovery_blocked", detail: "the Gateway client for recovery is not available" };
     }
-    const branch = this.options.refreshBranch?.() ?? input.branch;
-    const refreshed = restorePendingRecovery({ branch, profile: input.profile, sessionId: input.checkpoint.sessionId });
-    if (!refreshed.checkpoint || refreshed.checkpoint.stepId !== input.checkpoint.stepId) return { kind: "cancelled" };
-    const checkpoint = refreshed.checkpoint;
+    const checkpoint = input.checkpoint;
     const wait = await waitForRecoveryStatus(client, {
       ...(checkpoint.logicalId ? { logicalId: checkpoint.logicalId } : {}),
       idempotencyKey: checkpoint.idempotencyKey,
@@ -877,19 +871,6 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
       };
     }
     const after = checkpoint.confirmedSequence ?? 0;
-    const latestBranch = this.options.refreshBranch?.() ?? branch;
-    const latestRestored = restorePendingRecovery({ branch: latestBranch, profile: input.profile, sessionId: input.checkpoint.sessionId });
-    if (!latestRestored.checkpoint || latestRestored.checkpoint.stepId !== checkpoint.stepId) return { kind: "cancelled" };
-    const eventCallIds = recoveryEventsToolCalls(job.events, after);
-    const persisted = recoveryBranchToolCalls(latestBranch);
-    const overlap = overlappingToolCalls(eventCallIds, persisted);
-    if (overlap.length > 0) {
-      return {
-        kind: "unavailable",
-        code: "tool_effect_uncertain",
-        detail: "a tool call from the interrupted step is already present in the session branch; its effect is confirmed or uncertain and it will not run again",
-      };
-    }
     if (!this.options.isProfileActive(input.profile)) return { kind: "cancelled" };
     const directory = this.options.claimDirectory?.();
     if (!directory) {
@@ -914,7 +895,6 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
       logicalId: requestId,
       idempotencyKey: checkpoint.idempotencyKey,
       sessionId,
-      ...(this.claimTtlMs !== undefined ? { ttlMs: this.claimTtlMs } : {}),
       now: Date.now(),
     });
     if (!acquisition.acquired) {
@@ -928,6 +908,23 @@ export class GatewayRecoveryController implements GatewayRecoveryInferenceHooks 
     }
     this.releaseClaim();
     this.claim = { handle: acquisition.handle, stepId: checkpoint.stepId };
+    const latestBranch = this.options.refreshBranch?.() ?? input.branch;
+    const latestRestored = restorePendingRecovery({ branch: latestBranch, profile: input.profile, sessionId: input.checkpoint.sessionId });
+    if (!latestRestored.checkpoint || latestRestored.checkpoint.stepId !== checkpoint.stepId) {
+      this.releaseClaim(checkpoint.stepId);
+      return { kind: "cancelled" };
+    }
+    const eventCallIds = recoveryEventsToolCalls(job.events, after);
+    const persisted = recoveryBranchToolCalls(latestBranch);
+    const overlap = overlappingToolCalls(eventCallIds, persisted);
+    if (overlap.length > 0) {
+      this.releaseClaim(checkpoint.stepId);
+      return {
+        kind: "unavailable",
+        code: "tool_effect_uncertain",
+        detail: "a tool call from the interrupted step is already present in the session branch; its effect is confirmed or uncertain and it will not run again",
+      };
+    }
     if (!this.options.isProfileActive(input.profile)) {
       this.releaseClaim(checkpoint.stepId);
       return { kind: "cancelled" };
