@@ -75,10 +75,10 @@ const pi = {
   events: { emit(channel, data) { if (failEmit) throw new Error("This extension ctx is stale"); published.push({ channel, data }); } },
 };
 register(pi);
-assert.equal(virtualModels.size, 6, "all six virtual chains register");
+assert.equal(virtualModels.size, 7, "all seven virtual chains register");
 const initialRegistrations = registrations;
 handlers.get("session_start")({}, {});
-assert.equal(registrations, initialRegistrations + 6, "a live session reasserts ownership of every virtual router");
+assert.equal(registrations, initialRegistrations + 7, "a live session reasserts ownership of every virtual router");
 const selectModel = handlers.get("model_select");
 selectModel({ model: { provider: "openai", id: "gpt-6.2-sol" } });
 assert.equal(appended.length, 0, "selecting another model does not reset fallback state");
@@ -105,9 +105,9 @@ assert.deepEqual(FALLBACK_CHAINS.builder.map(({ provider, model, level }) => ({ 
 for (const [id, name, contextWindow, maxTokens] of [
   ["builder", "DeepSeek V4.1 Flash UltraFast", 1_000_000, 65_536],
   ["heavy", "DeepSeek V4.1 Flash UltraFast", 1_000_000, 65_536],
-  ["sol", "GPT-6.2 Sol", 1_050_000, 128_000],
-  ["terra", "GPT-6.1 Terra", 272_000, 128_000],
-  ["luna", "GPT-6 Luna", 272_000, 128_000],
+  ["sol", "GPT-6.2 Sol", 271_000, 128_000],
+  ["terra", "GPT-6.1 Terra", 271_000, 128_000],
+  ["luna", "GPT-6 Luna", 271_000, 128_000],
 ]) {
   const metadata = virtualModels.get(`fallback/${id}`);
   assert.equal(metadata.name, name, `${id} exposes its step-0 physical model name`);
@@ -135,6 +135,16 @@ const registry = {
   find(provider, id) { return models.get(`${provider}/${id}`); },
   hasConfiguredAuth(model) { return configuredProviders.has(model.provider); },
 };
+const child = virtualModels.get("fallback/child");
+assert.equal(child.contextWindow, 271_000);
+const childRequest = { model: { provider: "fallback", id: "child" }, thinkingLevel: "medium", messages: [], reason: "user" };
+const primary = child.route(childRequest, { modelRegistry: registry });
+assert.deepEqual([primary.model.provider, primary.model.id, primary.thinkingLevel], ["refuseless", "deepseek-v4.1-flash-1214", "medium"]);
+const retry = child.route({ ...childRequest, reason: "retry", state: primary.state,
+  failed: { model: primary.model, message: { stopReason: "error", errorMessage: "provider overloaded (503)" } },
+}, { modelRegistry: registry });
+assert.deepEqual([retry.model.provider, retry.model.id, retry.thinkingLevel], ["openai", "gpt-6.1-terra", "medium"]);
+assert.equal(FALLBACK_CHAINS.child.length, 2);
 const conductorPrimary = conductor.route({ model: { provider: "fallback", id: "conductor" }, thinkingLevel: "high", messages: [{ role: "user", id: "u1" }], reason: "user" }, { modelRegistry: registry });
 assert.equal(conductorPrimary.model.id, "deepseek/deepseek-v4.1-flash-ultrafast");
 assert.equal(conductorPrimary.thinkingLevel, "high");

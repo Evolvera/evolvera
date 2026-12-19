@@ -27,11 +27,11 @@ assert.equal(mod.HIGH_CONTEXT_WINDOW, 800_000);
 
 // Conductor applies 70% after normal/default or High policy and never changes output limits.
 for (const [modelInput, mode, expected, normal] of [
-  [{ provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000 }, "default", 210_000, 300_000],
+  [{ provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000 }, "default", 189_700, 271_000],
   [{ provider: "anthropic", id: "claude-opus-5", contextWindow: 1_000_000 }, "default", 315_000, 450_000],
   [{ provider: "anthropic", id: "claude-opus-5", contextWindow: 450_000 }, "default", 315_000, 450_000],
   [{ provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000 }, "high", 560_000, 800_000],
-  [{ provider: "openai", id: "gpt-5.6-sol", contextWindow: 300_000 }, "high", 210_000, 300_000],
+  [{ provider: "openai", id: "gpt-5.6-sol", contextWindow: 300_000 }, "high", 189_700, 271_000],
   [{ provider: "alibaba-plan", id: "qwen3.8-max-preview", contextWindow: 1_000_000 }, "default", 140_000, 200_000],
 ]) {
   const copy = { ...modelInput, maxTokens: 128_000 };
@@ -65,8 +65,8 @@ assert.equal(mod.applyContextMode(native, "default"), false);
 for (const unchanged of [
   { provider: "anthropic", id: "claude-opus-5-5", contextWindow: 450_000 },
   { provider: "anthropic", id: "claude-x", contextWindow: 200_000 },
-  { provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000 },
-  { provider: "openai", id: "gpt-6.2-sol", contextWindow: 1_000_000 },
+  { provider: "openai", id: "gpt-6.2-sol", contextWindow: 271_000 },
+  { provider: "openai", id: "gpt-6-luna", contextWindow: 128_000 },
   { provider: "anthropic", id: "claude-x", contextWindow: 999_999 },
 ]) {
   const before = structuredClone(unchanged);
@@ -92,15 +92,15 @@ const sol = { provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000, max
 const opusNative = { provider: "anthropic", id: "claude-opus-5-5", contextWindow: 1_000_000 };
 const old = { provider: "openai", id: "gpt-5.6-sol", contextWindow: 300_000 };
 for (const model of [sol, opusNative, old]) mod.applyContextMode(model, "high");
-assert.deepEqual([sol.contextWindow, opusNative.contextWindow, old.contextWindow], [800_000, 800_000, 300_000]);
+assert.deepEqual([sol.contextWindow, opusNative.contextWindow, old.contextWindow], [800_000, 800_000, 271_000]);
 assert.equal(sol.maxTokens, 128_000, "maxTokens untouched");
 const reloaded = await createJiti(import.meta.url, { fsCache: false, moduleCache: false, alias: sdkAlias }).import(path.join(root, "extensions/context-mode.ts"));
 for (const model of [sol, opusNative, old]) reloaded.applyContextMode(model, "default");
-assert.deepEqual([sol.contextWindow, opusNative.contextWindow, old.contextWindow], [300_000, 450_000, 300_000]);
+assert.deepEqual([sol.contextWindow, opusNative.contextWindow, old.contextWindow], [271_000, 450_000, 271_000]);
 const acrossReload = { provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000 };
 mod.applyContextMode(acrossReload, "default", true);
 assert.equal(reloaded.applyContextMode(acrossReload, "default", true), false);
-assert.equal(acrossReload.contextWindow, 210_000, "reload preserves original window without compounding");
+assert.equal(acrossReload.contextWindow, 189_700, "reload preserves original window without compounding");
 const qwenMarkedOld = { provider: "alibaba-plan", id: "qwen3.8-max-preview", contextWindow: 200_000 };
 Object.defineProperty(qwenMarkedOld, Symbol.for("evolvera.context-mode.default-window"), { value: 1_000_000, configurable: true });
 assert.equal(mod.applyContextMode(qwenMarkedOld, "default", true), true);
@@ -161,7 +161,7 @@ try {
   assert.deepEqual(statuses, beforeMalformed.statuses);
   assert.equal(statuses.get("context-mode"), "800K");
   await commands.get("context-mode").handler("default", ctx);
-  assert.equal(current.contextWindow, 300_000);
+  assert.equal(current.contextWindow, 271_000);
   assert.equal(statuses.has("context-mode"), false);
   assert.equal(mod.readContextMode(settingsPath), "default");
   const picked = { provider: "anthropic", id: "claude-sonnet-5-5", contextWindow: 450_000 };
@@ -197,7 +197,7 @@ try {
   try {
     const childCtx = { model: { provider: "openai", id: "gpt-6.2-sol", contextWindow: 300_000 }, hasUI: true, ui: ctx.ui };
     await handlers.get("session_start")({}, childCtx);
-    assert.equal(childCtx.model.contextWindow, 300_000, "conductor child ignores the saved High preference");
+    assert.equal(childCtx.model.contextWindow, 271_000, "conductor child ignores the saved High preference");
     await commands.get("context-mode").handler("default", childCtx);
     assert.equal(mod.readContextMode(settingsPath), "high", "a conductor child never rewrites the saved preference");
   } finally {
@@ -211,7 +211,7 @@ try {
   assert.equal(mod.readContextMode(settingsPath), "high", "cancelling picker preserves saved preference");
   choice = "Padrão";
   await commands.get("context-mode").handler("", ctx);
-  assert.equal(ctx.model.contextWindow, 300_000);
+  assert.equal(ctx.model.contextWindow, 271_000);
   assert.equal(mod.readContextMode(settingsPath), "default");
   choice = "High";
   await commands.get("context-mode").handler("", ctx);
@@ -250,7 +250,17 @@ assert.deepEqual(haiku55, {
   compat: { forceAdaptiveThinking: true, supportsStrictTools: true },
   promptCache: { short: 300, long: 3600 },
 });
-assert.equal(modelsConfig.providers.refuseless.models.find(({ id }) => id === "deepseek-v4.1-flash-1214").reasoning, true);
+for (const file of ["models.json", "config/models.json"]) {
+  const { models, modelOverrides } = JSON.parse(read(file)).providers.refuseless;
+  const flash = "deepseek-v4.1-flash-1214";
+  assert.equal(models.find(({ id }) => id === flash).maxTokens, 131_072);
+  assert.equal(modelOverrides[flash].contextWindow, 320_000);
+  for (const id of ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-abliterated"]) {
+    const model = models.find((entry) => entry.id === id);
+    assert.equal(model.reasoning, true);
+    assert.deepEqual(model.input, ["text", "image"], `${file}: ${id} must preserve image attachments`);
+  }
+}
 
 const fable51 = modelsConfig.providers.anthropic.models.find(({ id }) => id === "claude-fable-5-1");
 assert.deepEqual(fable51, {
@@ -299,19 +309,21 @@ for (const configFile of ["models.json", "config/models.json"]) {
 }
 
 const trackedAgentFiles = new Set(execFileSync("git", ["-C", root, "ls-files", "--", "agents/*.md"], { encoding: "utf8" }).trim().split("\n").filter(Boolean));
-const fallbackAgentRoutes = {
+const agentRoutes = {
+  "agents/cyber-twin.md": "refuseless/deepseek-v4.1-flash-abliterated",
   "agents/scout.md": "fallback/luna",
   "agents/general-purpose.md": "fallback/luna",
   "agents/builder.md": "fallback/builder",
   "agents/qa.md": "fallback/terra",
   "agents/validator.md": "fallback/terra",
 };
-for (const [relativePath, model] of Object.entries(fallbackAgentRoutes)) {
+for (const [relativePath, model] of Object.entries(agentRoutes)) {
   assert.ok(trackedAgentFiles.has(relativePath), `${relativePath} must be in the tracked agent catalog`);
   const frontmatter = read(relativePath).split("---", 3)[1];
   assert.ok(frontmatter.split("\n").some((line) => line.trim() === `model: ${model}`));
 }
 for (const [relativePath, thinking] of Object.entries({
+  "agents/cyber-twin.md": "high",
   "agents/scout.md": "medium",
   "agents/builder.md": "high",
   "agents/general-purpose.md": "high",
@@ -321,7 +333,7 @@ for (const [relativePath, thinking] of Object.entries({
   assert.match(read(relativePath).split("---", 3)[1], new RegExp(`^thinking: ${thinking}$`, "m"));
 }
 
-assert.deepEqual(trackedAgentFiles, new Set(Object.keys(fallbackAgentRoutes)));
+assert.deepEqual(trackedAgentFiles, new Set(Object.keys(agentRoutes)));
 
 assert.match(read("install.sh"), /PI_CODING_AGENT_VERSION=\"\$\{PI_CODING_AGENT_VERSION:-1\.7\.0\}\"/);
 assert.match(read("install.ps1"), /\$PI_CODING_AGENT_VERSION = \"1\.7\.0\"/);

@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { gatewayAccessActive, gatewayPolicyForContext } from "./gateway/access";
 
 // Deep fast is a speed preference for the subagents that do the bulk of the work. It leaves the
 // configured model setup alone: the chains keep their configured primaries, and this mode only
@@ -79,6 +80,7 @@ export function resolveDeepFastChain(
   registry?: Parameters<typeof fastModelUsable>[0],
   settingsPath: string = join(getAgentDir(), "settings.json"),
 ): Chain {
+  if (gatewayAccessActive(registry as never)) return chain;
   const enabled = deepFastEnabled(settingsPath);
   const usable = registry ? fastModelUsable(registry) : false;
   return effectiveChain(chainId, chain, { enabled, usable });
@@ -134,11 +136,14 @@ export default function deepFast(pi: ExtensionAPI, settingsPath = () => join(get
       const arg = rawArgs.trim().toLowerCase();
       const enabled = deepFastEnabled(settingsPath());
       const ready = fastModelUsable(ctx.modelRegistry);
+      const gateway = gatewayAccessActive(ctx.modelRegistry as never, process.env, gatewayPolicyForContext(ctx));
       const show = () => ctx.ui.notify(
-        enabled
-          ? `Deep fast: ON · ${DEEP_FAST_TARGET}${ready ? "" : " · NOT USABLE (router key or model missing)"} · scout and general-purpose low, builder keeps its effort`
-          : "Deep fast: OFF · subagents use their configured models",
-        ready || !enabled ? "info" : "warning",
+        gateway
+          ? `Deep fast: ${enabled ? "ON" : "OFF"} · inactive while Gateway access is configured; subagents use the authorized Gateway routes`
+          : enabled
+            ? `Deep fast: ON · ${DEEP_FAST_TARGET}${ready ? "" : " · NOT USABLE (router key or model missing)"} · scout and general-purpose low, builder keeps its effort`
+            : "Deep fast: OFF · subagents use their configured models",
+        gateway ? "info" : ready || !enabled ? "info" : "warning",
       );
       if (arg === "status" || (arg === "" && !ctx.hasUI)) return show();
       let requested: boolean | undefined = arg === "on" ? true : arg === "off" ? false : undefined;

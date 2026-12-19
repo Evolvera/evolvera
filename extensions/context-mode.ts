@@ -12,6 +12,7 @@ export type ContextMode = "default" | "high";
 export const CONTEXT_MODES: readonly ContextMode[] = ["default", "high"];
 export const ANTHROPIC_NATIVE_CONTEXT_WINDOW = 1_000_000;
 export const ANTHROPIC_APPLIED_CONTEXT_WINDOW = 450_000;
+export const GPT_DEFAULT_CONTEXT_WINDOW = 271_000;
 export const HIGH_CONTEXT_WINDOW = 800_000;
 const SETTINGS_KEY = "contextMode";
 const STATUS_KEY = "context-mode";
@@ -78,7 +79,9 @@ function defaultWindow(model: ModelContext): number {
 /** Apply policy selection then optional session-local conductor reduction. */
 export function applyContextMode(model: ModelContext | undefined, mode: ContextMode, conductor = false): boolean {
   if (!model || !Number.isSafeInteger(model.contextWindow)) return false;
-  const base = defaultWindow(model);
+  const native = defaultWindow(model);
+  const gpt = (model.provider === "openai" || model.provider === "openai-codex") && /^gpt-\d/.test(model.id ?? "");
+  const base = gpt ? Math.min(native, GPT_DEFAULT_CONTEXT_WINDOW) : native;
   const normal = mode === "high" && isHighContextModel(model) ? HIGH_CONTEXT_WINDOW : base;
   const target = conductor ? Math.floor(normal * CONDUCTOR_RATIO) : normal;
   if (model.contextWindow === target) return false;
@@ -171,7 +174,7 @@ export default function contextMode(pi: ExtensionAPI, settingsPath = () => join(
   });
 
   pi.registerCommand("context-mode", {
-    description: "Context window: default, or high (800K for GPT >= 6 and Claude >= 5). /context-mode [default|high|status]",
+    description: "Context window: default (GPT up to 271K), or high (800K for GPT >= 6 and Claude >= 5). /context-mode [default|high|status]",
     getArgumentCompletions: (prefix: string) =>
       ["default", "high", "status"].filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
     handler: async (rawArgs, ctx) => {

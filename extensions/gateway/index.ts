@@ -1,111 +1,1122 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { GatewayClient, GatewayError } from "./client.js";
 import { createGatewaySimulator } from "./simulator.js";
-import { GATEWAY_COMMAND, GATEWAY_ENV_URL, SYNTHETIC_PROFILE } from "./contract.js";
+import { GATEWAY_COMMAND, GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID, GATEWAY_RECOVERY_ENTRY_TYPE, GATEWAY_RECOVERY_STATUS_KEY, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
+import { GATEWAY_CATALOG_COMPATIBILITY, GatewayCatalogStore, type GatewayCatalogModel, type GatewayCatalogProfile } from "./catalog.js";
+import { createGatewayProvider } from "./provider.js";
+import {
+  GATEWAY_ALLOWED_ORIGINS_ENV,
+  GATEWAY_ORIGIN_ERROR,
+  gatewayDestinationLabel,
+  parseAllowedGatewayOrigins,
+  parseGatewayOrigin,
+} from "./origin.js";
+import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, readGatewayIdentity } from "./identity.js";
+import { requestSecret } from "./secret-input.js";
+import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
+import { createGatewayInferenceLedger, type GatewayInferenceLedger, type GatewayInferenceLimits } from "./inference.js";
+import {
+  GATEWAY_DELEGATION_ENV,
+  clearGatewaySessionPolicy,
+  gatewayDelegationHeartbeatMs,
+  gatewayProfileReferenceGeneration,
+  gatewayPolicyActive,
+  isValidDelegationToken,
+  issueDelegationGrant,
+  readDelegationGrant,
+  readGatewaySessionPolicy,
+  registerDelegationBroker,
+  renewDelegationGrantsForParent,
+  revokeDelegationGrantsForParent,
+  unregisterDelegationBroker,
+  validateDelegationGrant,
+  writeGatewaySessionPolicy,
+  type GatewayDelegationBrokerEntry,
+  type GatewayDelegationGrant,
+} from "./delegation.js";
+import {
+  GatewayRecoveryController,
+  restorePendingRecovery,
+  type GatewayRecoveryBranchEntry,
+  type GatewayRecoveryCheckpoint,
+  type GatewayRecoveryReplayPlan,
+  type GatewayRecoveryTiming,
+} from "./recovery.js";
+
+interface ProfileReference {
+  origin: string;
+  account: string;
+}
+
+interface ModelRegistryLike {
+  refresh(options?: {
+    allowNetwork?: boolean;
+    force?: boolean;
+    providers?: readonly string[];
+    signal?: AbortSignal;
+  }): Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, Error> } | undefined>;
+}
 
 interface SessionState {
   controller: AbortController;
+  sessionId: string;
+  credential?: string;
+  reference?: ProfileReference;
+  origin?: string;
+  account?: string;
+  profile?: GatewayProfile;
+  providers?: readonly { id: string; health: string; operations: readonly string[] }[];
+  ephemeral?: boolean;
+  parentSessionFile?: string;
+  parentSessionId?: string;
+  delegated?: boolean;
+  delegationToken?: string;
+  delegationError?: string;
+  delegationWatch?: ReturnType<typeof setInterval>;
+  delegationHeartbeat?: ReturnType<typeof setInterval>;
+  brokerEntry?: GatewayDelegationBrokerEntry;
+  notify?: (message: string, type?: "info" | "warning" | "error") => void;
+  pendingRefresh?: Promise<void>;
+  catalogError?: GatewayError;
 }
 
 interface CommandContext {
+  hasUI: boolean;
+  mode?: string;
+  sessionManager: {
+    getSessionId(): string;
+    getHeader?(): { parentSession?: unknown } | null | undefined;
+    getLeafId?(): string | null;
+    getBranch?(): readonly unknown[];
+    getSessionFile?(): string | null | undefined;
+    getSessionDir?(): string | null | undefined;
+  };
+  modelRegistry?: ModelRegistryLike;
+  model?: { provider?: string; id?: string };
   ui: {
     input(title: string, placeholder?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
+    confirm(title: string, message: string): Promise<boolean>;
+    custom<T>(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (value: T) => void) => unknown, options?: { signal?: AbortSignal }): Promise<T | undefined>;
     notify(message: string, type?: "info" | "warning" | "error"): void;
+    setStatus?(key: string, text: string | undefined): void;
   };
 }
 
-function sessionClient(ctx: CommandContext, signal: AbortSignal): GatewayClient {
-  const baseUrl = process.env[GATEWAY_ENV_URL];
-  if (!baseUrl) throw new GatewayError("Disconnected. Set PI_GATEWAY_URL to an HTTPS origin to enable Gateway requests.", { code: "configuration" });
-  return new GatewayClient({
-    baseUrl,
-    credentials: {
-      async resolve() {
-        return await ctx.ui.input("Gateway device credential", "Enter device credential", { signal });
-      },
-    },
-  });
+export interface GatewayDependencies {
+  vault: GatewayVault;
+  fetchImpl?: typeof fetch;
+  allowLoopback?: boolean;
+  inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits>; timeoutMs?: number };
+  recovery?: Partial<GatewayRecoveryTiming>;
+}
+
+const GATEWAY_RECOVERY_TRIGGER_TYPE = "gateway-recovery-trigger";
+const GATEWAY_RECOVERY_NOTICE_TYPE = "gateway-recovery-notice";
+const GATEWAY_RECOVERY_TRIGGER_TEXT = "Continue the interrupted Gateway request for the active session branch.";
+
+const CREDENTIAL_SERVICE = "pi.gateway.device.v1";
+const SHARED_PROVIDER_SYMBOL = Symbol.for("pi.gateway.runtimeProvider");
+const DELEGATION_WATCH_MS = 100;
+const DELEGATION_INVALID_MESSAGE = "Gateway delegation for this session is no longer valid; request a new delegation or run /gateway login.";
+
+function parseGatewayOriginValue(value: string, allowLoopback: boolean): string {
+  try {
+    return parseGatewayOrigin(value, { allowLoopback }).origin;
+  } catch (cause) {
+    const message = cause instanceof Error && cause.message ? cause.message : GATEWAY_ORIGIN_ERROR;
+    throw new GatewayError(message, { code: "configuration", cause });
+  }
+}
+
+function assertAllowedGatewayOrigin(origin: string, allowLoopback: boolean): string {
+  let allowed: Set<string> | undefined;
+  try {
+    allowed = parseAllowedGatewayOrigins(process.env[GATEWAY_ALLOWED_ORIGINS_ENV], { allowLoopback });
+  } catch (cause) {
+    const message = cause instanceof Error && cause.message ? cause.message : "Invalid Gateway allowed-origin configuration.";
+    throw new GatewayError(message, { code: "configuration", cause });
+  }
+  if (allowed && !allowed.has(origin)) {
+    throw new GatewayError(`Gateway origin ${origin} is not listed in ${GATEWAY_ALLOWED_ORIGINS_ENV}.`, { code: "configuration" });
+  }
+  return origin;
+}
+
+function configuredOrigin(allowLoopback: boolean): string {
+  const value = process.env[GATEWAY_ENV_URL];
+  if (!value) throw new GatewayError("Set PI_GATEWAY_URL to an HTTPS origin before logging in.", { code: "configuration" });
+  return assertAllowedGatewayOrigin(parseGatewayOriginValue(value, allowLoopback), allowLoopback);
+}
+
+async function resolveOrigin(ctx: CommandContext, signal: AbortSignal, allowLoopback: boolean): Promise<string | undefined> {
+  if (process.env[GATEWAY_ENV_URL]) return configuredOrigin(allowLoopback);
+  const entered = await ctx.ui.input("Gateway origin", "https://gateway.example.invalid", { signal });
+  if (entered === undefined || !entered.trim()) return undefined;
+  return assertAllowedGatewayOrigin(parseGatewayOriginValue(entered.trim(), allowLoopback), allowLoopback);
+}
+
+function vaultUnavailableError(): GatewayError {
+  return new GatewayError(
+    "Native Gateway credential storage is unavailable. Use /gateway login --ephemeral to opt in to a session-only credential.",
+    { code: "configuration" },
+  );
+}
+
+function createClient(origin: string, credential: string, fetchImpl: typeof fetch | undefined, allowLoopback: boolean): GatewayClient {
+  assertAllowedGatewayOrigin(origin, allowLoopback);
+  return new GatewayClient({ baseUrl: origin, allowLoopback, credentials: { async resolve() { return credential; } }, fetchImpl });
+}
+
+function invalidateRequests(state: SessionState): void {
+  state.controller.abort();
+  state.controller = new AbortController();
+}
+
+function clearSession(state: SessionState): void {
+  stopDelegationWatch(state);
+  stopDelegationHeartbeat(state);
+  delete state.credential;
+  delete state.reference;
+  delete state.origin;
+  delete state.account;
+  delete state.profile;
+  delete state.providers;
+  delete state.ephemeral;
+  delete state.parentSessionFile;
+  delete state.parentSessionId;
+  delete state.delegated;
+  delete state.delegationToken;
+  delete state.delegationError;
+}
+
+function stopDelegationWatch(state: SessionState): void {
+  if (!state.delegationWatch) return;
+  clearInterval(state.delegationWatch);
+  state.delegationWatch = undefined;
+}
+
+function stopDelegationHeartbeat(state: SessionState | undefined): void {
+  if (!state?.delegationHeartbeat) return;
+  clearInterval(state.delegationHeartbeat);
+  state.delegationHeartbeat = undefined;
+}
+
+function ensureDelegationHeartbeat(state: SessionState): void {
+  if (state.delegationHeartbeat || state.delegated || state.delegationToken) return;
+  const timer = setInterval(() => {
+    if (!state.credential || state.delegated || state.delegationToken) {
+      stopDelegationHeartbeat(state);
+      return;
+    }
+    const pauseFile = process.env.PI_GATEWAY_TEST_HEARTBEAT_PAUSE_FILE;
+    if (pauseFile && fs.existsSync(pauseFile)) return;
+    renewDelegationGrantsForParent(state.sessionId);
+  }, gatewayDelegationHeartbeatMs());
+  timer.unref?.();
+  state.delegationHeartbeat = timer;
+}
+
+function clearDelegatedCredential(state: SessionState): void {
+  delete state.credential;
+  delete state.reference;
+  delete state.origin;
+  delete state.account;
+  delete state.profile;
+  delete state.providers;
+  delete state.ephemeral;
+  delete state.parentSessionId;
+  delete state.delegated;
+}
+
+function parseProfileReference(raw: string | undefined): ProfileReference | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as ProfileReference;
+    if (typeof parsed.origin !== "string" || typeof parsed.account !== "string" || !/^[a-f0-9]{64}$/.test(parsed.account)) return undefined;
+    new URL(parsed.origin);
+    return { origin: parsed.origin, account: parsed.account };
+  } catch {
+    return undefined;
+  }
+}
+
+interface SharedProviderSlot {
+  provider: unknown;
+}
+
+function runtimeProviderSlots(): WeakMap<object, SharedProviderSlot> {
+  const holder = globalThis as unknown as Record<symbol, WeakMap<object, SharedProviderSlot> | undefined>;
+  const existing = holder[SHARED_PROVIDER_SYMBOL];
+  if (existing) return existing;
+  const slots = new WeakMap<object, SharedProviderSlot>();
+  holder[SHARED_PROVIDER_SYMBOL] = slots;
+  return slots;
 }
 
 function reportError(ctx: CommandContext, error: unknown): void {
-  const message = error instanceof GatewayError ? `${error.message} [${error.code}]` : "Gateway request failed.";
+  const message = error instanceof GatewayError ? `${error.message} [${error.code}]`
+    : error instanceof Error ? error.message
+      : "Gateway request failed.";
   ctx.ui.notify(message, "error");
+}
+
+function startDelegationWatch(state: SessionState): void {
+  if (state.delegationWatch || !state.delegationToken) return;
+  const timer = setInterval(() => {
+    if (!state.delegationToken) {
+      stopDelegationWatch(state);
+      return;
+    }
+    const grant = readDelegationGrant(state.delegationToken);
+    if (validateDelegationGrant(grant) === undefined) return;
+    stopDelegationWatch(state);
+    state.delegationError = DELEGATION_INVALID_MESSAGE;
+    clearDelegatedCredential(state);
+    invalidateRequests(state);
+    state.notify?.("Gateway delegation is no longer valid; delegated access stopped.", "error");
+  }, DELEGATION_WATCH_MS);
+  timer.unref?.();
+  state.delegationWatch = timer;
+}
+
+async function validatedDelegationProfile(state: SessionState, vault: GatewayVault): Promise<GatewayCatalogProfile | undefined> {
+  const token = state.delegationToken;
+  if (!token) return undefined;
+  const invalid = (): undefined => {
+    state.delegationError = DELEGATION_INVALID_MESSAGE;
+    clearDelegatedCredential(state);
+    invalidateRequests(state);
+    return undefined;
+  };
+  const liveGrant = (): GatewayDelegationGrant | undefined => {
+    const grant = readDelegationGrant(token);
+    if (!grant || validateDelegationGrant(grant) !== undefined) return undefined;
+    return grant;
+  };
+  const grant = liveGrant();
+  if (!grant) return invalid();
+  let rawParent: string | undefined;
+  let credential: string | undefined;
+  try {
+    rawParent = await vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(grant.parentSessionId));
+    credential = await vault.read(CREDENTIAL_SERVICE, `credential:${grant.reference.account}`);
+  } catch {
+    return invalid();
+  }
+  // Point-of-use check after the vault awaits: revocation, expiry or parent loss discards the read credential.
+  const after = liveGrant();
+  if (!after || after.tokenHash !== grant.tokenHash || after.parentGeneration !== grant.parentGeneration
+    || after.reference.origin !== grant.reference.origin || after.reference.account !== grant.reference.account) {
+    return invalid();
+  }
+  const parentReference = parseProfileReference(rawParent);
+  if (!rawParent || !parentReference) return invalid();
+  if (parentReference.origin !== after.reference.origin || parentReference.account !== after.reference.account) return invalid();
+  if (gatewayProfileReferenceGeneration(rawParent) !== after.parentGeneration) return invalid();
+  if (!credential) return invalid();
+  state.credential = credential;
+  state.reference = { origin: after.reference.origin, account: after.reference.account };
+  state.origin = after.reference.origin;
+  state.account = after.reference.account;
+  state.ephemeral = false;
+  state.parentSessionId = after.parentSessionId;
+  state.delegated = true;
+  state.delegationError = undefined;
+  writeGatewaySessionPolicy(state.sessionId);
+  startDelegationWatch(state);
+  return { origin: after.reference.origin, account: after.reference.account, credential };
+}
+
+async function restoreProfile(state: SessionState, vault: GatewayVault): Promise<boolean> {
+  if (state.delegationToken) {
+    return (await validatedDelegationProfile(state, vault)) !== undefined;
+  }
+  if (state.credential && (state.reference || state.ephemeral && state.origin)) return true;
+  const reference = parseProfileReference(await vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId)));
+  if (!reference) return false;
+  const credential = await vault.read(CREDENTIAL_SERVICE, `credential:${reference.account}`);
+  if (!credential) return false;
+  state.credential = credential;
+  state.reference = reference;
+  state.account = reference.account;
+  state.origin = reference.origin;
+  state.ephemeral = false;
+  writeGatewaySessionPolicy(state.sessionId);
+  return true;
+}
+
+async function clearStoredProfile(state: SessionState, vault: GatewayVault): Promise<void> {
+  const sessionId = state.sessionId;
+  const reference = state.reference;
+  const ephemeral = state.ephemeral;
+  const delegated = state.delegated === true;
+  invalidateRequests(state);
+  clearSession(state);
+  if (delegated) {
+    state.delegationError = DELEGATION_INVALID_MESSAGE;
+    return;
+  }
+  revokeDelegationGrantsForParent(sessionId);
+  if (ephemeral || !reference) return;
+  let failure: unknown;
+  try {
+    await vault.remove(CREDENTIAL_SERVICE, gatewayProfileAccount(sessionId));
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    await vault.remove(CREDENTIAL_SERVICE, `credential:${reference.account}`);
+  } catch (error) {
+    failure ??= error;
+  }
+  if (failure) throw new Error("Gateway local credential cleanup failed; inspect the native credential store.");
 }
 
 function helpText(): string {
   return [
-    "/gateway — disconnected until PI_GATEWAY_URL is configured.",
-    "/gateway status — show local connection configuration without network access.",
+    "/gateway login — authenticate and save this PI session in the native credential store.",
+    "/gateway login --ephemeral — opt in to a session-only credential if native storage is unavailable.",
+    "/gateway logout — remove the local credential for this device without revoking the device.",
+    "/gateway refresh — refresh the authorized Gateway model catalog and publish it to PI's model selector.",
+    "/gateway status — read the authenticated profile and provider catalog.",
     "/gateway profile — read the authenticated device profile.",
     "/gateway test — read the bundled synthetic profile fixture without network access.",
   ].join("\n");
 }
 
-export default function gatewayExtension(pi: ExtensionAPI): void {
-  let session: SessionState | undefined;
+export interface GatewayCatalogCompatibilityExport {
+  readonly compatibility: typeof GATEWAY_CATALOG_COMPATIBILITY;
+  readonly providerId: typeof GATEWAY_PROVIDER_ID;
+}
 
-  pi.on("session_start", () => {
-    session?.controller.abort();
-    session = { controller: new AbortController() };
-  });
+export const GATEWAY_EXTENSION_COMPATIBILITY: GatewayCatalogCompatibilityExport = Object.freeze({
+  compatibility: GATEWAY_CATALOG_COMPATIBILITY,
+  providerId: GATEWAY_PROVIDER_ID,
+});
 
-  pi.on("session_shutdown", () => {
-    session?.controller.abort();
-    session = undefined;
-  });
+export function createGatewayExtension(dependencies: GatewayDependencies) {
+  const factoryDelegationToken = (() => {
+    const raw = process.env[GATEWAY_DELEGATION_ENV];
+    delete process.env[GATEWAY_DELEGATION_ENV];
+    return isValidDelegationToken(raw) ? raw : undefined;
+  })();
+  const inferenceLedger = dependencies.inference?.ledger ?? createGatewayInferenceLedger();
+  const extension = (pi: ExtensionAPI): void => {
+    let session: SessionState | undefined;
+    const catalog = new GatewayCatalogStore();
+    const allowLoopback = dependencies.allowLoopback ?? false;
 
-  pi.registerCommand(GATEWAY_COMMAND, {
-    description: "Connect PI to the configured Gateway",
-    getHelp: helpText,
-    handler: async (args, rawContext) => {
-      const ctx = rawContext as unknown as CommandContext;
-      const state = session ?? { controller: new AbortController() };
-      session = state;
-      const [command] = args.trim().split(/\s+/, 1);
-      if (!command || command === "help") {
-        ctx.ui.notify(helpText(), "info");
+    function isProfileActive(profile: GatewayCatalogProfile): boolean {
+      const state = session;
+      if (!state || state.credential !== profile.credential) return false;
+      const origin = state.reference?.origin ?? state.origin;
+      const account = state.reference?.account ?? state.account;
+      return origin === profile.origin && account === profile.account;
+    }
+
+    async function activeProfileFor(state: SessionState): Promise<GatewayCatalogProfile | undefined> {
+      try {
+        if (state.delegationToken || !state.credential) {
+          if (!(await restoreProfile(state, dependencies.vault))) return undefined;
+        }
+      } catch {
+        return undefined;
+      }
+      const origin = state.reference?.origin ?? state.origin;
+      const account = state.reference?.account ?? state.account;
+      if (!state.credential || !origin || !account) return undefined;
+      return { origin, account, credential: state.credential };
+    }
+
+    function clientForProfile(profile: GatewayCatalogProfile): GatewayClient {
+      const state = session;
+      if (!state?.delegationToken) return createClient(profile.origin, profile.credential, dependencies.fetchImpl, allowLoopback);
+      return new GatewayClient({
+        baseUrl: profile.origin,
+        allowLoopback,
+        fetchImpl: dependencies.fetchImpl,
+        credentials: {
+          async resolve() {
+            const current = await activeProfileFor(state);
+            if (!current || current.origin !== profile.origin || current.account !== profile.account || current.credential !== profile.credential) return "";
+            return current.credential;
+          },
+        },
+      });
+    }
+
+    async function handleCatalogUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
+      if (!isProfileActive(profile)) return;
+      catalog.invalidateForProfile(profile);
+      const state = session;
+      if (state) state.catalogError = error;
+      if (state) {
+        try {
+          await clearStoredProfile(state, dependencies.vault);
+        } catch {
+          clearSession(state);
+          state.notify?.("Gateway local credential cleanup failed; inspect the native credential store.", "error");
+        }
+      }
+      state?.notify?.("Gateway credential rejected; gateway models were removed. Run /gateway login to choose an authorized profile.", "error");
+    }
+
+    async function handleCatalogForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
+      if (!isProfileActive(profile)) return;
+      catalog.invalidateForProfile(profile);
+      if (session) session.catalogError = error;
+      session?.notify?.("Gateway catalog permission denied; gateway models were removed. Review Gateway access and run /gateway refresh or /gateway login.", "warning");
+    }
+
+    async function triggerCatalogRefresh(
+      ctx: CommandContext,
+      state: SessionState,
+      options: { force?: boolean; signal?: AbortSignal } = {},
+    ): Promise<{ updated: boolean; revision?: string; modelCount: number }> {
+      const registry = ctx.modelRegistry;
+      if (!registry?.refresh) {
+        return { updated: false, revision: catalog.current?.revision, modelCount: catalog.models().length };
+      }
+      state.catalogError = undefined;
+      const result = await registry.refresh({
+        providers: [GATEWAY_PROVIDER_ID],
+        allowNetwork: true,
+        force: options.force ?? true,
+        signal: options.signal ?? state.controller.signal,
+      });
+      if (result?.aborted) throw state.catalogError ?? new GatewayError("Gateway catalog refresh was cancelled.", { code: "cancelled" });
+      const refreshError = result?.errors?.get(GATEWAY_PROVIDER_ID) ?? state.catalogError;
+      if (refreshError) throw refreshError;
+      return {
+        updated: catalog.outcome?.status === "updated",
+        revision: catalog.current?.revision ?? catalog.outcome?.revision,
+        modelCount: catalog.models().length,
+      };
+    }
+
+    async function clearCatalogFromRegistry(ctx: CommandContext, state: SessionState): Promise<void> {
+      const registry = ctx.modelRegistry;
+      if (!registry?.refresh) return;
+      try {
+        await registry.refresh({ providers: [GATEWAY_PROVIDER_ID], allowNetwork: false, signal: state.controller.signal });
+      } catch {
+        // The local snapshot is already cleared; PI removes unavailable models on its next availability pass.
+      }
+    }
+
+    async function awaitPendingRefresh(state: SessionState): Promise<void> {
+      const pending = state.pendingRefresh;
+      if (!pending) return;
+      try {
+        await pending;
+      } catch {
+        // Background resume failures were recorded by the trigger; explicit commands re-attempt.
+      }
+    }
+
+    let currentContext: CommandContext | undefined;
+
+    function recoveryClaimDirectory(ctx: CommandContext | undefined): string {
+      const env = process.env.PI_CODING_AGENT_DIR;
+      if (typeof env === "string" && env.trim()) return path.join(env, "gateway-recovery-claims");
+      const sessionDir = ctx?.sessionManager.getSessionDir?.();
+      if (typeof sessionDir === "string" && sessionDir.trim()) return path.join(path.dirname(sessionDir), "gateway-recovery-claims");
+      return path.join(os.homedir(), ".pi", "agent", "gateway-recovery-claims");
+    }
+
+    function refreshSessionBranch(ctx: CommandContext): readonly GatewayRecoveryBranchEntry[] | undefined {
+      const sm = ctx.sessionManager;
+      try {
+        const file = typeof sm.getSessionFile === "function" ? sm.getSessionFile() : undefined;
+        if (typeof file !== "string" || !file || !fs.existsSync(file)) return undefined;
+        const entries: GatewayRecoveryBranchEntry[] = [];
+        for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const parsed = JSON.parse(line) as GatewayRecoveryBranchEntry & { type?: string };
+            if (parsed && typeof parsed === "object" && parsed.type !== "session") entries.push(parsed);
+          } catch {
+            // Ignore a partially written session line.
+          }
+        }
+        if (entries.length === 0) return undefined;
+        const byId = new Map<string, GatewayRecoveryBranchEntry>();
+        for (const entry of entries) if (typeof entry.id === "string") byId.set(entry.id, entry);
+        let leaf: GatewayRecoveryBranchEntry | undefined;
+        for (const entry of entries) if (typeof entry.id === "string") leaf = entry;
+        if (!leaf) return undefined;
+        const branch: GatewayRecoveryBranchEntry[] = [];
+        const seen = new Set<string>();
+        let cursor: GatewayRecoveryBranchEntry | undefined = leaf;
+        while (cursor && typeof cursor.id === "string" && !seen.has(cursor.id)) {
+          seen.add(cursor.id);
+          branch.unshift(cursor);
+          cursor = typeof cursor.parentId === "string" ? byId.get(cursor.parentId) : undefined;
+        }
+        return branch;
+      } catch {
+        return undefined;
+      }
+    }
+
+    const recoveryController = new GatewayRecoveryController({
+      clientFor: (profile) => clientForProfile(profile),
+      isProfileActive,
+      appendEntry: (checkpoint) => {
+        try {
+          if (typeof pi.appendEntry === "function") pi.appendEntry(GATEWAY_RECOVERY_ENTRY_TYPE, checkpoint);
+        } catch {
+          // The session may already be replaced or torn down.
+        }
+      },
+      session: () => {
+        const ctx = currentContext;
+        if (!ctx) return undefined;
+        const sm = ctx.sessionManager;
+        return { sessionId: sm.getSessionId(), leafId: typeof sm.getLeafId === "function" ? sm.getLeafId() : null };
+      },
+      ...(dependencies.recovery ? { timing: dependencies.recovery } : {}),
+      claimDirectory: () => recoveryClaimDirectory(currentContext),
+      refreshBranch: () => {
+        const ctx = currentContext;
+        return ctx ? refreshSessionBranch(ctx) : undefined;
+      },
+      status: (text) => { currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, text); },
+      notify: (message, type) => { currentContext?.ui.notify(message, type); },
+    });
+
+    function recoveryReference(checkpoint: GatewayRecoveryCheckpoint, requestId?: string): string {
+      const parts: string[] = [];
+      const logical = requestId ?? checkpoint.logicalId;
+      if (logical) parts.push(`Request ID: ${logical}.`);
+      parts.push(`Idempotency-Key: ${checkpoint.idempotencyKey}.`);
+      return ` ${parts.join(" ")}`;
+    }
+
+    function recoveryStopMessage(code: string, detail: string, checkpoint: GatewayRecoveryCheckpoint, requestId?: string): string {
+      return `Gateway recovery could not safely resume the interrupted request: ${detail} [${code}]. Known history was preserved; continue manually when ready.${recoveryReference(checkpoint, requestId)}`;
+    }
+
+    function sendRecoveryNotice(message: string, type: "info" | "warning" | "error" = "warning"): void {
+      currentContext?.ui.notify(message, type);
+      if (typeof pi.sendMessage === "function") {
+        try {
+          pi.sendMessage({ customType: GATEWAY_RECOVERY_NOTICE_TYPE, content: message, display: true });
+        } catch {
+          // The notice is already delivered through the terminal notification.
+        }
+      }
+    }
+
+    function recoveryRouteModel(route: GatewayRecoveryReplayPlan["route"]): GatewayCatalogModel | undefined {
+      return catalog.models().find((entry) => entry.route.route_id === route.routeId
+        && entry.route.provider === route.provider
+        && entry.route.operation === route.operation
+        && entry.route.model === route.model);
+    }
+
+    async function recoverFromSessionBranch(ctx: CommandContext, state: SessionState): Promise<void> {
+      const sm = ctx.sessionManager;
+      if (typeof sm.getBranch !== "function") return;
+      const branch = refreshSessionBranch(ctx) ?? (sm.getBranch() as readonly GatewayRecoveryBranchEntry[]);
+      if (!Array.isArray(branch) || branch.length === 0) return;
+      const profile = await activeProfileFor(state);
+      if (!profile || session !== state) return;
+      const restored = restorePendingRecovery({ branch, profile, sessionId: sm.getSessionId() });
+      const checkpoint = restored.checkpoint;
+      if (!checkpoint) return;
+      if (!isProfileActive(profile)) return;
+      recoveryController.restorePending(checkpoint);
+      let prepared;
+      try {
+        prepared = await recoveryController.prepareReplay({ checkpoint, profile, branch, signal: state.controller.signal });
+      } catch {
+        currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, undefined);
         return;
       }
-      if (command === "status") {
-        const baseUrl = process.env[GATEWAY_ENV_URL];
-        if (!baseUrl) {
-          ctx.ui.notify("Disconnected. No Gateway endpoint is configured; no network request was made.", "info");
+      currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, undefined);
+      if (session !== state || prepared.kind === "cancelled") return;
+      if (prepared.kind === "replay") {
+        const model = recoveryRouteModel(prepared.plan.route);
+        if (!model) {
+          recoveryController.discardPreparedReplay();
+          sendRecoveryNotice(recoveryStopMessage("recovery_blocked", "the interrupted route is not present in the authorized catalog snapshot", checkpoint, prepared.plan.logicalId), "error");
+          return;
+        }
+        const current = ctx.model;
+        const modelMatches = !!current && current.provider === GATEWAY_PROVIDER_ID && current.id === model.id;
+        if (!modelMatches && typeof pi.setModel === "function") {
+          let selected = false;
+          try {
+            selected = await pi.setModel(model as never);
+          } catch {
+            selected = false;
+          }
+          if (!selected) {
+            recoveryController.discardPreparedReplay();
+            sendRecoveryNotice(recoveryStopMessage("recovery_blocked", "the interrupted route model could not be selected for the recovery turn", checkpoint, prepared.plan.logicalId), "error");
+            return;
+          }
+        }
+        if (session !== state) {
+          recoveryController.discardPreparedReplay();
+          return;
+        }
+        if (typeof pi.sendMessage !== "function") {
+          recoveryController.discardPreparedReplay();
           return;
         }
         try {
-          sessionClient(ctx, state.controller.signal);
-          ctx.ui.notify("Gateway endpoint is configured; no network request was made.", "info");
-        } catch (error) {
-          reportError(ctx, error);
+          pi.sendMessage({ customType: GATEWAY_RECOVERY_TRIGGER_TYPE, content: GATEWAY_RECOVERY_TRIGGER_TEXT, display: false }, { triggerTurn: true });
+        } catch {
+          recoveryController.discardPreparedReplay();
+          sendRecoveryNotice(recoveryStopMessage("recovery_blocked", "the recovery turn could not be started", checkpoint, prepared.plan.logicalId), "error");
         }
         return;
       }
-      if (command === "test") {
+      if (prepared.kind === "cancel-pending") {
+        recoveryController.markCancelPending({ stepId: checkpoint.stepId, ...(prepared.requestId ? { requestId: prepared.requestId } : {}) });
+        currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, "Cancelamento pendente");
+        sendRecoveryNotice(`Gateway cancellation is pending; the interrupted request was not resumed and remains pending until the Gateway confirms its final state.${recoveryReference(checkpoint, prepared.requestId)}`, "warning");
+        return;
+      }
+      if (prepared.kind === "not-found") {
+        sendRecoveryNotice(recoveryStopMessage("recovery_not_found", "the Gateway has no recovery record for this request; the outcome could not be confirmed", checkpoint), "warning");
+        return;
+      }
+      if (prepared.terminal === true) {
+        recoveryController.onTerminal({ stepId: checkpoint.stepId, state: prepared.terminalState ?? "failed" });
+        sendRecoveryNotice(recoveryStopMessage(prepared.code, prepared.detail, checkpoint, prepared.requestId), prepared.terminalState === "aborted" ? "warning" : "error");
+        return;
+      }
+      sendRecoveryNotice(recoveryStopMessage(prepared.code, prepared.detail, checkpoint, prepared.requestId), prepared.code === "tool_effect_uncertain" || prepared.code === "replay_claimed" ? "warning" : "error");
+    }
+
+    async function scheduleSessionRecovery(ctx: CommandContext, state: SessionState): Promise<void> {
+      if (typeof ctx.sessionManager.getBranch !== "function") return;
+      await awaitPendingRefresh(state);
+      if (session !== state) return;
+      try {
+        await recoverFromSessionBranch(ctx, state);
+      } catch {
+        currentContext?.ui.setStatus?.(GATEWAY_RECOVERY_STATUS_KEY, undefined);
+      }
+    }
+
+    async function cleanupUnauthorized(ctx: CommandContext, state: SessionState, error: unknown): Promise<boolean> {
+      if (error instanceof GatewayError && error.code === "unauthorized") {
+        const account = state.reference?.account ?? state.account;
+        const origin = state.reference?.origin ?? state.origin;
+        catalog.invalidate({ clearSnapshot: true, account, origin });
         try {
-          const simulator = createGatewaySimulator();
-          const client = new GatewayClient({
-            baseUrl: "https://gateway.synthetic.invalid",
-            credentials: { async resolve() { return "synthetic-device-credential"; } },
-            fetchImpl: simulator.fetch,
-          });
-          await client.readProfile(state.controller.signal);
-          ctx.ui.notify(`Synthetic profile read: ${String(SYNTHETIC_PROFILE.profile.display_name)} (${SYNTHETIC_PROFILE.fixture}); no network request was made.`, "info");
-        } catch (error) {
-          reportError(ctx, error);
+          await clearStoredProfile(state, dependencies.vault);
+        } catch {
+          clearSession(state);
+          reportError(ctx, new Error("Gateway local credential cleanup failed; inspect the native credential store."));
+          return false;
         }
+      }
+      return true;
+    }
+
+    let provider: unknown;
+    let boundRuntime: object | undefined;
+
+    function shareRuntimeProvider(ctx: CommandContext): void {
+      const runtime = (ctx.modelRegistry as { runtime?: unknown } | undefined)?.runtime;
+      if (!runtime || typeof runtime !== "object") return;
+      boundRuntime = runtime;
+      const slots = runtimeProviderSlots();
+      const existing = slots.get(runtime);
+      if (!existing) {
+        slots.set(runtime, { provider });
         return;
       }
-      if (command === "profile") {
-        try {
-          const client = sessionClient(ctx, state.controller.signal);
-          await client.readProfile(state.controller.signal);
-          ctx.ui.notify("Authenticated profile read completed.", "info");
-        } catch (error) {
-          reportError(ctx, error);
-        }
-        return;
+      if (existing.provider === provider) return;
+      try {
+        pi.registerProvider(existing.provider as never);
+      } catch {
+        // The canonical provider keeps serving this runtime when re-registration is rejected.
       }
-      ctx.ui.notify(`Unknown /gateway command: ${command}. Use /gateway help.`, "warning");
-    },
-  });
+    }
+
+    async function issueDelegationForState(state: SessionState): Promise<{ token: string } | undefined> {
+      if (state.delegated || state.delegationToken || !state.credential) return undefined;
+      let raw: string | undefined;
+      try {
+        raw = await dependencies.vault.read(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId));
+      } catch {
+        return undefined;
+      }
+      const reference = parseProfileReference(raw);
+      if (!raw || !reference) return undefined;
+      const origin = state.reference?.origin ?? state.origin;
+      const account = state.reference?.account ?? state.account;
+      if (origin !== reference.origin || account !== reference.account) return undefined;
+      let storedCredential: string | undefined;
+      try {
+        storedCredential = await dependencies.vault.read(CREDENTIAL_SERVICE, `credential:${reference.account}`);
+      } catch {
+        return undefined;
+      }
+      if (!storedCredential || storedCredential !== state.credential) return undefined;
+      try {
+        const issued = issueDelegationGrant({
+          parentSessionId: state.sessionId,
+          reference,
+          parentGeneration: gatewayProfileReferenceGeneration(raw),
+        });
+        ensureDelegationHeartbeat(state);
+        return { token: issued.token };
+      } catch {
+        return undefined;
+      }
+    }
+
+    function inheritGatewayPolicy(state: SessionState): void {
+      if (readGatewaySessionPolicy(state.sessionId)) return;
+      if (!state.parentSessionFile) return;
+      if (!gatewayPolicyActive(undefined, state.parentSessionFile)) return;
+      writeGatewaySessionPolicy(state.sessionId);
+    }
+
+    function sessionInitialState(ctx: CommandContext): SessionState {
+      const state: SessionState = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
+      let header: { parentSession?: unknown } | null | undefined;
+      try {
+        header = ctx.sessionManager.getHeader?.();
+      } catch {
+        header = undefined;
+      }
+      if (typeof header?.parentSession === "string" && header.parentSession) state.parentSessionFile = header.parentSession;
+      if (factoryDelegationToken) state.delegationToken = factoryDelegationToken;
+      return state;
+    }
+
+    pi.on("session_start", (_event, rawContext) => {
+      session?.controller.abort();
+      catalog.invalidate({ clearSnapshot: true });
+      const ctx = rawContext as unknown as CommandContext;
+      currentContext = ctx;
+      recoveryController.discardPreparedReplay();
+      const state = sessionInitialState(ctx);
+      state.notify = (message, type) => ctx.ui.notify(message, type);
+      session = state;
+      shareRuntimeProvider(ctx);
+      inheritGatewayPolicy(state);
+      const brokerEntry: GatewayDelegationBrokerEntry = { issue: () => issueDelegationForState(state) };
+      state.brokerEntry = brokerEntry;
+      registerDelegationBroker(state.sessionId, brokerEntry);
+      if (ctx.modelRegistry?.refresh) {
+        state.pendingRefresh = (async () => {
+          try {
+            const profile = await activeProfileFor(state);
+            if (!profile) return;
+            await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+          } catch {
+            // Resume refresh failures surface on the next explicit command.
+          }
+        })();
+        if (state.delegationToken) return state.pendingRefresh;
+      }
+      void scheduleSessionRecovery(ctx, state).catch(() => undefined);
+    });
+
+    pi.on("session_shutdown", () => {
+      recoveryController.prepareForShutdown();
+      const state = session;
+      state?.controller.abort();
+      stopDelegationWatch(state);
+      stopDelegationHeartbeat(state);
+      if (state?.brokerEntry) unregisterDelegationBroker(state.sessionId, state.brokerEntry);
+      if (state && !state.delegated && !state.delegationToken) revokeDelegationGrantsForParent(state.sessionId);
+      if (state?.delegationToken) {
+        delete process.env[GATEWAY_DELEGATION_ENV];
+        clearDelegatedCredential(state);
+      }
+      delete process.env[GATEWAY_DELEGATION_ENV];
+      if (boundRuntime) {
+        const slots = runtimeProviderSlots();
+        if (slots.get(boundRuntime)?.provider === provider) slots.delete(boundRuntime);
+        boundRuntime = undefined;
+      }
+      catalog.invalidate({ clearSnapshot: true });
+      session = undefined;
+      currentContext = undefined;
+    });
+
+    pi.on("session_tree", (_event, rawContext) => {
+      const ctx = rawContext as unknown as CommandContext;
+      currentContext = ctx;
+      recoveryController.discardPreparedReplay();
+      const state = session;
+      if (state) void scheduleSessionRecovery(ctx, state).catch(() => undefined);
+    });
+
+    pi.on("turn_end", () => {
+      const latest = inferenceLedger.latest();
+      if (latest && latest.status === "completed") recoveryController.completeStep(latest.stepId);
+    });
+
+    pi.on("context", (event) => {
+      const messages = (event as unknown as { messages?: readonly unknown[] }).messages;
+      if (!Array.isArray(messages)) return;
+      const filtered = messages.filter((message) => {
+        if (!message || typeof message !== "object") return true;
+        const record = message as { role?: unknown; customType?: unknown };
+        return !(record.role === "custom" && typeof record.customType === "string" && record.customType.startsWith("gateway-recovery-"));
+      });
+      if (filtered.length === messages.length) return;
+      return { messages: filtered as never };
+    });
+
+    const host = {
+      catalog,
+      activeProfile: async (): Promise<GatewayCatalogProfile | undefined> => {
+        const state = session;
+        return state ? activeProfileFor(state) : undefined;
+      },
+      isProfileActive,
+      clientFor: clientForProfile,
+      onUnauthorized: handleCatalogUnauthorized,
+      onForbidden: handleCatalogForbidden,
+      authenticationError: () => session?.delegationError,
+      revalidateProfile: async (profile: GatewayCatalogProfile): Promise<boolean> => {
+        const state = session;
+        if (!state) return false;
+        if (!state.delegationToken) return true;
+        const current = await activeProfileFor(state);
+        return !!current && current.origin === profile.origin && current.account === profile.account && current.credential === profile.credential;
+      },
+      inference: {
+        ledger: inferenceLedger,
+        session: () => session
+          ? {
+            sessionId: session.sessionId,
+            ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+            ...(session.delegated ? { delegated: true } : {}),
+          }
+          : undefined,
+        recovery: recoveryController,
+        ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
+        ...(dependencies.inference?.limits ? { limits: dependencies.inference.limits } : {}),
+        ...(Number.isSafeInteger(dependencies.inference?.timeoutMs) && dependencies.inference!.timeoutMs! > 0
+          ? { timeoutMs: dependencies.inference!.timeoutMs }
+          : {}),
+        signal: () => session?.controller.signal,
+      },
+    };
+    provider = createGatewayProvider(host);
+    pi.registerProvider(provider as never);
+
+    pi.registerCommand(GATEWAY_COMMAND, {
+      description: "Connect PI to the configured Gateway",
+      getHelp: helpText,
+      handler: async (args, rawContext) => {
+        const ctx = rawContext as unknown as CommandContext;
+        currentContext = ctx;
+        const state = session ?? sessionInitialState(ctx);
+        state.notify = (message, type) => ctx.ui.notify(message, type);
+        session = state;
+        const [command, option] = args.trim().split(/\s+/, 2);
+        if (!command || command === "help") {
+          ctx.ui.notify(helpText(), "info");
+          return;
+        }
+        if (command === "login") {
+          if (option !== undefined && option !== "--ephemeral") {
+            ctx.ui.notify("Do not pass the Gateway credential as a command argument; use the secure prompt.", "error");
+            return;
+          }
+          if (ctx.mode !== "tui" || !ctx.hasUI) {
+            ctx.ui.notify("Run Gateway login from an interactive PI TUI; credentials are never accepted as command arguments.", "error");
+            return;
+          }
+          try {
+            await awaitPendingRefresh(state);
+            const origin = await resolveOrigin(ctx, state.controller.signal, allowLoopback);
+            if (!origin) return;
+            if (!state.credential) {
+              try {
+                await restoreProfile(state, dependencies.vault);
+              } catch (error) {
+                if (!(error instanceof GatewayVaultUnavailableError)) throw error;
+                if (option !== "--ephemeral") throw vaultUnavailableError();
+              }
+            }
+            const destination = gatewayDestinationLabel(origin);
+            if (!await ctx.ui.confirm("Confirm Gateway destination?", `Send the device credential over HTTPS to ${destination}?`)) return;
+            const candidate = await requestSecret(ctx.ui, state.controller.signal);
+            if (!candidate) return;
+            const result = await createClient(origin, candidate, dependencies.fetchImpl, allowLoopback).readProfile(state.controller.signal);
+            if (!result.value) throw new GatewayError("Gateway did not return an authenticated profile.", { code: "invalid_contract" });
+            const identity = readGatewayIdentity(result.value);
+            const account = gatewayCredentialAccount(origin, identity);
+            if (state.credential && !await ctx.ui.confirm("Switch Gateway profile?", `Switch to ${origin} as ${maskGatewayIdentity(identity)}?`)) return;
+            const previousAccount = state.reference?.account ?? state.account;
+            const previousOrigin = state.reference?.origin ?? state.origin;
+            if (option === "--ephemeral") {
+              if (!await ctx.ui.confirm("Use an ephemeral Gateway session?", "The credential will not survive a PI restart.")) return;
+              invalidateRequests(state);
+              if (state.reference) await clearStoredProfile(state, dependencies.vault);
+              else {
+                invalidateRequests(state);
+                clearSession(state);
+              }
+              catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
+              state.credential = candidate;
+              state.origin = origin;
+              state.account = account;
+              state.profile = result.value;
+              state.ephemeral = true;
+            } else {
+              const previous = state.reference;
+              const existingTargetCredential = await dependencies.vault.read(CREDENTIAL_SERVICE, `credential:${account}`);
+              try {
+                await dependencies.vault.write(CREDENTIAL_SERVICE, `credential:${account}`, candidate);
+                await dependencies.vault.write(CREDENTIAL_SERVICE, gatewayProfileAccount(state.sessionId), JSON.stringify({ origin, account } satisfies ProfileReference));
+              } catch (error) {
+                if (existingTargetCredential !== undefined) {
+                  await dependencies.vault.write(CREDENTIAL_SERVICE, `credential:${account}`, existingTargetCredential).catch(() => undefined);
+                } else {
+                  await dependencies.vault.remove(CREDENTIAL_SERVICE, `credential:${account}`).catch(() => undefined);
+                }
+                throw error;
+              }
+              invalidateRequests(state);
+              clearSession(state);
+              catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
+              state.credential = candidate;
+              state.reference = { origin, account };
+              state.origin = origin;
+              state.account = account;
+              state.profile = result.value;
+              if (previous && previous.account !== account) {
+                try {
+                  await dependencies.vault.remove(CREDENTIAL_SERVICE, `credential:${previous.account}`);
+                } catch {
+                  ctx.ui.notify("Gateway profile connected, but the previous local credential could not be removed.", "error");
+                  return;
+                }
+              }
+            }
+            revokeDelegationGrantsForParent(state.sessionId);
+            writeGatewaySessionPolicy(state.sessionId);
+            ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)}.`, "info");
+            if (ctx.modelRegistry?.refresh) {
+              try {
+                await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+              } catch (error) {
+                reportError(ctx, error);
+              }
+            }
+          } catch (error) {
+            reportError(ctx, error instanceof GatewayVaultUnavailableError ? vaultUnavailableError() : error);
+          }
+          return;
+        }
+        if (command === "logout") {
+          try {
+            if (!state.credential && !state.ephemeral) await restoreProfile(state, dependencies.vault);
+            const previousAccount = state.reference?.account ?? state.account;
+            const previousOrigin = state.reference?.origin ?? state.origin;
+            catalog.invalidate({ clearSnapshot: true, account: previousAccount, origin: previousOrigin });
+            await clearStoredProfile(state, dependencies.vault);
+            clearGatewaySessionPolicy(state.sessionId);
+            await clearCatalogFromRegistry(ctx, state);
+            ctx.ui.notify("Gateway disconnected from this PI session; the device credential was not revoked.", "info");
+          } catch (error) {
+            reportError(ctx, error);
+          }
+          return;
+        }
+        if (command === "refresh") {
+          let requestAccount: string | undefined;
+          try {
+            await awaitPendingRefresh(state);
+            if (!await restoreProfile(state, dependencies.vault)) {
+              if (state.ephemeral && state.credential) {
+                state.origin = state.origin ?? configuredOrigin(allowLoopback);
+              } else {
+                throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+              }
+            }
+            const origin = state.reference?.origin ?? state.origin ?? configuredOrigin(allowLoopback);
+            if (state.reference) {
+              state.origin = state.reference.origin;
+              state.account = state.reference.account;
+            } else {
+              state.origin = origin;
+            }
+            if (!ctx.modelRegistry?.refresh) {
+              throw new GatewayError("PI model registry is unavailable; cannot publish the Gateway catalog.", { code: "configuration" });
+            }
+            requestAccount = state.reference?.account ?? state.account;
+            const outcome = await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
+            if (state.credential !== undefined && (state.reference?.account ?? state.account) !== requestAccount) return;
+            const unchanged = catalog.outcome?.status === "not-modified";
+            ctx.ui.notify(`Gateway catalog ${unchanged ? "unchanged" : "refreshed"} (revision ${outcome.revision ?? "unknown"}, ${outcome.modelCount} model(s)).`, "info");
+          } catch (error) {
+            if (requestAccount !== undefined && state.credential !== undefined && (state.reference?.account ?? state.account) !== requestAccount) return;
+            if (!await cleanupUnauthorized(ctx, state, error)) return;
+            reportError(ctx, error);
+          }
+          return;
+        }
+        if (command === "status" || command === "profile") {
+          try {
+            await awaitPendingRefresh(state);
+            if (!await restoreProfile(state, dependencies.vault)) {
+              if (state.ephemeral && state.credential) {
+                state.origin = state.origin ?? configuredOrigin(allowLoopback);
+              } else {
+                throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+              }
+            }
+            const origin = state.reference?.origin ?? state.origin ?? configuredOrigin(allowLoopback);
+            const client = createClient(origin, state.credential!, dependencies.fetchImpl, allowLoopback);
+            const profile = await client.readProfile(state.controller.signal);
+            if (command === "profile") {
+              state.profile = profile.value;
+              ctx.ui.notify("Authenticated profile read completed.", "info");
+              return;
+            }
+            const providers = await client.listProviders({ signal: state.controller.signal });
+            state.profile = profile.value;
+            state.providers = providers.value;
+            const identity = readGatewayIdentity(profile.value);
+            ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)} (${identity.organization}); providers: ${providers.value.map((provider) => provider.id).join(", ")}.`, "info");
+          } catch (error) {
+            if (!await cleanupUnauthorized(ctx, state, error)) return;
+            reportError(ctx, error);
+          }
+          return;
+        }
+        if (command === "test") {
+          try {
+            const simulator = createGatewaySimulator();
+            const client = new GatewayClient({
+              baseUrl: "https://gateway.synthetic.invalid",
+              credentials: { async resolve() { return "synthetic-device-credential"; } },
+              fetchImpl: simulator.fetch,
+            });
+            await client.readProfile(state.controller.signal);
+            ctx.ui.notify(`Synthetic profile read: ${String(SYNTHETIC_PROFILE.profile.display_name)} (${SYNTHETIC_PROFILE.fixture}); no network request was made.`, "info");
+          } catch (error) {
+            reportError(ctx, error);
+          }
+          return;
+        }
+        ctx.ui.notify(`Unknown /gateway command: ${command}. Use /gateway help.`, "warning");
+      },
+    });
+  };
+  return Object.assign(extension, { inferenceLedger });
+}
+
+export default function gatewayExtension(pi: ExtensionAPI): void {
+  createGatewayExtension({ vault: new NativeGatewayVault() })(pi);
 }

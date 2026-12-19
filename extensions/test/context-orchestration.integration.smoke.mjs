@@ -90,18 +90,18 @@ try {
   const runner = session.extensionRunner;
   const command = (name, args) => session.extensionRunner.getCommand(name).handler(args, session.extensionRunner.createCommandContext());
   await runner.emit({ type: "session_start" });
-  assert.equal(gpt.contextWindow, 300_000);
+  assert.equal(gpt.contextWindow, 271_000);
   await command("orchestration", "conductor");
-  assert.equal(gpt.contextWindow, 210_000, "conductor command synchronously applies default reduction after session entry append");
-  assert.equal(statuses.get("context-mode"), "210K");
+  assert.equal(gpt.contextWindow, 189_700, "conductor command synchronously applies default reduction after session entry append");
+  assert.equal(statuses.get("context-mode"), "190K");
   await command("context-mode", "high");
   assert.equal(gpt.contextWindow, 560_000);
   assert.deepEqual(JSON.parse(fs.readFileSync(agentSettingsPath, "utf8")), { contextMode: "high", syntheticFixtureKey: "preserve-me" }, "preference is persisted to owned agent settings and preserves unrelated synthetic setting");
   assert.equal(statuses.get("context-mode"), "560K", "status reports effective capacity, never nominal 800K");
   await command("context-mode", "default");
-  assert.equal(gpt.contextWindow, 210_000);
+  assert.equal(gpt.contextWindow, 189_700);
   await command("orchestration", "standard");
-  assert.equal(gpt.contextWindow, 300_000);
+  assert.equal(gpt.contextWindow, 271_000);
   assert.equal(statuses.has("context-mode"), false);
 
   // Reverse command order, then standard restores the applicable High window.
@@ -117,7 +117,7 @@ try {
   // Session branch starts standard; worker-like independent session does not inherit conductor.
   const independent = await makeSession({ ...core.models[0], provider: "openai", id: "gpt-6.1-test" });
   await independent.extensionRunner.emit({ type: "session_start" });
-  assert.equal(independent.agent.state.model.contextWindow, 300_000);
+  assert.equal(independent.agent.state.model.contextWindow, 271_000);
   assert.equal(independent.extensionRunner.createContext().sessionManager.getBranch().some((entry) => entry.customType === "orchestration-mode" && entry.data?.mode === "conductor"), false);
 
   // Real model replacement path: active replacement is normalized on the next lifecycle refresh.
