@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -74,6 +74,7 @@ const agentDir = path.join(sandbox, "agent");
 const SESSIONS = [
   "sub-parent", "sub-budget", "sub-alt", "sub-revoked", "sub-uncertain", "sub-isolated", "sub-direct", "sub-tui",
   "sub-proc-parent", "sub-proc-child-1", "sub-proc-child-2", "sub-forged", "sub-failclosed", "sub-credloss", "sub-refreshload",
+  "sub-crash-parent", "sub-crash-child", "sub-shut-parent", "sub-shut-child", "sub-inject-parent", "sub-inject-child",
 ];
 const sessionFiles = {};
 for (const session of SESSIONS) sessionFiles[session] = seedSyntheticSession(sandbox, session, "Seed conversation message.");
@@ -83,7 +84,10 @@ fs.writeFileSync(sessionFiles["sub-forged"], [
   ...seededLines.slice(1),
 ].join("\n") + "\n");
 const vaultService = {};
-for (const session of ["sub-parent", "sub-budget", "sub-alt", "sub-tui", "sub-proc-parent", "sub-failclosed", "sub-credloss", "sub-refreshload"]) vaultService[gatewayProfileAccount(session)] = JSON.stringify({ origin, account: accountA });
+for (const session of [
+  "sub-parent", "sub-budget", "sub-alt", "sub-tui", "sub-proc-parent", "sub-failclosed", "sub-credloss", "sub-refreshload",
+  "sub-crash-parent", "sub-shut-parent", "sub-inject-parent",
+]) vaultService[gatewayProfileAccount(session)] = JSON.stringify({ origin, account: accountA });
 vaultService[gatewayProfileAccount("sub-revoked")] = JSON.stringify({ origin: revokedOrigin, account: accountB });
 vaultService[gatewayProfileAccount("sub-uncertain")] = JSON.stringify({ origin: uncertainOrigin, account: accountC });
 vaultService[`credential:${accountA}`] = TOKEN_A;
@@ -120,6 +124,13 @@ const wrapperExtensions = {
 for (const [name, target] of Object.entries(wrapperExtensions)) {
   fs.writeFileSync(path.join(agentDir, "extensions", name), `import register from ${JSON.stringify(target)};\nexport default register;\n`);
 }
+const testFifos = {};
+for (const sid of ["sub-crash-child", "sub-shut-child"]) {
+  const fifo = path.join(sandbox, `child-${sid}.stdin.fifo`);
+  const made = spawnSync("mkfifo", [fifo]);
+  if (made.status !== 0) throw new Error(`mkfifo failed for ${sid}: ${String(made.stderr)}`);
+  testFifos[sid] = { path: fifo, fd: fs.openSync(fifo, fs.constants.O_RDWR) };
+}
 const settingsSnapshot = markGatewaySettingsSnapshot(sandbox);
 const guard = networkGuardEnvironment(sandbox);
 
@@ -132,6 +143,9 @@ function piEnv(overrides = {}) {
     PI_GATEWAY_TEST_VAULT_FILE: vaultFile,
     PI_GATEWAY_TEST_LEDGER_FILE: ledgerFile,
     PI_GATEWAY_TEST_CHILD_LOG_DIR: sandbox,
+    PI_GATEWAY_TEST_ENV_PROBE_DIR: sandbox,
+    PI_GATEWAY_DELEGATION_TTL_MS: "1500",
+    PI_GATEWAY_DELEGATION_HEARTBEAT_MS: "400",
     ...guard.env,
     ...overrides,
   };
@@ -739,6 +753,7 @@ console.log("gateway subagents real PI: delegated child process authenticates by
       walk(path.join(sandbox, "agent", "sessions"), "sessions/");
       for (const name of fs.readdirSync(sandbox)) {
         if (/^child-sub-proc-child-.*\.json$/.test(name)) artifacts[name] = fs.readFileSync(path.join(sandbox, name), "utf8");
+        if (/^envprobe-.*\.json$/.test(name)) artifacts[name] = fs.readFileSync(path.join(sandbox, name), "utf8");
       }
       if (fs.existsSync(ledgerFile)) artifacts["ledger.jsonl"] = fs.readFileSync(ledgerFile, "utf8");
       if (fs.existsSync(vaultFile)) artifacts["vault.json"] = fs.readFileSync(vaultFile, "utf8");
@@ -820,6 +835,17 @@ console.log("gateway subagents real PI: delegated child process authenticates by
     const probe = JSON.parse(probeRaw);
     assert.ok(Object.keys(probe.matches ?? {}).length > 0, "the token probe inspected no artifact");
     assert.deepEqual(Object.entries(probe.matches).filter(([, present]) => present).map(([name]) => name), [], "the delegation token leaked into an artifact");
+    let envProbe = null;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const probeFile = path.join(sandbox, "envprobe-sub-proc-child-2.json");
+      if (fs.existsSync(probeFile)) {
+        try { envProbe = JSON.parse(fs.readFileSync(probeFile, "utf8")); } catch { envProbe = null; }
+        if (envProbe) break;
+      }
+      await sleep(200);
+    }
+    assert.ok(envProbe, "the child subprocess environment probe did not run");
+    assert.equal(envProbe.token, null, "the delegation token leaked into a child subprocess environment");
 
     const holdSpawn = await promptTool("hold child", "spawn_child_process");
     assert.match(holdSpawn, /child process started for sub-proc-child-1/);
@@ -1005,6 +1031,294 @@ console.log("gateway subagents real PI: durable gateway policy fails closed with
     gated.active = false;
     gate.release();
     originServer.clearIntercept();
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+}
+
+console.log("gateway subagents real PI: a crashed parent invalidates the child grant within seconds");
+{
+  const rpc = createRpcSession({ sessionId: "sub-crash-parent", env: piEnv(), flags: processFlags, label: "subagents-rpc-crash-parent" });
+  let crashGate = null;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const childMessages = (sessionId) => {
+    const file = path.join(sandbox, `child-${sessionId}.stdout`);
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").split("\n").filter((line) => line.trim()).flatMap((line) => {
+      try {
+        const record = JSON.parse(line);
+        return record.type === "message_end" && record.message?.role === "assistant" ? [record.message] : [];
+      } catch {
+        return [];
+      }
+    });
+  };
+  const childPid = (sessionId) => {
+    const file = path.join(sandbox, `child-${sessionId}.pid`);
+    return fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) || null : null;
+  };
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    simulator.setInference((call) => {
+      if (inputItems(call.body).at(-1)?.type === "function_call_output") return sseResponse(responsesSseText("parent ack", "resp_ack"));
+      const text = lastUserText(call.body);
+      if (text === "crash spawn hold") return sseResponse(toolCallsSse([{
+        call_id: "call_crash", name: "spawn_child_process",
+        args: { sessionId: "sub-crash-child", prompt: "crash child hold", independent: true },
+      }]));
+      if (text === "crash child hold") {
+        crashGate = createGate();
+        const prefix = frames([
+          ["", { type: "response.created", response: { id: "resp_crash_hold" } }],
+          ["", { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_chold", role: "assistant", content: [] } }],
+          ["", { type: "response.output_text.delta", output_index: 0, delta: "trabalho" }],
+        ]);
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode(prefix));
+            await crashGate.promise;
+            try { controller.close(); } catch { /* the child cancelled the stream */ }
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "x-request-id": "gw-crash-hold" } });
+      }
+      return sseResponse(responsesSseText("unexpected", "resp_other"));
+    });
+    const start = rpc.records.length;
+    await rpc.request({ type: "prompt", message: "crash spawn hold" }, 30_000);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: start, timeoutMs: 30_000, label: "crash spawn hold" });
+    const crashStdoutFile = path.join(sandbox, "child-sub-crash-child.stdout");
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (fs.existsSync(crashStdoutFile) && fs.existsSync(path.join(sandbox, "child-sub-crash-child.pid"))) break;
+      await sleep(100);
+    }
+    fs.writeSync(testFifos["sub-crash-child"].fd, `${JSON.stringify({ type: "set_model", provider: "fallback", modelId: "luna" })}\n`);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const stdoutText = fs.existsSync(crashStdoutFile) ? fs.readFileSync(crashStdoutFile, "utf8") : "";
+      if (stdoutText.includes('"command":"set_model"')) break;
+      await sleep(100);
+    }
+    fs.writeSync(testFifos["sub-crash-child"].fd, `${JSON.stringify({ type: "prompt", message: "crash child hold" })}\n`);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      if (simulator.inferenceRequests().some((call) => lastUserText(call.body) === "crash child hold")) break;
+      await sleep(200);
+    }
+    assert.ok(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "crash child hold"), "the held child request never reached the Gateway");
+    const originInference = () => originServer.requests.filter((entry) => entry.method === "POST" && entry.url.startsWith("/v1/inference/")).length;
+    const beforeKill = originInference();
+    const exited = new Promise((resolve) => rpc.child.once("exit", resolve));
+    const killedAt = Date.now();
+    rpc.child.kill("SIGKILL");
+    await exited;
+    let messages = [];
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      messages = childMessages("sub-crash-child");
+      if (messages.length >= 1) break;
+      await sleep(200);
+    }
+    const elapsed = Date.now() - killedAt;
+    assert.ok(messages.length >= 1, `the orphaned child kept the credential after the parent crash: ${redact(JSON.stringify(messages))}`);
+    assert.ok(elapsed <= 12_000, `the orphaned child aborted only after ${elapsed} ms`);
+    assert.equal(["aborted", "error"].includes(messages[0].stopReason), true, "the in-flight child work was not cancelled after the crash");
+    assert.match(`${messages[0].errorMessage ?? ""} ${messageText(messages[0])}`, /cancel/i);
+    fs.writeSync(testFifos["sub-crash-child"].fd, `${JSON.stringify({ type: "prompt", message: "child process after crash" })}\n`);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      messages = childMessages("sub-crash-child");
+      if (messages.length >= 2) break;
+      await sleep(200);
+    }
+    assert.ok(messages.length >= 2, `the orphaned child did not attempt the follow-up: ${redact(JSON.stringify(messages))}`);
+    const afterCrash = messages.at(-1);
+    assert.equal(afterCrash.stopReason, "error", "the orphaned child accepted a new request after the parent crash");
+    assert.match(afterCrash.errorMessage ?? "", /Gateway delegation for this session is no longer valid|Gateway access is configured/);
+    assert.equal(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "child process after crash"), false, "the orphaned child sent a request with the old credential");
+    assert.equal(originInference(), beforeKill, "the orphaned child sent a request after the parent crash");
+    if (crashGate) crashGate.release();
+    console.log("  crashed parent invalidated the child grant and cancelled its work ok");
+  } catch (error) {
+    if (crashGate) crashGate.release();
+    try { rpc.child.kill("SIGKILL"); } catch { /* already gone */ }
+    throw error;
+  } finally {
+    const pid = childPid("sub-crash-child");
+    if (pid) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+}
+
+console.log("gateway subagents real PI: an orderly parent shutdown revokes every grant");
+{
+  const rpc = createRpcSession({ sessionId: "sub-shut-parent", env: piEnv(), flags: processFlags, label: "subagents-rpc-shut-parent" });
+  let shutGate = null;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const childMessages = (sessionId) => {
+    const file = path.join(sandbox, `child-${sessionId}.stdout`);
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").split("\n").filter((line) => line.trim()).flatMap((line) => {
+      try {
+        const record = JSON.parse(line);
+        return record.type === "message_end" && record.message?.role === "assistant" ? [record.message] : [];
+      } catch {
+        return [];
+      }
+    });
+  };
+  const childPid = (sessionId) => {
+    const file = path.join(sandbox, `child-${sessionId}.pid`);
+    return fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) || null : null;
+  };
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    simulator.setInference((call) => {
+      if (inputItems(call.body).at(-1)?.type === "function_call_output") return sseResponse(responsesSseText("parent ack", "resp_ack"));
+      const text = lastUserText(call.body);
+      if (text === "shutdown spawn hold") return sseResponse(toolCallsSse([{
+        call_id: "call_shut", name: "spawn_child_process",
+        args: { sessionId: "sub-shut-child", prompt: "shutdown child hold", independent: true },
+      }]));
+      if (text === "shutdown child hold") {
+        shutGate = createGate();
+        const prefix = frames([
+          ["", { type: "response.created", response: { id: "resp_shut_hold" } }],
+          ["", { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_shold", role: "assistant", content: [] } }],
+          ["", { type: "response.output_text.delta", output_index: 0, delta: "trabalho" }],
+        ]);
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode(prefix));
+            await shutGate.promise;
+            try { controller.close(); } catch { /* the child cancelled the stream */ }
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "x-request-id": "gw-shut-hold" } });
+      }
+      return sseResponse(responsesSseText("unexpected", "resp_other"));
+    });
+    const start = rpc.records.length;
+    await rpc.request({ type: "prompt", message: "shutdown spawn hold" }, 30_000);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: start, timeoutMs: 30_000, label: "shutdown spawn hold" });
+    const shutStdoutFile = path.join(sandbox, "child-sub-shut-child.stdout");
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (fs.existsSync(shutStdoutFile) && fs.existsSync(path.join(sandbox, "child-sub-shut-child.pid"))) break;
+      await sleep(100);
+    }
+    fs.writeSync(testFifos["sub-shut-child"].fd, `${JSON.stringify({ type: "set_model", provider: "fallback", modelId: "luna" })}\n`);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const stdoutText = fs.existsSync(shutStdoutFile) ? fs.readFileSync(shutStdoutFile, "utf8") : "";
+      if (stdoutText.includes('"command":"set_model"')) break;
+      await sleep(100);
+    }
+    fs.writeSync(testFifos["sub-shut-child"].fd, `${JSON.stringify({ type: "prompt", message: "shutdown child hold" })}\n`);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      if (simulator.inferenceRequests().some((call) => lastUserText(call.body) === "shutdown child hold")) break;
+      await sleep(200);
+    }
+    assert.ok(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "shutdown child hold"), "the held child request never reached the Gateway");
+    const originInference = () => originServer.requests.filter((entry) => entry.method === "POST" && entry.url.startsWith("/v1/inference/")).length;
+    const beforeShutdown = originInference();
+    await rpc.close();
+    const delegationDir = gatewayDelegationsDir(path.join(sandbox, "agent"));
+    const rawGrants = fs.existsSync(delegationDir)
+      ? fs.readdirSync(delegationDir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(fs.readFileSync(path.join(delegationDir, name), "utf8")))
+      : [];
+    const shutdownGrants = rawGrants.filter((grant) => grant.parentSessionId === "sub-shut-parent");
+    assert.ok(shutdownGrants.length > 0, "no delegation grant existed for the orderly shutdown test");
+    assert.equal(shutdownGrants.every((grant) => typeof grant.revokedAt === "number"), true, "the orderly parent shutdown did not revoke every grant");
+    let messages = [];
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      messages = childMessages("sub-shut-child");
+      if (messages.length >= 1) break;
+      await sleep(200);
+    }
+    assert.ok(messages.length >= 1, `the child kept streaming after an orderly parent shutdown: ${redact(JSON.stringify(messages))}`);
+    assert.equal(["aborted", "error"].includes(messages[0].stopReason), true, "the in-flight child work was not cancelled by the orderly shutdown");
+    fs.writeSync(testFifos["sub-shut-child"].fd, `${JSON.stringify({ type: "prompt", message: "child process after shutdown" })}\n`);
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      messages = childMessages("sub-shut-child");
+      if (messages.length >= 2) break;
+      await sleep(200);
+    }
+    assert.ok(messages.length >= 2, `the child did not attempt the follow-up after shutdown: ${redact(JSON.stringify(messages))}`);
+    const afterShutdown = messages.at(-1);
+    assert.equal(afterShutdown.stopReason, "error");
+    assert.match(afterShutdown.errorMessage ?? "", /Gateway delegation for this session is no longer valid|Gateway access is configured/);
+    assert.equal(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "child process after shutdown"), false, "the child sent a request after the orderly parent shutdown");
+    assert.equal(originInference(), beforeShutdown, "the child sent a request after the orderly parent shutdown");
+    if (shutGate) shutGate.release();
+    console.log("  orderly parent shutdown revoked grants and cancelled child work ok");
+  } catch (error) {
+    if (shutGate) shutGate.release();
+    await rpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    const pid = childPid("sub-shut-child");
+    if (pid) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+}
+
+console.log("gateway subagents real PI: a revocation injected between the vault awaits denies the child");
+{
+  const rpc = createRpcSession({ sessionId: "sub-inject-parent", env: piEnv(), flags: processFlags, label: "subagents-rpc-inject-parent" });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const marker = path.join(sandbox, "inject-marker");
+  const readChildLog = (sessionId) => {
+    const file = path.join(sandbox, `child-${sessionId}.json`);
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  };
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    simulator.setInference((call) => {
+      if (inputItems(call.body).at(-1)?.type === "function_call_output") return sseResponse(responsesSseText("parent ack", "resp_ack"));
+      const text = lastUserText(call.body);
+      if (text === "inject spawn") return sseResponse(toolCallsSse([{
+        call_id: "call_inject", name: "spawn_child_process",
+        args: {
+          sessionId: "sub-inject-child", prompt: "child process first ok", followUpPrompt: "child process after injection", followUpDelayMs: 3000,
+          extraEnv: { PI_GATEWAY_TEST_VAULT_INJECT_MARKER: marker },
+        },
+      }]));
+      if (text === "child process first ok") return sseResponse(responsesSseText("child first done", "resp_first_ok"));
+      if (text === "child process after injection") return sseResponse(responsesSseText("injected success", "resp_injected"));
+      return sseResponse(responsesSseText("unexpected", "resp_other"));
+    });
+    const start = rpc.records.length;
+    await rpc.request({ type: "prompt", message: "inject spawn" }, 30_000);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: start, timeoutMs: 30_000, label: "inject spawn" });
+    let firstDone = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      firstDone = readChildLog("sub-inject-child");
+      if (firstDone?.messages?.some((message) => message.text?.includes("child first done"))) break;
+      await sleep(200);
+    }
+    assert.ok(firstDone?.messages?.some((message) => message.text?.includes("child first done")), "the child first request did not succeed before the injection");
+    fs.writeFileSync(marker, "revoke", { mode: 0o600 });
+    let after = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      after = readChildLog("sub-inject-child");
+      if (after?.messages?.length >= 2) break;
+      await sleep(200);
+    }
+    assert.ok(after && after.messages.length >= 2, `the injected revocation did not deny the child: ${redact(JSON.stringify(after?.messages ?? []))}`);
+    const denied = after.messages.at(-1);
+    assert.equal(denied.stopReason, "error", "the child accepted a request after an injected revocation");
+    assert.match(denied.errorMessage ?? "", /Gateway delegation for this session is no longer valid|Gateway access is configured/);
+    assert.equal(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "child process after injection"), false, "the injected revocation still allowed a request with the credential");
+    assert.equal(fs.existsSync(marker), false, "the injection marker was not consumed by the vault read");
+    assert.equal(readDelegationGrant(null), undefined);
+    const delegationDir = gatewayDelegationsDir(path.join(sandbox, "agent"));
+    const rawGrants = fs.readdirSync(delegationDir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(fs.readFileSync(path.join(delegationDir, name), "utf8")));
+    const injectedGrants = rawGrants.filter((grant) => grant.parentSessionId === "sub-inject-parent");
+    assert.ok(injectedGrants.length > 0, "no delegation grant existed for the injection test");
+    assert.equal(injectedGrants.every((grant) => typeof grant.revokedAt === "number"), true, "the injected revocation did not record revokedAt");
+    await rpc.close();
+    console.log("  revocation injected between the vault awaits denied the child ok");
+  } catch (error) {
+    await rpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    const pid = readChildLog("sub-inject-child")?.pid;
+    if (typeof pid === "number") { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
     fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
   }
 }

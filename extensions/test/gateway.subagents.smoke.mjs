@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { hostname } from "node:os";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { establishIsolation, sandboxRoot } from "./lib/isolated-test.mjs";
 import { resolvePiSdkRoot } from "./lib/pi-sdk.mjs";
@@ -24,7 +26,8 @@ const jiti = createJiti(import.meta.url, {
 const {
   GATEWAY_DELEGATION_ENV, GATEWAY_DELEGATION_MAX_DEPTH, isValidGatewaySessionId, isValidDelegationToken,
   hashDelegationToken, gatewayProfileReferenceGeneration, gatewayDelegationsDir, gatewayPolicyDir,
-  issueDelegationGrant, readDelegationGrant, revokeDelegationGrantsForParent,
+  issueDelegationGrant, readDelegationGrant, revokeDelegationGrantsForParent, validateDelegationGrant, renewDelegationGrantsForParent,
+  gatewayDelegationTtlMs, gatewayDelegationHeartbeatMs,
   writeGatewaySessionPolicy, readGatewaySessionPolicy, clearGatewaySessionPolicy, gatewayPolicyActive,
   readGatewaySessionHeader, gatewayAncestorSessions, requestGatewayDelegationToken,
 } = await jiti.import(path.join(repoRoot, "extensions/gateway/delegation.ts"));
@@ -200,7 +203,25 @@ console.log("gateway subagents smoke: authenticated delegation grants");
   assert.equal(fs.statSync(file).mode & 0o777, 0o600, "the grant file is private");
   const rawFile = fs.readFileSync(file, "utf8");
   assert.equal(rawFile.includes(token), false, "the grant file never stores the token");
-  assert.deepEqual(Object.keys(JSON.parse(rawFile)).sort(), ["createdAt", "parentGeneration", "parentSessionId", "reference", "revokedAt", "tokenHash", "version"]);
+  assert.deepEqual(Object.keys(JSON.parse(rawFile)).sort(), ["createdAt", "expiresAt", "parentGeneration", "parentHost", "parentPid", "parentSessionId", "reference", "revokedAt", "tokenHash", "version"]);
+  assert.equal(issued.grant.parentPid, process.pid);
+  assert.equal(issued.grant.parentHost, hostname());
+  assert.equal(issued.grant.expiresAt, issued.grant.createdAt + gatewayDelegationTtlMs());
+  assert.equal(validateDelegationGrant(issued.grant), undefined, "a live parent grant is valid");
+  assert.equal(validateDelegationGrant({ ...issued.grant, expiresAt: issued.grant.createdAt + 1_000 }, issued.grant.createdAt + 1_001), "expired", "a grant without a recent heartbeat fails closed");
+  assert.equal(validateDelegationGrant({ ...issued.grant, parentHost: "other-host" }), "parent-unverifiable", "an unverifiable parent host fails closed");
+  assert.equal(validateDelegationGrant({ ...issued.grant, revokedAt: Date.now() }), "revoked");
+  const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  assert.equal(validateDelegationGrant({ ...issued.grant, parentPid: dead.pid }), "parent-gone", "a dead parent process fails closed");
+  assert.ok(gatewayDelegationHeartbeatMs() < gatewayDelegationTtlMs(), "the heartbeat renews a short lifetime");
+  const renewTarget = issueDelegationGrant({ parentSessionId: "grant-parent-3", reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation, now: 1_000 });
+  const renewed = renewDelegationGrantsForParent("grant-parent-3", undefined, 2_000);
+  assert.equal(renewed, 1);
+  const afterRenew = readDelegationGrant(renewTarget.token);
+  assert.equal(afterRenew?.expiresAt, 2_000 + gatewayDelegationTtlMs(), "the live parent extends the grant lifetime");
+  assert.equal(afterRenew?.createdAt, 1_000, "renewal preserves the creation time");
+  revokeDelegationGrantsForParent("grant-parent-3");
+  assert.equal(renewDelegationGrantsForParent("grant-parent-3", undefined, 3_000), 0, "a revoked grant is never renewed");
   assert.deepEqual(readDelegationGrant(token), issued.grant);
   assert.equal(readDelegationGrant("0".repeat(64)), undefined, "an unknown token resolves no grant");
   assert.equal(readDelegationGrant("../escape"), undefined);
@@ -410,6 +431,126 @@ console.log("gateway subagents smoke: authenticated delegated profile and revoca
   }
 }
 
+console.log("gateway subagents smoke: delegation gives no inherited capability and fails closed after the vault awaits");
+{
+  const savedToken = process.env[GATEWAY_DELEGATION_ENV];
+  const savedTtl = process.env.PI_GATEWAY_DELEGATION_TTL_MS;
+  const savedHeartbeat = process.env.PI_GATEWAY_DELEGATION_HEARTBEAT_MS;
+  delete process.env[GATEWAY_DELEGATION_ENV];
+  const seedVaultStore = () => {
+    const entries = new Map();
+    return {
+      entries,
+      async read(service, account) { return entries.get(`${service}:${account}`); },
+      async write(service, account, value) { entries.set(`${service}:${account}`, value); },
+      async remove(service, account) { entries.delete(`${service}:${account}`); },
+    };
+  };
+  const makeExtension = (vault) => {
+    const handlers = new Map();
+    const providers = new Map();
+    const api = {
+      registerCommand(name, command) { handlers.set(`command:${name}`, command); },
+      on(name, handler) { handlers.set(`event:${name}`, handler); },
+      registerProvider(nameOrProvider, config) {
+        const provider = typeof nameOrProvider === "string" ? { id: nameOrProvider, config } : nameOrProvider;
+        providers.set(provider.id, provider);
+      },
+    };
+    createGatewayExtension({ vault, fetchImpl: async () => { throw new Error("synthetic unit test refuses network"); } })(api);
+    return { handlers, providers };
+  };
+  const contextFor = (sessionId, header) => {
+    const notices = [];
+    return {
+      notices, hasUI: true, mode: "tui",
+      sessionManager: { getSessionId: () => sessionId, getHeader: () => header },
+      ui: { notify(message, type) { notices.push({ message, type }); } },
+    };
+  };
+  const parentId = "deleg-parent-cap";
+  const parentRaw = JSON.stringify({ origin: ORIGIN, account: ACCOUNT });
+  const generation = gatewayProfileReferenceGeneration(parentRaw);
+  try {
+    const vault = seedVaultStore();
+    vault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, parentRaw);
+    vault.entries.set(`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN);
+    const issued = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+
+    process.env[GATEWAY_DELEGATION_ENV] = issued.token;
+    const child = makeExtension(vault);
+    child.handlers.get("event:session_start")({}, contextFor("deleg-child-cap", {}));
+    assert.equal(process.env[GATEWAY_DELEGATION_ENV], undefined, "the delegation token is removed from process.env after capture");
+    assert.equal((await child.providers.get("gateway").auth.apiKey.resolve())?.auth.apiKey, TOKEN, "the captured token still authenticates the child");
+
+    process.env[GATEWAY_DELEGATION_ENV] = issued.token;
+    const forgedHost = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation, parentHost: "other-host" });
+    process.env[GATEWAY_DELEGATION_ENV] = forgedHost.token;
+    const foreignHost = makeExtension(vault);
+    foreignHost.handlers.get("event:session_start")({}, contextFor("deleg-child-foreign", {}));
+    await assert.rejects(async () => foreignHost.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "an unverifiable parent host fails closed");
+
+    const deadPid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid;
+    const deadParent = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation, parentPid: deadPid });
+    process.env[GATEWAY_DELEGATION_ENV] = deadParent.token;
+    const deadChild = makeExtension(vault);
+    deadChild.handlers.get("event:session_start")({}, contextFor("deleg-child-deadpid", {}));
+    await assert.rejects(async () => deadChild.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "a dead parent process fails closed");
+
+    const expired = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation, now: Date.now() - 2 * gatewayDelegationTtlMs() });
+    process.env[GATEWAY_DELEGATION_ENV] = expired.token;
+    const expiredChild = makeExtension(vault);
+    expiredChild.handlers.get("event:session_start")({}, contextFor("deleg-child-expired", {}));
+    await assert.rejects(async () => expiredChild.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "a grant without a recent parent heartbeat fails closed");
+    delete process.env[GATEWAY_DELEGATION_ENV];
+
+    const injected = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation });
+    const injectingVault = seedVaultStore();
+    injectingVault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, parentRaw);
+    injectingVault.entries.set(`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN);
+    const baseRead = injectingVault.read.bind(injectingVault);
+    injectingVault.read = async (service, account) => {
+      const value = await baseRead(service, account);
+      if (account.startsWith("credential:")) revokeDelegationGrantsForParent(parentId);
+      return value;
+    };
+    process.env[GATEWAY_DELEGATION_ENV] = injected.token;
+    const racing = makeExtension(injectingVault);
+    racing.handlers.get("event:session_start")({}, contextFor("deleg-child-racing", {}));
+    await assert.rejects(async () => racing.providers.get("gateway").auth.apiKey.resolve(), /Gateway delegation for this session is no longer valid/, "a revocation injected between the vault awaits discards the read credential");
+    delete process.env[GATEWAY_DELEGATION_ENV];
+
+    process.env.PI_GATEWAY_DELEGATION_TTL_MS = "80";
+    process.env.PI_GATEWAY_DELEGATION_HEARTBEAT_MS = "25";
+    const parentVault = seedVaultStore();
+    parentVault.entries.set(`pi.gateway.device.v1:${gatewayProfileAccount("deleg-parent-hb")}`, parentRaw);
+    parentVault.entries.set(`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN);
+    const parent = makeExtension(parentVault);
+    parent.handlers.get("event:session_start")({}, contextFor("deleg-parent-hb", {}));
+    assert.equal((await parent.providers.get("gateway").auth.apiKey.resolve())?.auth.apiKey, TOKEN);
+    const brokered = await requestGatewayDelegationToken("deleg-parent-hb");
+    const firstExpiry = readDelegationGrant(brokered.token)?.expiresAt;
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    const renewed = readDelegationGrant(brokered.token);
+    assert.ok(renewed && firstExpiry !== undefined && renewed.expiresAt > firstExpiry, "the live parent heartbeat renews the grant lifetime");
+    assert.equal(renewed?.revokedAt, null);
+    parent.handlers.get("event:session_shutdown")();
+    assert.equal(typeof readDelegationGrant(brokered.token)?.revokedAt, "number", "an ordered parent shutdown revokes every grant");
+    delete process.env.PI_GATEWAY_DELEGATION_TTL_MS;
+    delete process.env.PI_GATEWAY_DELEGATION_HEARTBEAT_MS;
+    assert.equal(readGatewaySessionPolicy("deleg-parent-hb"), true, "an ordered shutdown keeps the durable Gateway policy");
+  } finally {
+    delete process.env.PI_GATEWAY_DELEGATION_TTL_MS;
+    delete process.env.PI_GATEWAY_DELEGATION_HEARTBEAT_MS;
+    if (savedToken === undefined) delete process.env[GATEWAY_DELEGATION_ENV];
+    else process.env[GATEWAY_DELEGATION_ENV] = savedToken;
+    if (savedTtl === undefined) delete process.env.PI_GATEWAY_DELEGATION_TTL_MS;
+    else process.env.PI_GATEWAY_DELEGATION_TTL_MS = savedTtl;
+    if (savedHeartbeat === undefined) delete process.env.PI_GATEWAY_DELEGATION_HEARTBEAT_MS;
+    else process.env.PI_GATEWAY_DELEGATION_HEARTBEAT_MS = savedHeartbeat;
+  }
+}
+
 console.log("gateway subagents smoke: fallback router links subagents to the holder access");
 {
   const thinkingMap = { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
@@ -605,6 +746,51 @@ console.log("gateway subagents smoke: durable gateway policy fails closed withou
     if (savedEnv === undefined) delete process.env.PI_GATEWAY_URL; else process.env.PI_GATEWAY_URL = savedEnv;
     if (savedAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = savedAgent;
   }
+}
+
+console.log("gateway subagents smoke: point-of-use revalidation blocks the request before it is mounted");
+{
+  const { createGatewayProvider } = await jiti.import(path.join(repoRoot, "extensions/gateway/provider.ts"));
+  const { GatewayCatalogStore, projectGatewayCatalog } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
+  const { createGatewayInferenceLedger } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference.ts"));
+  const route = {
+    route_id: "route-resp-a", provider: "openai", model: "gpt-6.3-astra", operation: "responses",
+    context: 100000, max_output: 4096, input: ["text"], efforts: ["low", "medium", "high"], fast: false, persistent: false,
+  };
+  const profile = { origin: ORIGIN, account: ACCOUNT, credential: TOKEN };
+  const store = new GatewayCatalogStore();
+  const projection = projectGatewayCatalog([route], { origin: ORIGIN });
+  store.commit({ profile, revision: "rev-1", fetchedAt: Date.now(), providers: [{ id: "openai", health: "healthy", operations: ["responses"] }], routes: [route], models: projection.models, excluded: projection.excluded });
+  const ledger = createGatewayInferenceLedger();
+  let fetchCalls = 0;
+  const provider = createGatewayProvider({
+    catalog: store,
+    async activeProfile() { return profile; },
+    isProfileActive() { return true; },
+    clientFor() { throw new Error("catalog client is unused"); },
+    async onUnauthorized() {},
+    async onForbidden() {},
+    authenticationError: () => "Gateway delegation for this session is no longer valid; request a new delegation or run /gateway login.",
+    revalidateProfile: async () => false,
+    inference: {
+      ledger,
+      timeoutMs: 500,
+      fetchImpl: async () => { fetchCalls += 1; throw new Error("the request must never be mounted"); },
+    },
+  });
+  const events = [];
+  const stream = provider.streamSimple(store.models()[0], { messages: [{ role: "user", content: "ponto de uso", timestamp: 1 }] }, { apiKey: TOKEN, sessionId: "point-of-use-session" });
+  for await (const event of stream) events.push(event);
+  assert.equal(fetchCalls, 0, "the request was mounted despite a failed point-of-use revalidation");
+  const last = events.at(-1);
+  assert.equal(last?.type, "error");
+  assert.match(last.error.errorMessage, /Gateway delegation for this session is no longer valid/);
+  assert.match(last.error.errorMessage, /No automatic retry/i);
+  assert.equal(last.error.errorMessage.includes("billing"), true);
+  const record = ledger.latest();
+  assert.equal(record?.status, "error");
+  assert.equal(record?.diagnostic?.code, "authentication");
+  assert.equal(record?.diagnostic?.phase, "pre-stream");
 }
 
 console.log("gateway subagents smoke: PASS");
