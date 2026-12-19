@@ -41,6 +41,18 @@ import {
   synthesizeGatewayJsonErrorEvent,
   synthesizeGatewayJsonResponse,
 } from "./inference-json.js";
+import {
+  GATEWAY_CONTROLS_OFF,
+  GATEWAY_REPLAY_FIELD,
+  GATEWAY_REPLAY_ROUTE_FIELD,
+  applyGatewayRouteControls,
+  deriveGatewayReplayRecords,
+  evaluateGatewayRouteControls,
+  gatewayRouteIdentity,
+  selectGatewayResponseOutput,
+  type GatewayRouteControls,
+  type GatewayRouteIdentity,
+} from "./controls.js";
 
 export {
   GATEWAY_INFERENCE_API_BY_OPERATION,
@@ -73,6 +85,10 @@ function combineSignals(signals: Array<AbortSignal | undefined>): AbortSignal | 
   return AbortSignal.any(present);
 }
 
+export interface GatewayInferenceControlsHost {
+  resolve(identity: GatewayRouteIdentity): GatewayRouteControls;
+}
+
 export interface GatewayInferenceHost {
   readonly ledger: GatewayInferenceLedger;
   signal?(): AbortSignal | undefined;
@@ -80,6 +96,7 @@ export interface GatewayInferenceHost {
   limits?: Partial<GatewayInferenceLimits>;
   timeoutMs?: number;
   readonly recovery?: GatewayRecoveryInferenceHooks;
+  readonly controls?: GatewayInferenceControlsHost;
 }
 
 export interface GatewayInferenceHosts {
@@ -675,6 +692,31 @@ export function createGatewayInferenceStream(
       failLocal("profile_inactive", "The Gateway profile is no longer active; run /gateway refresh or /gateway login.", "reauthenticate");
       return;
     }
+    const authorizedRoute = snapshot!.routes.find((entry) => entry.route_id === route.route_id
+      && entry.provider === route.provider && entry.operation === route.operation && entry.model === route.model);
+    if (!authorizedRoute) {
+      failLocal("stale_route", "Gateway route is not present in the authorized catalog snapshot; refresh the catalog with /gateway refresh.");
+      return;
+    }
+    const routeIdentity = gatewayRouteIdentity(profile.origin, authorizedRoute);
+    const controlsState = hosts.inference.controls?.resolve(routeIdentity) ?? GATEWAY_CONTROLS_OFF;
+    const thinkingInput = {
+      ...(typeof options?.reasoning === "string" ? { thinkingLevel: options.reasoning } : {}),
+      ...(typeof options?.reasoningEffort === "string" ? { reasoningEffort: options.reasoningEffort } : {}),
+      ...(isRecord(model.thinkingLevelMap) ? { thinkingLevelMap: model.thinkingLevelMap as Readonly<Record<string, string | null>> } : {}),
+    };
+    const controlDenial = evaluateGatewayRouteControls({ route: authorizedRoute, api: certifiedApi, controls: controlsState, thinking: thinkingInput });
+    if (controlDenial) {
+      failLocal(controlDenial.code, controlDenial.reason);
+      return;
+    }
+    const controlInput = {
+      route: authorizedRoute,
+      identity: routeIdentity,
+      api: certifiedApi,
+      controls: controlsState,
+      ...(isRecord(context) && Array.isArray(context.messages) ? { messages: context.messages as readonly unknown[] } : {}),
+    };
 
     const recovery = hosts.inference.recovery;
     const replayPlan = recovery?.takeReplay({ profile, route: routeRef });
@@ -734,7 +776,7 @@ export function createGatewayInferenceStream(
         const replaced = await originalOnPayload(next, modelArg);
         if (replaced !== undefined) next = replaced;
       }
-      return next;
+      return isRecord(next) ? applyGatewayRouteControls(next, controlInput) : next;
     };
     const wrappedOnResponse = async (response: any, modelArg: unknown): Promise<void> => {
       if (isRecord(response)) {
@@ -808,6 +850,16 @@ export function createGatewayInferenceStream(
           detail: trace.limitFailure.message,
           phase: "stream",
           ...(attempt.httpStatus !== undefined ? { status: attempt.httpStatus } : {}),
+          context: failureContext(attempt),
+        });
+      }
+      if (trace.deadlineExceeded) {
+        return describeGatewayStreamFailure({
+          code: "reasoning_deadline_exceeded",
+          detail: "the persistent reasoning deadline expired; the turn ended incomplete and no new window was opened",
+          phase: "incomplete",
+          ...(attempt.httpStatus !== undefined ? { status: attempt.httpStatus } : {}),
+          ...(innerMessage ? { nativeMessage: innerMessage } : {}),
           context: failureContext(attempt),
         });
       }
@@ -892,6 +944,13 @@ export function createGatewayInferenceStream(
       const trace = attempt.trace;
       if (!trace.usageReported) addUsageAbsentDiagnostic(message, attempt);
       if (typeof trace.responseId === "string") message.responseId ??= trace.responseId;
+      if (attempt.api === "openai-responses") {
+        const replay = deriveGatewayReplayRecords(selectGatewayResponseOutput(trace));
+        if (replay.length > 0) {
+          message[GATEWAY_REPLAY_FIELD] = replay;
+          message[GATEWAY_REPLAY_ROUTE_FIELD] = controlInput.identity;
+        }
+      }
       finishRecord({ status: "completed", ...(typeof message.responseId === "string" ? { responseId: message.responseId } : {}) });
       push(event);
       end();
