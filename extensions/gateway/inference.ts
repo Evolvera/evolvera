@@ -97,6 +97,7 @@ export interface GatewayInferenceHosts {
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   onForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   authenticationError?(): string | undefined;
+  revalidateProfile?(profile: GatewayCatalogProfile): Promise<boolean>;
   readonly inference: GatewayInferenceHost;
 }
 
@@ -407,6 +408,32 @@ function createGatewayFetch(
       const error = new GatewayError("Gateway request was cancelled.", { code: "cancelled" });
       attempt.failure = error;
       throw new GatewayFetchSignal(error);
+    }
+
+    if (hosts.revalidateProfile) {
+      let allowed = false;
+      try {
+        allowed = await hosts.revalidateProfile(profile);
+      } catch {
+        allowed = false;
+      }
+      if (!allowed) {
+        let message = "Gateway delegation for this session is no longer valid; run /gateway login.";
+        try {
+          message = hosts.authenticationError?.() ?? message;
+        } catch {
+          // The default message stays when the host cannot describe the denial.
+        }
+        const error = new GatewayError(message, { code: "authentication" });
+        attempt.failure = error;
+        throw new GatewayFetchSignal(error);
+      }
+      if (attempt.effectiveSignal?.aborted) {
+        attempt.abortedCause = attempt.hostSignal?.aborted ? "profile" : attempt.userSignal?.aborted ? "user" : "other";
+        const cancelled = new GatewayError("Gateway request was cancelled.", { code: "cancelled" });
+        attempt.failure = cancelled;
+        throw new GatewayFetchSignal(cancelled);
+      }
     }
 
     const timeoutController = new AbortController();

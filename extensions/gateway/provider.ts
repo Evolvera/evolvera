@@ -12,6 +12,7 @@ export interface GatewayProviderHost {
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   onForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   authenticationError?(): string | undefined;
+  revalidateProfile?(profile: GatewayCatalogProfile): Promise<boolean>;
   readonly inference?: GatewayInferenceHost;
 }
 
@@ -55,6 +56,7 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
     onUnauthorized: (error: GatewayError, candidate: GatewayCatalogProfile) => host.onUnauthorized(error, candidate),
     onForbidden: (error: GatewayError, candidate: GatewayCatalogProfile) => host.onForbidden(error, candidate),
     ...(host.authenticationError ? { authenticationError: () => host.authenticationError?.() } : {}),
+    ...(host.revalidateProfile ? { revalidateProfile: (profile: GatewayCatalogProfile) => host.revalidateProfile!(profile) } : {}),
     inference,
   };
   return {

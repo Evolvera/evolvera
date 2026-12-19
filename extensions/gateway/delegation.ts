@@ -13,11 +13,13 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { hostname, homedir } from "node:os";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 
 export const GATEWAY_DELEGATION_ENV = "PI_GATEWAY_DELEGATION";
 export const GATEWAY_DELEGATION_MAX_DEPTH = 4;
+export const GATEWAY_DELEGATION_TTL_MS = 5_000;
+export const GATEWAY_DELEGATION_HEARTBEAT_MS = 1_500;
 const MAX_SMALL_FILE_BYTES = 16 * 1024;
 const MAX_DELEGATION_GRANTS = 512;
 const MAX_DIRECTORY_ENTRIES = 4096;
@@ -38,9 +40,14 @@ export interface GatewayDelegationGrant {
   readonly reference: GatewayProfileReference;
   readonly parentSessionId: string;
   readonly parentGeneration: string;
+  readonly parentPid: number;
+  readonly parentHost: string;
   readonly createdAt: number;
+  readonly expiresAt: number;
   readonly revokedAt: number | null;
 }
+
+export type GatewayDelegationInvalidReason = "revoked" | "expired" | "parent-gone" | "parent-unverifiable";
 
 export interface GatewaySessionHeader {
   readonly id: string;
@@ -58,6 +65,21 @@ export function isValidGatewaySessionId(value: unknown): value is string {
 
 export function isValidDelegationToken(value: unknown): value is string {
   return typeof value === "string" && TOKEN_PATTERN.test(value);
+}
+
+function positiveEnvMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+export function gatewayDelegationTtlMs(): number {
+  return positiveEnvMs("PI_GATEWAY_DELEGATION_TTL_MS", GATEWAY_DELEGATION_TTL_MS);
+}
+
+export function gatewayDelegationHeartbeatMs(): number {
+  return positiveEnvMs("PI_GATEWAY_DELEGATION_HEARTBEAT_MS", GATEWAY_DELEGATION_HEARTBEAT_MS);
 }
 
 export function hashDelegationToken(token: string): string {
@@ -185,6 +207,9 @@ function parseGrant(raw: string | undefined): GatewayDelegationGrant | undefined
   if (!isValidGatewaySessionId(record.parentSessionId)) return undefined;
   if (typeof record.parentGeneration !== "string" || !GENERATION_PATTERN.test(record.parentGeneration)) return undefined;
   if (typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt)) return undefined;
+  if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)) return undefined;
+  if (typeof record.parentPid !== "number" || !Number.isSafeInteger(record.parentPid) || record.parentPid <= 0) return undefined;
+  if (typeof record.parentHost !== "string" || !record.parentHost || record.parentHost.length > 255) return undefined;
   if (record.revokedAt !== null && (typeof record.revokedAt !== "number" || !Number.isFinite(record.revokedAt))) return undefined;
   return {
     version: GRANT_VERSION,
@@ -192,9 +217,33 @@ function parseGrant(raw: string | undefined): GatewayDelegationGrant | undefined
     reference,
     parentSessionId: record.parentSessionId,
     parentGeneration: record.parentGeneration,
+    parentPid: record.parentPid,
+    parentHost: record.parentHost,
     createdAt: record.createdAt,
+    expiresAt: record.expiresAt,
     revokedAt: record.revokedAt,
   };
+}
+
+const DEAD_PARENT_ERRORS = new Set(["ESRCH"]);
+
+function parentProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !DEAD_PARENT_ERRORS.has((error as NodeJS.ErrnoException | undefined)?.code ?? "");
+  }
+}
+
+/** Validity of a grant at the moment of use: revoked, expired, or a dead/unverifiable parent fails closed. */
+export function validateDelegationGrant(grant: GatewayDelegationGrant | undefined, now: number = Date.now()): GatewayDelegationInvalidReason | undefined {
+  if (!grant) return "revoked";
+  if (grant.revokedAt !== null) return "revoked";
+  if (now >= grant.expiresAt) return "expired";
+  if (grant.parentHost !== hostname()) return "parent-unverifiable";
+  if (!parentProcessAlive(grant.parentPid)) return "parent-gone";
+  return undefined;
 }
 
 function grantPath(tokenHash: string, agentDir: string): string {
@@ -230,6 +279,8 @@ export interface GatewayDelegationIssueInput {
   readonly parentSessionId: string;
   readonly reference: GatewayProfileReference;
   readonly parentGeneration: string;
+  readonly parentPid?: number;
+  readonly parentHost?: string;
   readonly agentDir?: string;
   readonly now?: number;
 }
@@ -239,6 +290,11 @@ export function issueDelegationGrant(input: GatewayDelegationIssueInput): { toke
   if (!validReference(input.reference)) throw new Error("Gateway delegation requires a valid holder vault reference.");
   if (!GENERATION_PATTERN.test(input.parentGeneration)) throw new Error("Gateway delegation requires a parent generation digest.");
   const agentDir = input.agentDir ?? gatewayAgentDir();
+  const now = input.now ?? Date.now();
+  const parentPid = input.parentPid ?? process.pid;
+  if (!Number.isSafeInteger(parentPid) || parentPid <= 0) throw new Error("Gateway delegation requires a valid parent process identity.");
+  const parentHost = input.parentHost ?? hostname();
+  if (!parentHost) throw new Error("Gateway delegation requires a parent host identity.");
   const token = randomBytes(32).toString("hex");
   const tokenHash = hashDelegationToken(token);
   const grant: GatewayDelegationGrant = {
@@ -247,7 +303,10 @@ export function issueDelegationGrant(input: GatewayDelegationIssueInput): { toke
     reference: { origin: input.reference.origin, account: input.reference.account },
     parentSessionId: input.parentSessionId,
     parentGeneration: input.parentGeneration,
-    createdAt: input.now ?? Date.now(),
+    parentPid,
+    parentHost,
+    createdAt: now,
+    expiresAt: now + gatewayDelegationTtlMs(),
     revokedAt: null,
   };
   writePrivateFileAtomic(grantPath(tokenHash, agentDir), `${JSON.stringify(grant)}\n`);
@@ -286,6 +345,31 @@ export function revokeDelegationGrantsForParent(parentSessionId: string, agentDi
     }
   }
   return revoked;
+}
+
+/** Extends the short lifetime of every live grant of a parent session; only a running parent renews. */
+export function renewDelegationGrantsForParent(parentSessionId: string, agentDir: string = gatewayAgentDir(), now: number = Date.now()): number {
+  if (!isValidGatewaySessionId(parentSessionId)) return 0;
+  const dir = gatewayDelegationsDir(agentDir);
+  let entries: string[];
+  try {
+    entries = readdirSync(dir).filter((name) => name.endsWith(".json")).slice(0, MAX_DIRECTORY_ENTRIES);
+  } catch {
+    return 0;
+  }
+  let renewed = 0;
+  for (const name of entries) {
+    const file = join(dir, name);
+    const grant = parseGrant(readBoundedPrivateFile(file, dir));
+    if (!grant || grant.parentSessionId !== parentSessionId || grant.revokedAt !== null) continue;
+    try {
+      writePrivateFileAtomic(file, `${JSON.stringify({ ...grant, expiresAt: now + gatewayDelegationTtlMs() })}\n`);
+      renewed += 1;
+    } catch {
+      // A grant that cannot be renewed expires on its own.
+    }
+  }
+  return renewed;
 }
 
 function policyPath(sessionId: string, agentDir: string): string {
