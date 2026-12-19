@@ -211,6 +211,8 @@ function ensureDelegationHeartbeat(state: SessionState): void {
       stopDelegationHeartbeat(state);
       return;
     }
+    const pauseFile = process.env.PI_GATEWAY_TEST_HEARTBEAT_PAUSE_FILE;
+    if (pauseFile && fs.existsSync(pauseFile)) return;
     renewDelegationGrantsForParent(state.sessionId);
   }, gatewayDelegationHeartbeatMs());
   timer.unref?.();
@@ -396,6 +398,11 @@ export const GATEWAY_EXTENSION_COMPATIBILITY: GatewayCatalogCompatibilityExport 
 });
 
 export function createGatewayExtension(dependencies: GatewayDependencies) {
+  const factoryDelegationToken = (() => {
+    const raw = process.env[GATEWAY_DELEGATION_ENV];
+    delete process.env[GATEWAY_DELEGATION_ENV];
+    return isValidDelegationToken(raw) ? raw : undefined;
+  })();
   const inferenceLedger = dependencies.inference?.ledger ?? createGatewayInferenceLedger();
   const extension = (pi: ExtensionAPI): void => {
     let session: SessionState | undefined;
@@ -785,9 +792,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         header = undefined;
       }
       if (typeof header?.parentSession === "string" && header.parentSession) state.parentSessionFile = header.parentSession;
-      const token = process.env[GATEWAY_DELEGATION_ENV];
-      if (isValidDelegationToken(token)) state.delegationToken = token;
-      delete process.env[GATEWAY_DELEGATION_ENV];
+      if (factoryDelegationToken) state.delegationToken = factoryDelegationToken;
       return state;
     }
 

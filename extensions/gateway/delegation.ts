@@ -20,6 +20,11 @@ export const GATEWAY_DELEGATION_ENV = "PI_GATEWAY_DELEGATION";
 export const GATEWAY_DELEGATION_MAX_DEPTH = 4;
 export const GATEWAY_DELEGATION_TTL_MS = 5_000;
 export const GATEWAY_DELEGATION_HEARTBEAT_MS = 1_500;
+export const GATEWAY_DELEGATION_RENEW_SLACK_MS = 100;
+
+function delegationRenewSlackMs(): number {
+  return Math.min(GATEWAY_DELEGATION_RENEW_SLACK_MS, Math.max(1, Math.floor(gatewayDelegationTtlMs() / 4)));
+}
 const MAX_SMALL_FILE_BYTES = 16 * 1024;
 const MAX_DELEGATION_GRANTS = 512;
 const MAX_DIRECTORY_ENTRIES = 4096;
@@ -347,7 +352,10 @@ export function revokeDelegationGrantsForParent(parentSessionId: string, agentDi
   return revoked;
 }
 
-/** Extends the short lifetime of every live grant of a parent session; only a running parent renews. */
+/**
+ * Extends the short lifetime of grants that are still valid; an expired grant is never resurrected
+ * by the heartbeat, only a new explicit issuance from the live parent produces a usable grant.
+ */
 export function renewDelegationGrantsForParent(parentSessionId: string, agentDir: string = gatewayAgentDir(), now: number = Date.now()): number {
   if (!isValidGatewaySessionId(parentSessionId)) return 0;
   const dir = gatewayDelegationsDir(agentDir);
@@ -362,6 +370,7 @@ export function renewDelegationGrantsForParent(parentSessionId: string, agentDir
     const file = join(dir, name);
     const grant = parseGrant(readBoundedPrivateFile(file, dir));
     if (!grant || grant.parentSessionId !== parentSessionId || grant.revokedAt !== null) continue;
+    if (grant.expiresAt <= now + delegationRenewSlackMs()) continue;
     try {
       writePrivateFileAtomic(file, `${JSON.stringify({ ...grant, expiresAt: now + gatewayDelegationTtlMs() })}\n`);
       renewed += 1;
