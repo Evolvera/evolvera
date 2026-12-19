@@ -453,7 +453,7 @@ export default function gatewaySubagentSpawnExtension(pi: ExtensionAPI): void {
     const timer = setTimeout(() => {
       try {
         mkdirSync(dir, { recursive: true });
-        const probeScript = "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ token: process.env.PI_GATEWAY_DELEGATION ?? null }))";
+        const probeScript = "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ tokenPresent: Boolean(process.env.PI_GATEWAY_DELEGATION) }))";
         const probe = spawn(process.execPath, ["-e", probeScript, join(dir, `envprobe-${sessionId}.json`)], { env: process.env, stdio: "ignore" });
         probe.once("error", () => undefined);
       } catch {

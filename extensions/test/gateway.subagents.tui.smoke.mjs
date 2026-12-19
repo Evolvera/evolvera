@@ -75,6 +75,7 @@ const SESSIONS = [
   "sub-parent", "sub-budget", "sub-alt", "sub-revoked", "sub-uncertain", "sub-isolated", "sub-direct", "sub-tui",
   "sub-proc-parent", "sub-proc-child-1", "sub-proc-child-2", "sub-forged", "sub-failclosed", "sub-credloss", "sub-refreshload",
   "sub-crash-parent", "sub-crash-child", "sub-shut-parent", "sub-shut-child", "sub-inject-parent", "sub-inject-child",
+  "sub-pause-parent", "sub-pause-child", "sub-pause-child2",
 ];
 const sessionFiles = {};
 for (const session of SESSIONS) sessionFiles[session] = seedSyntheticSession(sandbox, session, "Seed conversation message.");
@@ -86,7 +87,7 @@ fs.writeFileSync(sessionFiles["sub-forged"], [
 const vaultService = {};
 for (const session of [
   "sub-parent", "sub-budget", "sub-alt", "sub-tui", "sub-proc-parent", "sub-failclosed", "sub-credloss", "sub-refreshload",
-  "sub-crash-parent", "sub-shut-parent", "sub-inject-parent",
+  "sub-crash-parent", "sub-shut-parent", "sub-inject-parent", "sub-pause-parent",
 ]) vaultService[gatewayProfileAccount(session)] = JSON.stringify({ origin, account: accountA });
 vaultService[gatewayProfileAccount("sub-revoked")] = JSON.stringify({ origin: revokedOrigin, account: accountB });
 vaultService[gatewayProfileAccount("sub-uncertain")] = JSON.stringify({ origin: uncertainOrigin, account: accountC });
@@ -116,14 +117,21 @@ fs.writeFileSync(path.join(agentDir, "models.json"), `${JSON.stringify({
 }, null, 2)}\n`);
 fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
 const wrapperExtensions = {
+  "a-early-env-probe.ts": path.join(repoRoot, "extensions/test/fixtures/a-early-env-probe.ts"),
   "gateway-fixture.ts": path.join(repoRoot, "extensions/test/fixtures/gateway-test-vault-extension.ts"),
+  "gateway-spawn.ts": path.join(repoRoot, "extensions/test/fixtures/gateway-subagent-spawn-extension.ts"),
   "model-fallback.ts": path.join(repoRoot, "extensions/model-fallback.ts"),
   "deep-fast.ts": path.join(repoRoot, "extensions/deep-fast.ts"),
-  "gateway-spawn.ts": path.join(repoRoot, "extensions/test/fixtures/gateway-subagent-spawn-extension.ts"),
+  "z-after-env-probe.ts": path.join(repoRoot, "extensions/test/fixtures/z-after-env-probe.ts"),
 };
 for (const [name, target] of Object.entries(wrapperExtensions)) {
   fs.writeFileSync(path.join(agentDir, "extensions", name), `import register from ${JSON.stringify(target)};\nexport default register;\n`);
 }
+fs.writeFileSync(path.join(agentDir, "extensions", "package.json"), `${JSON.stringify({
+  name: "gateway-test-extensions",
+  version: "1.0.0",
+  pi: { extensions: Object.keys(wrapperExtensions).map((name) => `./${name}`) },
+}, null, 2)}\n`);
 const testFifos = {};
 for (const sid of ["sub-crash-child", "sub-shut-child"]) {
   const fifo = path.join(sandbox, `child-${sid}.stdin.fifo`);
@@ -845,7 +853,27 @@ console.log("gateway subagents real PI: delegated child process authenticates by
       await sleep(200);
     }
     assert.ok(envProbe, "the child subprocess environment probe did not run");
-    assert.equal(envProbe.token, null, "the delegation token leaked into a child subprocess environment");
+    assert.equal(envProbe.tokenPresent, false, "the delegation token leaked into a child subprocess environment");
+    const readProbe = (name) => {
+      const file = path.join(sandbox, name);
+      return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+    };
+    assert.equal(typeof status.pid, "number", "the child process id was not reported");
+    const afterFactory = readProbe(`after-factory-${status.pid}.json`);
+    assert.ok(afterFactory, "the after-loaded extension factory probe did not run in the delegated child process");
+    assert.equal(afterFactory.tokenPresent, false, "an extension loaded after the Gateway still saw the delegation token at factory time");
+    const afterSession = readProbe(`after-session-sub-proc-child-2-${status.pid}.json`);
+    assert.ok(afterSession, "the after-loaded extension session_start probe did not run in the delegated child process");
+    assert.equal(afterSession.tokenPresent, false, "an extension loaded after the Gateway saw the delegation token in session_start");
+    const earlyFactory = readProbe(`early-factory-${status.pid}.json`);
+    assert.ok(earlyFactory, "the early probe factory did not run in the delegated child process");
+    assert.equal(earlyFactory.tokenPresent, true, "the ordered manifest did not load the early probe before the Gateway; the documented boundary requires trusted extensions loaded before the Gateway");
+    const earlySession = readProbe(`early-session-sub-proc-child-2-${status.pid}.json`);
+    assert.ok(earlySession, "the early probe session_start did not run in the delegated child process");
+    assert.equal(earlySession.tokenPresent, false, "an early extension session_start saw the token after the Gateway factory removed it");
+    const parentAfter = readProbe(`after-session-sub-proc-parent-${rpc.child.pid}.json`);
+    assert.ok(parentAfter, "the parent probe session_start did not run");
+    assert.equal(parentAfter.tokenPresent, false, "the parent process environment exposed a delegation token");
 
     const holdSpawn = await promptTool("hold child", "spawn_child_process");
     assert.match(holdSpawn, /child process started for sub-proc-child-1/);
@@ -1319,6 +1347,117 @@ console.log("gateway subagents real PI: a revocation injected between the vault 
   } finally {
     const pid = readChildLog("sub-inject-child")?.pid;
     if (typeof pid === "number") { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
+  }
+}
+
+console.log("gateway subagents real PI: an expired grant is never renewed by a resumed heartbeat");
+{
+  const pauseFile = path.join(sandbox, "heartbeat-pause");
+  fs.writeFileSync(pauseFile, "paused", { mode: 0o600 });
+  const parentEnv = {
+    ...piEnv(),
+    PI_GATEWAY_DELEGATION_TTL_MS: "4000",
+    PI_GATEWAY_DELEGATION_HEARTBEAT_MS: "500",
+    PI_GATEWAY_TEST_HEARTBEAT_PAUSE_FILE: pauseFile,
+  };
+  const rpc = createRpcSession({ sessionId: "sub-pause-parent", env: parentEnv, flags: processFlags, label: "subagents-rpc-pause-parent" });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const readChildLog = (sessionId) => {
+    const file = path.join(sandbox, `child-${sessionId}.json`);
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  };
+  const grantsForParent = (parentSessionId) => {
+    const dir = gatewayDelegationsDir(path.join(sandbox, "agent"));
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir).filter((name) => name.endsWith(".json"))
+      .map((name) => ({ file: path.join(dir, name), grant: JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")) }))
+      .filter((entry) => entry.grant.parentSessionId === parentSessionId);
+  };
+  try {
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_RESP_A);
+    simulator.setInference((call) => {
+      if (inputItems(call.body).at(-1)?.type === "function_call_output") return sseResponse(responsesSseText("parent ack", "resp_ack"));
+      const text = lastUserText(call.body);
+      if (text === "pause spawn") return sseResponse(toolCallsSse([{
+        call_id: "call_pause", name: "spawn_child_process",
+        args: { sessionId: "sub-pause-child", prompt: "pause child first", followUpPrompt: "pause child after expiry", followUpDelayMs: 6000 },
+      }]));
+      if (text === "pause child first") return sseResponse(responsesSseText("pause first done", "resp_pause_first"));
+      if (text === "pause child after expiry") return sseResponse(responsesSseText("pause should not happen", "resp_pause_bad"));
+      if (text === "pause resume probe") return sseResponse(toolCallsSse([{ call_id: "call_resume", name: "child_process_prompt", args: { sessionId: "sub-pause-child", message: "pause after resume" } }]));
+      if (text === "pause after resume") return sseResponse(responsesSseText("pause resume should not happen", "resp_pause_bad2"));
+      if (text === "pause spawn again") return sseResponse(toolCallsSse([{ call_id: "call_pause2", name: "spawn_child_process", args: { sessionId: "sub-pause-child2", prompt: "pause child new grant" } }]));
+      if (text === "pause child new grant") return sseResponse(responsesSseText("pause new grant ok", "resp_pause_new"));
+      return sseResponse(responsesSseText("unexpected", "resp_other"));
+    });
+    const start = rpc.records.length;
+    await rpc.request({ type: "prompt", message: "pause spawn" }, 30_000);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: start, timeoutMs: 30_000, label: "pause spawn" });
+    let log = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      log = readChildLog("sub-pause-child");
+      if (log?.messages?.some((message) => message.text?.includes("pause first done"))) break;
+      await sleep(200);
+    }
+    assert.ok(log?.messages?.some((message) => message.text?.includes("pause first done")), "the child first request did not complete before the heartbeat pause");
+    const pausedGrant = grantsForParent("sub-pause-parent");
+    assert.equal(pausedGrant.length, 1, "expected one grant for the paused parent");
+    assert.equal(pausedGrant[0].grant.revokedAt, null);
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      log = readChildLog("sub-pause-child");
+      if (log?.messages?.length >= 2) break;
+      await sleep(200);
+    }
+    assert.ok(log && log.messages.length >= 2, `the child did not deny the follow-up after the grant expired: ${redact(JSON.stringify(log?.messages ?? []))}`);
+    const expiredMessage = log.messages.at(-1);
+    assert.equal(expiredMessage.stopReason, "error");
+    assert.match(expiredMessage.errorMessage ?? "", /Gateway delegation for this session is no longer valid|Gateway access is configured/);
+    assert.equal(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "pause child after expiry"), false, "an expired grant still sent a request");
+    const expiredGrant = grantsForParent("sub-pause-parent")[0];
+    assert.ok(expiredGrant && expiredGrant.grant.expiresAt <= Date.now(), "the grant did not expire while the heartbeat was paused");
+    const expiresAtWhilePaused = expiredGrant.grant.expiresAt;
+    fs.rmSync(pauseFile, { force: true });
+    await sleep(1400);
+    const resumedGrant = grantsForParent("sub-pause-parent")[0];
+    assert.equal(resumedGrant.grant.expiresAt, expiresAtWhilePaused, "the resumed heartbeat resurrected the expired grant");
+    assert.equal(resumedGrant.grant.revokedAt, null);
+    const resumeStart = rpc.records.length;
+    await rpc.request({ type: "prompt", message: "pause resume probe" }, 30_000);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: resumeStart, timeoutMs: 30_000, label: "pause resume probe" });
+    let resumedLog = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      resumedLog = readChildLog("sub-pause-child");
+      if (resumedLog?.messages?.length >= 3) break;
+      await sleep(200);
+    }
+    assert.ok(resumedLog && resumedLog.messages.length >= 3, `the child did not deny the request after the heartbeat resumed: ${redact(JSON.stringify(resumedLog?.messages ?? []))}`);
+    assert.equal(resumedLog.messages.at(-1).stopReason, "error");
+    assert.equal(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "pause after resume"), false, "an expired grant was resurrected and sent a request after the heartbeat resumed");
+    const newStart = rpc.records.length;
+    await rpc.request({ type: "prompt", message: "pause spawn again" }, 30_000);
+    await rpc.waitFor((record) => record.type === "agent_settled", { fromIndex: newStart, timeoutMs: 30_000, label: "pause spawn again" });
+    let newLog = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      newLog = readChildLog("sub-pause-child2");
+      if (newLog?.messages?.some((message) => message.text?.includes("pause new grant ok"))) break;
+      await sleep(200);
+    }
+    assert.ok(newLog?.messages?.some((message) => message.text?.includes("pause new grant ok")), `an explicit reissuance did not restore delegated access: ${redact(JSON.stringify(newLog?.messages ?? []))}`);
+    assert.ok(simulator.inferenceRequests().some((call) => lastUserText(call.body) === "pause child new grant"), "the reissued grant did not reach the Gateway");
+    const grantsAfterReissue = grantsForParent("sub-pause-parent");
+    assert.equal(grantsAfterReissue.length, 2, "the explicit reissuance did not add a new grant");
+    const liveGrants = grantsAfterReissue.filter((entry) => entry.grant.revokedAt === null && entry.grant.expiresAt > Date.now());
+    assert.equal(liveGrants.length, 1, "exactly the reissued grant is live; the expired grant stays dead");
+    assert.notEqual(liveGrants[0].grant.tokenHash, pausedGrant[0].grant.tokenHash, "the reissued grant reused the expired token hash");
+    await rpc.close();
+    console.log("  expired grant stayed dead across heartbeat resume and a new issuance restored access ok");
+  } catch (error) {
+    await rpc.close().catch(() => undefined);
+    throw error;
+  } finally {
+    fs.rmSync(pauseFile, { force: true });
     fs.writeFileSync(vaultFile, vaultSnapshot, { mode: 0o600 });
   }
 }
