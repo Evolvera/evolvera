@@ -15,9 +15,9 @@ const { createGatewayProvider } = await jiti.import(path.join(repoRoot, "extensi
 const { GatewayCatalogStore, projectGatewayCatalog } = await jiti.import(path.join(repoRoot, "extensions/gateway/catalog.ts"));
 const { createGatewayInferenceLedger } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference.ts"));
 const {
-  GATEWAY_CONTROLS_OFF, GATEWAY_REPLAY_FIELD, GatewayControlStore,
+  GATEWAY_CONTROLS_OFF, GATEWAY_REPLAY_FIELD, GATEWAY_REPLAY_ROUTE_FIELD, GatewayControlStore,
   applyGatewayRouteControls, deriveGatewayReplayRecords, evaluateGatewayRouteControls,
-  resolveRequestedThinking, selectGatewayResponseOutput,
+  gatewayRouteIdentity, resolveRequestedThinking, selectGatewayResponseOutput, sameGatewayRouteIdentity,
 } = await jiti.import(path.join(repoRoot, "extensions/gateway/controls.ts"));
 const { GATEWAY_RETRYABLE_TEXT_PATTERNS } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
 
@@ -34,9 +34,10 @@ function route(overrides) {
   };
 }
 const routeControls = route({ route_id: "route-controls", provider: "openai", model: "gpt-6.3-astra", name: "Astra Controls", operation: "responses", fast: true, persistent: true });
+const routeControlsB = route({ route_id: "route-controls-b", provider: "openai", model: "gpt-6.3-astra-b", name: "Astra Controls B", operation: "responses", fast: true, persistent: true });
 const routePlain = route({ route_id: "route-plain", provider: "openai", model: "gpt-6.3-astra-plain", name: "Astra Plain", operation: "responses", efforts: ["low", "medium"], fast: false, persistent: false });
 const routeChatPersistent = route({ route_id: "route-chat-persist", provider: "openrouter", model: "openai/gpt-6.3-astra", name: "Chat Persist", operation: "chat-completions", efforts: ["low", "medium"], fast: false, persistent: true });
-const routes = [routeControls, routePlain, routeChatPersistent];
+const routes = [routeControls, routeControlsB, routePlain, routeChatPersistent];
 const providers = [
   { id: "openai", health: "healthy", operations: ["responses"] },
   { id: "openrouter", health: "healthy", operations: ["chat-completions"] },
@@ -82,7 +83,9 @@ function createHarness(options = {}) {
   const projection = projectGatewayCatalog(routes, { origin: ORIGIN });
   store.commit({ profile, revision: "rev-controls-1", fetchedAt: Date.now(), providers, routes, models: projection.models, excluded: projection.excluded });
   const ledger = createGatewayInferenceLedger();
-  const state = { active: true, profile, controller: new AbortController(), controls: { ...GATEWAY_CONTROLS_OFF } };
+  const controlStore = new GatewayControlStore();
+  const controlSession = "synthetic-controls-session";
+  const state = { active: true, profile, controller: new AbortController() };
   const host = {
     catalog: store,
     async activeProfile() { return state.profile; },
@@ -96,7 +99,7 @@ function createHarness(options = {}) {
       ledger,
       fetchImpl: options.fetchImpl ?? simulator.fetch,
       signal: () => state.controller.signal,
-      controls: { resolve: () => state.controls },
+      controls: { resolve: (identity) => controlStore.resolve(controlSession, identity) },
     },
   };
   const provider = createGatewayProvider(host);
@@ -105,7 +108,18 @@ function createHarness(options = {}) {
     if (!found) throw new Error(`Synthetic harness has no model ${routeId}.`);
     return found;
   };
-  const setControls = (fast, persistent) => { state.controls = { fast, persistent }; };
+  const identityFor = (routeId) => {
+    const found = routes.find((entry) => entry.route_id === routeId);
+    if (!found) throw new Error(`Synthetic harness has no route identity ${routeId}.`);
+    return gatewayRouteIdentity(ORIGIN, found);
+  };
+  const setControls = (fast, persistent, routeId = "route-controls") => {
+    const identity = identityFor(routeId);
+    controlStore.clear(controlSession);
+    if (fast) controlStore.setFast(controlSession, identity, true);
+    else if (persistent) controlStore.setPersistent(controlSession, identity, true);
+  };
+  const setControlsForRoute = (routeId, fast, persistent) => setControls(fast, persistent, routeId);
   const run = async (routeId, context, requestOptions = {}) => {
     const events = [];
     const stream = provider.streamSimple(model(routeId), context, {
@@ -119,7 +133,7 @@ function createHarness(options = {}) {
     }
     return { events, last, result, requests: simulator.inferenceRequests(), ledger: ledger.latest() };
   };
-  return { profile, simulator, store, ledger, host, provider, model, run, state, setControls };
+  return { profile, simulator, store, ledger, host, provider, model, run, state, setControls, setControlsForRoute, controlStore, controlSession, identityFor };
 }
 
 function assertNonRetryableMessage(errorMessage, label) {
@@ -135,14 +149,27 @@ function assertNonRetryableMessage(errorMessage, label) {
 console.log("gateway controls smoke: control state store and route evaluation");
 {
   const store = new GatewayControlStore();
-  assert.deepEqual(store.snapshot("s1"), { fast: false, persistent: false });
-  assert.deepEqual(store.setFast("s1", true), { fast: true, persistent: false });
-  assert.deepEqual(store.snapshot("s2"), { fast: false, persistent: false }, "control state leaked across sessions");
-  assert.deepEqual(store.setPersistent("s1", true), { fast: false, persistent: true }, "persistent did not turn fast off");
-  assert.deepEqual(store.setFast("s1", true), { fast: true, persistent: false }, "fast did not turn persistent off");
-  assert.deepEqual(store.setFast("s1", false), { fast: false, persistent: false });
+  const identityA = gatewayRouteIdentity(ORIGIN, routeControls);
+  const identityB = gatewayRouteIdentity(ORIGIN, routeControlsB);
+  assert.equal(store.snapshot("s1"), undefined);
+  assert.deepEqual(store.resolve("s1", identityA), GATEWAY_CONTROLS_OFF);
+  assert.deepEqual(store.setFast("s1", identityA, true), { fast: true, persistent: false });
+  assert.equal(sameGatewayRouteIdentity(store.snapshot("s1").identity, identityA), true);
+  assert.deepEqual(store.resolve("s1", identityA), { fast: true, persistent: false });
+  assert.deepEqual(store.resolve("s1", identityB), GATEWAY_CONTROLS_OFF, "route A opt-in applied to route B");
+  assert.deepEqual(store.resolve("s2", identityA), GATEWAY_CONTROLS_OFF, "control state leaked across sessions");
+  assert.deepEqual(store.setPersistent("s1", identityA, true), { fast: false, persistent: true }, "persistent did not turn fast off");
+  assert.deepEqual(store.setFast("s1", identityA, true), { fast: true, persistent: false }, "fast did not turn persistent off");
+  assert.deepEqual(store.setPersistent("s1", identityB, true), { fast: false, persistent: true });
+  assert.equal(store.snapshot("s1").identity.routeId, "route-controls-b");
+  assert.deepEqual(store.resolve("s1", identityA), GATEWAY_CONTROLS_OFF, "route switch kept the previous route opt-in");
+  store.prune((identity) => identity.routeId === "route-controls-b");
+  assert.equal(sameGatewayRouteIdentity(store.snapshot("s1").identity, identityB), true);
+  store.prune((identity) => identity.routeId === "route-controls");
+  assert.equal(store.snapshot("s1"), undefined, "prune kept a removed route opt-in");
+  store.setFast("s1", identityA, true);
   store.clear("s1");
-  assert.deepEqual(store.snapshot("s1"), { fast: false, persistent: false });
+  assert.equal(store.snapshot("s1"), undefined);
 
   assert.equal(evaluateGatewayRouteControls({ route: routeControls, api: "openai-responses", controls: { fast: true, persistent: false } }), undefined);
   const fastDenied = evaluateGatewayRouteControls({ route: routePlain, api: "openai-responses", controls: { fast: true, persistent: false } });
@@ -205,7 +232,7 @@ console.log("gateway controls smoke: bodies for mode off, on and denied");
   assert.equal([fastCost.input, fastCost.output, fastCost.cacheRead, fastCost.cacheWrite, fastCost.total].every((value) => value === 0), true, "fast mode invented a cost multiplier");
 
   const deniedHarness = createHarness();
-  deniedHarness.setControls(true, false);
+  deniedHarness.setControlsForRoute("route-plain", true, false);
   deniedHarness.simulator.setInference(() => sse([responsesSse({ text: "never" })]));
   const denied = await deniedHarness.run("route-plain", systemContext([user("denied prompt")]));
   assert.equal(denied.last.type, "error");
@@ -240,7 +267,7 @@ console.log("gateway controls smoke: bodies for mode off, on and denied");
   assert.equal(includes.length, 1, "encrypted reasoning include was not unique");
 
   const persistentDeniedHarness = createHarness();
-  persistentDeniedHarness.setControls(false, true);
+  persistentDeniedHarness.setControlsForRoute("route-plain", false, true);
   const persistentDeniedRun = await persistentDeniedHarness.run("route-plain", systemContext([user("persist denied")]));
   assert.equal(persistentDeniedRun.last.type, "error");
   assert.equal(persistentDeniedRun.requests.length, 0, "denied persistent control reached the origin");
@@ -249,12 +276,29 @@ console.log("gateway controls smoke: bodies for mode off, on and denied");
   assertNonRetryableMessage(persistentDeniedRun.last.error.errorMessage, "denied persistent control");
 
   const chatHarness = createHarness();
-  chatHarness.setControls(false, true);
+  chatHarness.setControlsForRoute("route-chat-persist", false, true);
   const chatDenied = await chatHarness.run("route-chat-persist", systemContext([user("persist chat")]));
   assert.equal(chatDenied.last.type, "error");
   assert.equal(chatDenied.requests.length, 0);
   assert.match(chatDenied.last.error.errorMessage, /persistent_unsupported/);
   assert.match(chatDenied.last.error.errorMessage, /native Responses operation/);
+
+  const routeBoundFastHarness = createHarness();
+  routeBoundFastHarness.setControlsForRoute("route-controls", true, false);
+  routeBoundFastHarness.simulator.setInference(() => sse([responsesSse({ text: "b reply" })]));
+  const routeBoundFast = await routeBoundFastHarness.run("route-controls-b", systemContext([user("b prompt")]), { reasoning: "medium" });
+  assert.equal(routeBoundFast.last.type, "done");
+  assert.equal("fast" in routeBoundFast.requests.at(-1).body, false, "Fast opt-in from route A applied to confirming route B");
+  assert.equal(routeBoundFast.requests.at(-1).body.reasoning?.effort, "medium");
+
+  const routeBoundPersistentHarness = createHarness();
+  routeBoundPersistentHarness.setControlsForRoute("route-controls", false, true);
+  routeBoundPersistentHarness.simulator.setInference(() => sse([responsesSse({ text: "b plain reply" })]));
+  const routeBoundPersistent = await routeBoundPersistentHarness.run("route-controls-b", systemContext([user("b plain prompt")]), { reasoning: "medium" });
+  assert.equal(routeBoundPersistent.last.type, "done");
+  assert.equal("fast" in routeBoundPersistent.requests.at(-1).body, false);
+  assert.equal(routeBoundPersistent.requests.at(-1).body.reasoning?.experimental, undefined, "Persistent opt-in from route A applied to confirming route B");
+  assert.equal(Boolean(routeBoundPersistent.requests.at(-1).body.tools?.some?.((tool) => tool?.type === "clock")), false);
 
   const thinkingHarness = createHarness();
   thinkingHarness.simulator.setInference(() => sse([responsesSse({ text: "thinking-reply" })]));
@@ -356,6 +400,8 @@ console.log("gateway controls smoke: persistent replay preserves temporal items 
   const stored = first.last.message[GATEWAY_REPLAY_FIELD];
   assert.equal(Array.isArray(stored), true, "unknown output items were not attached to the assistant message");
   assert.deepEqual(stored.map((record) => record.item.type), ["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"]);
+  const storedRoute = first.last.message[GATEWAY_REPLAY_ROUTE_FIELD];
+  assert.equal(sameGatewayRouteIdentity(storedRoute, harness.identityFor("route-controls")), true, "replay items were not bound to the originating route");
   const toolCall = first.last.message.content.find((block) => block.type === "toolCall");
   assert.deepEqual(toolCall, { type: "toolCall", id: "call_replay|fc_replay", name: "read", arguments: { path: "notes.txt" } });
   const assistantMessage = first.last.message;
@@ -387,6 +433,18 @@ console.log("gateway controls smoke: persistent replay preserves temporal items 
   assert.equal(deadlineItems[0].deadline, "2026-12-19T00:00:00Z", "tool continuation changed the original deadline");
   assert.equal(inputItems.filter((item) => item?.type === "clock_call").length, 1);
   assert.equal(inputItems.filter((item) => item?.type === "clock_call_output").length, 1);
+
+  harness.setControlsForRoute("route-controls-b", false, true);
+  const crossRoute = await harness.run("route-controls-b", systemContext([user("read notes"), assistantMessage, toolResult], [toolDef]));
+  assert.equal(crossRoute.last.type, "done");
+  const crossBody = crossRoute.requests.at(-1).body;
+  assert.deepEqual(crossBody.reasoning?.experimental, { persistent: { deadline: "24h", clock: { type: "hosted" } } });
+  const crossSerialized = JSON.stringify(crossBody.input);
+  for (const id of ["rd_1", "ctr_1", "clock_1", "clo_1"]) {
+    assert.equal(crossSerialized.includes(id), false, `route A temporal item ${id} leaked into route B replay`);
+  }
+  assert.equal(crossSerialized.includes("reasoning_deadline"), false, "route A deadline item leaked into route B replay");
+  assert.equal(crossSerialized.includes("clock_call"), false, "route A clock item leaked into route B replay");
   console.log("  persistent replay across tool continuation ok");
 }
 

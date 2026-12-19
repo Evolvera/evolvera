@@ -19,7 +19,7 @@ const jiti = await createSdkJiti(import.meta.url);
 const retryModule = await import(pathToFileURL(path.join(resolvePiSdkRoot(import.meta.url), "node_modules/@earendil-works/pi-ai/dist/utils/retry.js")).href);
 const isRetryableAssistantError = retryModule.isRetryableAssistantError;
 const { GATEWAY_RETRYABLE_TEXT_PATTERNS } = await jiti.import(path.join(repoRoot, "extensions/gateway/inference-transport.ts"));
-const { GATEWAY_REPLAY_FIELD } = await jiti.import(path.join(repoRoot, "extensions/gateway/controls.ts"));
+const { GATEWAY_REPLAY_FIELD, GATEWAY_REPLAY_ROUTE_FIELD, sameGatewayRouteIdentity, parseGatewayRouteIdentity } = await jiti.import(path.join(repoRoot, "extensions/gateway/controls.ts"));
 const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
 const { gatewayCredentialAccount, gatewayProfileAccount } = await jiti.import(path.join(repoRoot, "extensions/gateway/identity.ts"));
 
@@ -50,8 +50,9 @@ function route(overrides) {
   };
 }
 const routeControlsA = route({ route_id: "route-controls-a", provider: "openai", model: "gpt-6.3-astra", name: "Astra Controls", operation: "responses", fast: true, persistent: true });
-const routePlainB = route({ route_id: "route-plain-b", provider: "openai", model: "gpt-6.3-astra-b", name: "Astra Plain", operation: "responses", efforts: ["low", "medium"], fast: false, persistent: false });
-const routes = [routeControlsA, routePlainB];
+const routeControlsB = route({ route_id: "route-controls-b", provider: "openai", model: "gpt-6.3-astra-b", name: "Astra Controls B", operation: "responses", fast: true, persistent: true });
+const routePlainB = route({ route_id: "route-plain-b", provider: "openai", model: "gpt-6.3-astra-plain", name: "Astra Plain", operation: "responses", efforts: ["low", "medium"], fast: false, persistent: false });
+const routes = [routeControlsA, routeControlsB, routePlainB];
 const providers = [{ id: "openai", health: "healthy", operations: ["responses"] }];
 const simulator = createGatewaySimulator({ accounts: [{ credential: TOKEN_A, profile: IDENTITY_A, providers, routes, revision: "rev-controls-1" }] });
 const certificate = createTestCertificate(sandbox);
@@ -117,6 +118,7 @@ const commonFlags = ["--offline", "--model", "openai/gpt-4o-mini", "--no-mcp", "
 const readToolFlags = [...commonFlags, "--tools", "read"];
 const noToolsFlags = [...commonFlags, "--no-tools"];
 const ID_CONTROLS_A = "openai/responses/route-controls-a";
+const ID_CONTROLS_B = "openai/responses/route-controls-b";
 const ID_PLAIN_B = "openai/responses/route-plain-b";
 const encoder = new TextEncoder();
 const transcripts = [];
@@ -338,12 +340,14 @@ console.log("gateway controls real PI: per-route Fast, Persistent and thinking b
     await rpc.refreshCatalog();
     const models = await rpc.availableModels();
     assert.equal(models.some((model) => model.provider === "gateway" && model.id === ID_CONTROLS_A), true);
+    assert.equal(models.some((model) => model.provider === "gateway" && model.id === ID_CONTROLS_B), true);
     assert.equal(models.some((model) => model.provider === "gateway" && model.id === ID_PLAIN_B), true);
     await rpc.setModel(ID_CONTROLS_A);
     await rpc.setThinking("medium");
 
     const controlsList = await rpc.prompt("/gateway controls");
     assert.match(controlsList.notifications.at(-1).message, /fast=off/);
+    assert.match(controlsList.notifications.at(-1).message, /persistent=off/);
     assert.match(controlsList.notifications.at(-1).message, /route fast=true/);
     assert.match(controlsList.notifications.at(-1).message, /route persistent=true/);
 
@@ -375,8 +379,6 @@ console.log("gateway controls real PI: per-route Fast, Persistent and thinking b
     const fastCost = fastEnd.usage.cost;
     assert.equal([fastCost.input, fastCost.output, fastCost.cacheRead, fastCost.cacheWrite, fastCost.total].every((value) => value === 0), true, "Fast invented a cost multiplier");
 
-    const fastOff = await rpc.prompt("/gateway fast off");
-    assert.match(fastOff.notifications.at(-1).message, /Fast disabled/);
     const persistOn = await rpc.prompt("/gateway persist on");
     assert.match(persistOn.notifications.at(-1).message, /Persistent reasoning enabled/);
     mark = simulator.inferenceRequests().length;
@@ -386,6 +388,69 @@ console.log("gateway controls real PI: per-route Fast, Persistent and thinking b
     assertPersistentBody(persistBody, "persistent request");
     assert.equal(persistBody.tools.some((tool) => tool?.name === "read"), true);
 
+    await rpc.setModel(ID_CONTROLS_B);
+    await rpc.setThinking("medium");
+    const controlsB = await rpc.prompt("/gateway controls");
+    assert.match(controlsB.notifications.at(-1).message, /fast=off/);
+    assert.match(controlsB.notifications.at(-1).message, /persistent=off/);
+    mark = simulator.inferenceRequests().length;
+    const bSwitch = await rpc.promptAndSettle("controls route b switch");
+    assert.equal(assistantEnds(rpc, bSwitch.start).at(-1).stopReason, "stop");
+    const bSwitchBody = simulator.inferenceRequests().slice(mark)[0].body;
+    assert.equal(bSwitchBody.model, "gpt-6.3-astra-b");
+    assert.equal("fast" in bSwitchBody, false, "Fast opt-in carried across route/model change");
+    assert.equal(bSwitchBody.reasoning?.experimental, undefined, "Persistent opt-in carried across route/model change");
+    assert.equal(bSwitchBody.reasoning?.effort, "medium");
+    assert.equal(JSON.stringify(bSwitchBody).includes("deadline"), false);
+    assert.equal(JSON.stringify(bSwitchBody).includes("clock"), false);
+
+    const fastOnB = await rpc.prompt("/gateway fast on");
+    assert.match(fastOnB.notifications.at(-1).message, /Fast enabled/);
+    mark = simulator.inferenceRequests().length;
+    const bFast = await rpc.promptAndSettle("controls route b fast");
+    assert.equal(assistantEnds(rpc, bFast.start).at(-1).stopReason, "stop");
+    const bFastBody = simulator.inferenceRequests().slice(mark)[0].body;
+    assert.equal(bFastBody.model, "gpt-6.3-astra-b");
+    assert.equal(bFastBody.fast, true);
+    assert.equal(bFastBody.reasoning?.experimental, undefined);
+
+    await rpc.setModel(ID_PLAIN_B);
+    await rpc.setThinking("medium");
+    const controlsPlain = await rpc.prompt("/gateway controls");
+    assert.match(controlsPlain.notifications.at(-1).message, /fast=off/);
+    assert.match(controlsPlain.notifications.at(-1).message, /persistent=off/);
+    const fastRefusedPlain = await rpc.prompt("/gateway fast on");
+    assert.match(fastRefusedPlain.notifications.at(-1).message, /not confirmed/);
+    const persistRefusedPlain = await rpc.prompt("/gateway persist on");
+    assert.match(persistRefusedPlain.notifications.at(-1).message, /not confirmed/);
+    const statePlain = await rpc.prompt("/gateway controls");
+    assert.match(statePlain.notifications.at(-1).message, /fast=off/);
+    assert.match(statePlain.notifications.at(-1).message, /persistent=off/);
+    mark = simulator.inferenceRequests().length;
+    const plainTurn = await rpc.promptAndSettle("controls plain route request");
+    assert.equal(assistantEnds(rpc, plainTurn.start).at(-1).stopReason, "stop");
+    const plainBody = simulator.inferenceRequests().slice(mark)[0].body;
+    assert.equal(plainBody.model, "gpt-6.3-astra-plain");
+    assert.equal("fast" in plainBody, false, "refused Fast control still changed the request");
+    assert.equal(plainBody.reasoning?.experimental, undefined, "refused Persistent control still changed the request");
+    assert.equal(plainBody.reasoning?.effort, "medium");
+
+    await rpc.setModel(ID_CONTROLS_A);
+    await rpc.setThinking("medium");
+    const controlsReturn = await rpc.prompt("/gateway controls");
+    assert.match(controlsReturn.notifications.at(-1).message, /fast=off/);
+    assert.match(controlsReturn.notifications.at(-1).message, /persistent=off/);
+    mark = simulator.inferenceRequests().length;
+    const returnTurn = await rpc.promptAndSettle("controls return to route a");
+    assert.equal(assistantEnds(rpc, returnTurn.start).at(-1).stopReason, "stop");
+    const returnBody = simulator.inferenceRequests().slice(mark)[0].body;
+    assert.equal(returnBody.model, "gpt-6.3-astra");
+    assert.equal("fast" in returnBody, false, "returning to route A reactivated Fast");
+    assert.equal(returnBody.reasoning?.experimental, undefined, "returning to route A reactivated Persistent");
+    assert.equal(returnBody.reasoning?.effort, "medium");
+
+    const persistOnA = await rpc.prompt("/gateway persist on");
+    assert.match(persistOnA.notifications.at(-1).message, /Persistent reasoning enabled/);
     await rpc.setThinking("high");
     mark = simulator.inferenceRequests().length;
     const persistThinking = await rpc.promptAndSettle("controls persist thinking changed");
@@ -448,6 +513,34 @@ console.log("gateway controls real PI: per-route Fast, Persistent and thinking b
     const storedReplay = toolEnds[0][GATEWAY_REPLAY_FIELD];
     assert.equal(Array.isArray(storedReplay), true, "assistant message did not retain replay items in session history");
     assert.deepEqual(storedReplay.map((record) => record.item.type), ["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"]);
+    const storedRoute = parseGatewayRouteIdentity(toolEnds[0][GATEWAY_REPLAY_ROUTE_FIELD]);
+    assert.equal(storedRoute?.routeId, "route-controls-a", "replay items were not bound to the originating route");
+    assert.equal(storedRoute?.model, "gpt-6.3-astra");
+
+    await rpc.setModel(ID_CONTROLS_B);
+    await rpc.setThinking("medium");
+    const crossControls = await rpc.prompt("/gateway controls");
+    assert.match(crossControls.notifications.at(-1).message, /fast=off/);
+    assert.match(crossControls.notifications.at(-1).message, /persistent=off/);
+    const persistOnB = await rpc.prompt("/gateway persist on");
+    assert.match(persistOnB.notifications.at(-1).message, /Persistent reasoning enabled/);
+    const markCross = simulator.inferenceRequests().length;
+    const crossTurn = await rpc.promptAndSettle("controls route b replay prompt");
+    assert.equal(assistantEnds(rpc, crossTurn.start).at(-1).stopReason, "stop");
+    const crossBody = simulator.inferenceRequests().slice(markCross)[0].body;
+    assertPersistentBody(crossBody, "route B persistent replay request");
+    assert.equal(crossBody.model, "gpt-6.3-astra-b");
+    const crossInput = JSON.stringify(crossBody.input);
+    for (const id of ["rd_t1", "ctr_t1", "clock_t1", "clo_t1"]) {
+      assert.equal(crossInput.includes(id), false, `route A temporal item ${id} leaked into route B replay`);
+    }
+    assert.equal(crossInput.includes("reasoning_deadline"), false, "route A deadline item leaked into route B replay");
+    assert.equal(crossInput.includes("clock_call"), false, "route A clock item leaked into route B replay");
+
+    await rpc.setModel(ID_CONTROLS_A);
+    await rpc.setThinking("high");
+    const persistOnA = await rpc.prompt("/gateway persist on");
+    assert.match(persistOnA.notifications.at(-1).message, /Persistent reasoning enabled/);
     console.log("  persistent tool continuation retains required items ok");
   } catch (error) {
     await rpc.close().catch(() => undefined);
@@ -489,11 +582,14 @@ console.log("gateway controls real PI: per-route Fast, Persistent and thinking b
     throw error;
   }
   try {
-    await rpc.setModel(ID_PLAIN_B);
-    await rpc.setThinking("medium");
+    simulator.setCatalog(TOKEN_A, {
+      revision: "rev-controls-cap-removed",
+      routes: routes.map((entry) => entry.route_id === "route-controls-a" ? { ...entry, fast: false, persistent: false } : { ...entry }),
+    });
+    await rpc.refreshCatalog();
     const markDenied = simulator.inferenceRequests().length;
     const deniedStart = rpc.records.length;
-    const deniedTurn = await rpc.promptAndSettle("controls denied route");
+    const deniedTurn = await rpc.promptAndSettle("controls capability removed");
     assert.equal(simulator.inferenceRequests().length - markDenied, 0, "route without persistent capability reached the origin");
     const deniedSlice = rpc.records.slice(deniedTurn.start);
     assert.equal(deniedSlice.filter((record) => record.type === "auto_retry_start").length, 0);
@@ -511,27 +607,38 @@ console.log("gateway controls real PI: per-route Fast, Persistent and thinking b
     await new Promise((resolve) => setTimeout(resolve, 900));
     assert.equal(simulator.inferenceRequests().length - markDenied, 0, "denied control retried after the backoff window");
 
-    const persistOffPlain = await rpc.prompt("/gateway persist off");
-    assert.match(persistOffPlain.notifications.at(-1).message, /Persistent disabled/);
-    const persistRefused = await rpc.prompt("/gateway persist on");
-    assert.match(persistRefused.notifications.at(-1).message, /not confirmed/);
-    const fastRefused = await rpc.prompt("/gateway fast on");
-    assert.match(fastRefused.notifications.at(-1).message, /not confirmed/);
-    const stateAfterRefusal = await rpc.prompt("/gateway controls");
-    assert.match(stateAfterRefusal.notifications.at(-1).message, /fast=off/);
-    assert.match(stateAfterRefusal.notifications.at(-1).message, /persistent=off/);
-    const markPlain = simulator.inferenceRequests().length;
-    const plainTurn = await rpc.promptAndSettle("controls plain route request");
-    assert.equal(assistantEnds(rpc, plainTurn.start).at(-1).stopReason, "stop");
-    const plainRequests = simulator.inferenceRequests().slice(markPlain);
-    assert.equal(plainRequests.length, 1);
-    const plainBody = plainRequests[0].body;
-    assert.equal(plainBody.model, "gpt-6.3-astra-b");
-    assert.equal("fast" in plainBody, false, "refused Fast control still changed the request");
-    assert.equal(plainBody.reasoning?.experimental, undefined, "refused Persistent control still changed the request");
-    assert.equal(plainBody.reasoning?.effort, "medium");
+    simulator.setCatalog(TOKEN_A, {
+      revision: "rev-controls-cap-restored",
+      routes: routes.map((entry) => ({ ...entry })),
+    });
+    await rpc.refreshCatalog();
+    simulator.setCatalog(TOKEN_A, {
+      revision: "rev-controls-route-removed",
+      routes: routes.filter((entry) => entry.route_id !== "route-controls-a").map((entry) => ({ ...entry })),
+    });
+    await rpc.refreshCatalog();
+    const modelsAfterRemoval = await rpc.availableModels();
+    assert.equal(modelsAfterRemoval.some((model) => model.provider === "gateway" && model.id === ID_CONTROLS_A), false, "removed route stayed in the selector");
+    simulator.setCatalog(TOKEN_A, {
+      revision: "rev-controls-route-returned",
+      routes: routes.map((entry) => ({ ...entry })),
+    });
+    await rpc.refreshCatalog();
+    await rpc.setModel(ID_CONTROLS_A);
+    await rpc.setThinking("medium");
+    const controlsReturned = await rpc.prompt("/gateway controls");
+    assert.match(controlsReturned.notifications.at(-1).message, /fast=off/);
+    assert.match(controlsReturned.notifications.at(-1).message, /persistent=off/);
+    const markReturned = simulator.inferenceRequests().length;
+    const returnedTurn = await rpc.promptAndSettle("controls after catalog return");
+    assert.equal(assistantEnds(rpc, returnedTurn.start).at(-1).stopReason, "stop");
+    const returnedBody = simulator.inferenceRequests().slice(markReturned)[0].body;
+    assert.equal(returnedBody.model, "gpt-6.3-astra");
+    assert.equal("fast" in returnedBody, false, "removed route opt-in reactivated after return");
+    assert.equal(returnedBody.reasoning?.experimental, undefined, "removed route opt-in reactivated after return");
+    assert.equal(returnedBody.reasoning?.effort, "medium");
     await rpc.close();
-    console.log("  route without capability refuses controls without charging a higher tier ok");
+    console.log("  capability revision and route removal clear route controls ok");
   } catch (error) {
     await rpc.close().catch(() => undefined);
     throw error;
