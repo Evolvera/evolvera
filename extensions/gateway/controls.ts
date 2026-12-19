@@ -7,6 +7,7 @@ function isRecord(value: unknown): value is JsonRecord {
 }
 
 export const GATEWAY_REPLAY_FIELD = "gatewayReplayItems";
+export const GATEWAY_REPLAY_ROUTE_FIELD = "gatewayReplayRoute";
 export const GATEWAY_PERSISTENT_DEADLINE = "24h";
 export const GATEWAY_PERSISTENT_CLOCK = Object.freeze({ type: "hosted" });
 export const GATEWAY_CLOCK_TOOL = Object.freeze({ type: "clock" });
@@ -23,31 +24,91 @@ export interface GatewayRouteControls {
 
 export const GATEWAY_CONTROLS_OFF: GatewayRouteControls = Object.freeze({ fast: false, persistent: false });
 
-export class GatewayControlStore {
-  private readonly states = new Map<string, GatewayRouteControls>();
+export interface GatewayRouteIdentity {
+  readonly origin: string;
+  readonly provider: string;
+  readonly operation: string;
+  readonly routeId: string;
+  readonly model: string;
+}
 
-  snapshot(sessionId: string): GatewayRouteControls {
-    return this.states.get(sessionId) ?? GATEWAY_CONTROLS_OFF;
+export interface GatewayControlEntry {
+  readonly identity: GatewayRouteIdentity;
+  readonly controls: GatewayRouteControls;
+}
+
+export function gatewayRouteIdentity(origin: string, route: Pick<GatewayRoute, "provider" | "operation" | "route_id" | "model">): GatewayRouteIdentity {
+  return Object.freeze({
+    origin,
+    provider: route.provider,
+    operation: route.operation,
+    routeId: route.route_id,
+    model: route.model,
+  });
+}
+
+function validIdentityPart(value: unknown, max = 300): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= max;
+}
+
+export function parseGatewayRouteIdentity(value: unknown): GatewayRouteIdentity | undefined {
+  if (!isRecord(value)) return undefined;
+  if (!validIdentityPart(value.origin) || !validIdentityPart(value.provider) || !validIdentityPart(value.operation)
+    || !validIdentityPart(value.routeId) || !validIdentityPart(value.model)) return undefined;
+  return Object.freeze({
+    origin: value.origin,
+    provider: value.provider,
+    operation: value.operation,
+    routeId: value.routeId,
+    model: value.model,
+  });
+}
+
+export function sameGatewayRouteIdentity(left: GatewayRouteIdentity | undefined, right: GatewayRouteIdentity | undefined): boolean {
+  return !!left && !!right && left.origin === right.origin && left.provider === right.provider
+    && left.operation === right.operation && left.routeId === right.routeId && left.model === right.model;
+}
+
+export class GatewayControlStore {
+  private readonly entries = new Map<string, GatewayControlEntry>();
+
+  snapshot(sessionId: string): GatewayControlEntry | undefined {
+    const entry = this.entries.get(sessionId);
+    return entry ? Object.freeze({ identity: entry.identity, controls: entry.controls }) : undefined;
   }
 
-  private write(sessionId: string, next: GatewayRouteControls): GatewayRouteControls {
+  resolve(sessionId: string, identity: GatewayRouteIdentity): GatewayRouteControls {
+    const entry = this.entries.get(sessionId);
+    if (!entry || !sameGatewayRouteIdentity(entry.identity, identity)) return GATEWAY_CONTROLS_OFF;
+    return entry.controls;
+  }
+
+  private write(sessionId: string, identity: GatewayRouteIdentity, next: GatewayRouteControls): GatewayRouteControls {
     const frozen = Object.freeze({ fast: next.fast, persistent: next.persistent });
-    if (!frozen.fast && !frozen.persistent) this.states.delete(sessionId);
-    else this.states.set(sessionId, frozen);
+    if (!frozen.fast && !frozen.persistent) this.entries.delete(sessionId);
+    else this.entries.set(sessionId, Object.freeze({ identity: Object.freeze({ ...identity }), controls: frozen }));
     return frozen;
   }
 
-  setFast(sessionId: string, enabled: boolean): GatewayRouteControls {
-    return this.write(sessionId, { fast: enabled, persistent: enabled ? false : this.snapshot(sessionId).persistent });
+  setFast(sessionId: string, identity: GatewayRouteIdentity, enabled: boolean): GatewayRouteControls {
+    const current = this.resolve(sessionId, identity);
+    return this.write(sessionId, identity, { fast: enabled, persistent: enabled ? false : current.persistent });
   }
 
-  setPersistent(sessionId: string, enabled: boolean): GatewayRouteControls {
-    return this.write(sessionId, { fast: enabled ? false : this.snapshot(sessionId).fast, persistent: enabled });
+  setPersistent(sessionId: string, identity: GatewayRouteIdentity, enabled: boolean): GatewayRouteControls {
+    const current = this.resolve(sessionId, identity);
+    return this.write(sessionId, identity, { fast: enabled ? false : current.fast, persistent: enabled });
+  }
+
+  prune(keep: (identity: GatewayRouteIdentity) => boolean): void {
+    for (const [sessionId, entry] of this.entries) {
+      if (!keep(entry.identity)) this.entries.delete(sessionId);
+    }
   }
 
   clear(sessionId?: string): void {
-    if (sessionId === undefined) this.states.clear();
-    else this.states.delete(sessionId);
+    if (sessionId === undefined) this.entries.clear();
+    else this.entries.delete(sessionId);
   }
 }
 
@@ -254,11 +315,13 @@ function parseReplayRecord(value: unknown): GatewayReplayRecord | undefined {
   return { item: cloned.clone, ...(after ? { after } : {}), ...(before ? { before } : {}) };
 }
 
-function collectReplayRecords(messages: readonly unknown[] | undefined): GatewayReplayRecord[] {
-  if (!Array.isArray(messages)) return [];
+function collectReplayRecords(messages: readonly unknown[] | undefined, identity: GatewayRouteIdentity | undefined): GatewayReplayRecord[] {
+  if (!Array.isArray(messages) || !identity) return [];
   const records: GatewayReplayRecord[] = [];
   for (const message of messages) {
     if (!isRecord(message) || message.role !== "assistant") continue;
+    const storedIdentity = parseGatewayRouteIdentity(message[GATEWAY_REPLAY_ROUTE_FIELD]);
+    if (!sameGatewayRouteIdentity(storedIdentity, identity)) continue;
     const stored = message[GATEWAY_REPLAY_FIELD];
     if (!Array.isArray(stored)) continue;
     for (const entry of stored) {
@@ -277,8 +340,8 @@ function matchesAnchor(item: unknown, anchor: GatewayReplayAnchor): boolean {
   return false;
 }
 
-function applyReplayRecords(input: readonly unknown[], messages: readonly unknown[] | undefined): unknown[] {
-  const records = collectReplayRecords(messages);
+function applyReplayRecords(input: readonly unknown[], messages: readonly unknown[] | undefined, identity: GatewayRouteIdentity | undefined): unknown[] {
+  const records = collectReplayRecords(messages, identity);
   if (records.length === 0) return [...input];
   const items = [...input];
   const seen = new Set<string>();
@@ -414,6 +477,7 @@ function applyFastControls(next: JsonRecord): void {
 
 export interface GatewayApplyControlsInput {
   readonly route: GatewayRoute;
+  readonly identity?: GatewayRouteIdentity;
   readonly api: string;
   readonly controls: GatewayRouteControls;
   readonly messages?: readonly unknown[];
@@ -432,7 +496,7 @@ export function applyGatewayRouteControls(payload: unknown, input: GatewayApplyC
     delete next.ultrafast;
   }
   if (api === "openai-responses" && Array.isArray(next.input)) {
-    next.input = applyReplayRecords(next.input, input.messages);
+    next.input = applyReplayRecords(next.input, input.messages, input.identity);
   }
   return next;
 }

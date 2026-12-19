@@ -44,11 +44,14 @@ import {
 import {
   GATEWAY_CONTROLS_OFF,
   GATEWAY_REPLAY_FIELD,
+  GATEWAY_REPLAY_ROUTE_FIELD,
   applyGatewayRouteControls,
   deriveGatewayReplayRecords,
   evaluateGatewayRouteControls,
+  gatewayRouteIdentity,
   selectGatewayResponseOutput,
   type GatewayRouteControls,
+  type GatewayRouteIdentity,
 } from "./controls.js";
 
 export {
@@ -83,7 +86,7 @@ function combineSignals(signals: Array<AbortSignal | undefined>): AbortSignal | 
 }
 
 export interface GatewayInferenceControlsHost {
-  resolve(): GatewayRouteControls;
+  resolve(identity: GatewayRouteIdentity): GatewayRouteControls;
 }
 
 export interface GatewayInferenceHost {
@@ -695,7 +698,8 @@ export function createGatewayInferenceStream(
       failLocal("stale_route", "Gateway route is not present in the authorized catalog snapshot; refresh the catalog with /gateway refresh.");
       return;
     }
-    const controlsState = hosts.inference.controls?.resolve() ?? GATEWAY_CONTROLS_OFF;
+    const routeIdentity = gatewayRouteIdentity(profile.origin, authorizedRoute);
+    const controlsState = hosts.inference.controls?.resolve(routeIdentity) ?? GATEWAY_CONTROLS_OFF;
     const thinkingInput = {
       ...(typeof options?.reasoning === "string" ? { thinkingLevel: options.reasoning } : {}),
       ...(typeof options?.reasoningEffort === "string" ? { reasoningEffort: options.reasoningEffort } : {}),
@@ -708,6 +712,7 @@ export function createGatewayInferenceStream(
     }
     const controlInput = {
       route: authorizedRoute,
+      identity: routeIdentity,
       api: certifiedApi,
       controls: controlsState,
       ...(isRecord(context) && Array.isArray(context.messages) ? { messages: context.messages as readonly unknown[] } : {}),
@@ -941,7 +946,10 @@ export function createGatewayInferenceStream(
       if (typeof trace.responseId === "string") message.responseId ??= trace.responseId;
       if (attempt.api === "openai-responses") {
         const replay = deriveGatewayReplayRecords(selectGatewayResponseOutput(trace));
-        if (replay.length > 0) message[GATEWAY_REPLAY_FIELD] = replay;
+        if (replay.length > 0) {
+          message[GATEWAY_REPLAY_FIELD] = replay;
+          message[GATEWAY_REPLAY_ROUTE_FIELD] = controlInput.identity;
+        }
       }
       finishRecord({ status: "completed", ...(typeof message.responseId === "string" ? { responseId: message.responseId } : {}) });
       push(event);

@@ -18,7 +18,7 @@ import { gatewayCredentialAccount, gatewayProfileAccount, maskGatewayIdentity, r
 import { requestSecret } from "./secret-input.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "./vault.js";
 import { createGatewayInferenceLedger, type GatewayInferenceLedger, type GatewayInferenceLimits } from "./inference.js";
-import { GatewayControlStore, evaluateGatewayRouteControls } from "./controls.js";
+import { GATEWAY_CONTROLS_OFF, GatewayControlStore, evaluateGatewayRouteControls, gatewayRouteIdentity, type GatewayRouteIdentity } from "./controls.js";
 import {
   GatewayRecoveryController,
   restorePendingRecovery,
@@ -238,6 +238,44 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
     const catalog = new GatewayCatalogStore();
     const allowLoopback = dependencies.allowLoopback ?? false;
 
+    function catalogOrigin(): string | undefined {
+      return catalog.current?.profile.origin ?? session?.reference?.origin ?? session?.origin;
+    }
+
+    function selectedGatewayModel(ctx: CommandContext | undefined): GatewayCatalogModel | undefined {
+      if (!ctx?.model || ctx.model.provider !== GATEWAY_PROVIDER_ID || typeof ctx.model.id !== "string") return undefined;
+      return catalog.models().find((entry) => entry.id === ctx.model?.id);
+    }
+
+    function selectedRouteIdentity(ctx: CommandContext | undefined): GatewayRouteIdentity | undefined {
+      const entry = selectedGatewayModel(ctx);
+      const origin = catalogOrigin();
+      if (!entry || !origin) return undefined;
+      return gatewayRouteIdentity(origin, entry.route);
+    }
+
+    function modelBinding(model: unknown): string | undefined {
+      if (!model || typeof model !== "object") return undefined;
+      const record = model as { provider?: unknown; id?: unknown; route?: unknown };
+      const origin = catalogOrigin() ?? "";
+      const route = record.route && typeof record.route === "object" && !Array.isArray(record.route)
+        ? record.route as Record<string, unknown>
+        : undefined;
+      if (route && typeof route.route_id === "string" && typeof route.provider === "string"
+        && typeof route.operation === "string" && typeof route.model === "string") {
+        return JSON.stringify([origin, route.provider, route.operation, route.route_id, route.model]);
+      }
+      return JSON.stringify([origin, typeof record.provider === "string" ? record.provider : "", typeof record.id === "string" ? record.id : ""]);
+    }
+
+    function pruneGatewayControls(): void {
+      const snapshot = catalog.current;
+      controls.prune((identity) => !!snapshot
+        && identity.origin === snapshot.profile.origin
+        && snapshot.routes.some((route) => route.provider === identity.provider && route.operation === identity.operation
+          && route.route_id === identity.routeId && route.model === identity.model));
+    }
+
     function isProfileActive(profile: GatewayCatalogProfile): boolean {
       const state = session;
       if (!state || state.credential !== profile.credential) return false;
@@ -284,7 +322,10 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
     async function handleCatalogForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
       if (!isProfileActive(profile)) return;
       catalog.invalidateForProfile(profile);
-      if (session) session.catalogError = error;
+      if (session) {
+        session.catalogError = error;
+        controls.clear(session.sessionId);
+      }
       session?.notify?.("Gateway catalog permission denied; gateway models were removed. Review Gateway access and run /gateway refresh or /gateway login.", "warning");
     }
 
@@ -307,6 +348,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       if (result?.aborted) throw state.catalogError ?? new GatewayError("Gateway catalog refresh was cancelled.", { code: "cancelled" });
       const refreshError = result?.errors?.get(GATEWAY_PROVIDER_ID) ?? state.catalogError;
       if (refreshError) throw refreshError;
+      pruneGatewayControls();
       return {
         updated: catalog.outcome?.status === "updated",
         revision: catalog.current?.revision ?? catalog.outcome?.revision,
@@ -581,6 +623,14 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       if (state) void scheduleSessionRecovery(ctx, state).catch(() => undefined);
     });
 
+    pi.on("model_select", (event, rawContext) => {
+      const ctx = rawContext as unknown as CommandContext;
+      const sessionId = ctx?.sessionManager?.getSessionId?.() ?? session?.sessionId;
+      if (!sessionId) return;
+      const payload = event as { previousModel?: unknown; model?: unknown } | undefined;
+      if (modelBinding(payload?.previousModel) !== modelBinding(payload?.model)) controls.clear(sessionId);
+    });
+
     pi.on("turn_end", () => {
       const latest = inferenceLedger.latest();
       if (latest && latest.status === "completed") recoveryController.completeStep(latest.stepId);
@@ -608,10 +658,11 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       clientFor: clientForProfile,
       onUnauthorized: handleCatalogUnauthorized,
       onForbidden: handleCatalogForbidden,
+      onCatalogChange: () => pruneGatewayControls(),
       inference: {
         ledger: inferenceLedger,
         controls: {
-          resolve: () => controls.snapshot(session?.sessionId ?? currentContext?.sessionManager.getSessionId() ?? ""),
+          resolve: (identity: GatewayRouteIdentity) => controls.resolve(session?.sessionId ?? currentContext?.sessionManager.getSessionId() ?? "", identity),
         },
         recovery: recoveryController,
         ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
@@ -810,11 +861,10 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         if (command === "fast" || command === "persist") {
           const action = (option ?? "").toLowerCase();
           const sessionId = state.sessionId;
-          const selected = ctx.model?.provider === GATEWAY_PROVIDER_ID
-            ? catalog.models().find((entry) => entry.id === ctx.model?.id)
-            : undefined;
+          const selected = selectedGatewayModel(ctx);
+          const identity = selectedRouteIdentity(ctx);
           const label = command === "fast" ? "Fast" : "Persistent";
-          const current = controls.snapshot(sessionId);
+          const current = identity ? controls.resolve(sessionId, identity) : GATEWAY_CONTROLS_OFF;
           if (action === "" || action === "status") {
             const stateText = command === "fast" ? (current.fast ? "on" : "off") : (current.persistent ? "on" : "off");
             const capability = !selected
@@ -836,7 +886,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             return;
           }
           if (action === "on") {
-            if (!selected) {
+            if (!selected || !identity) {
               ctx.ui.notify(`${label} requires a selected authorized Gateway model.`, "error");
               return;
             }
@@ -849,8 +899,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
               ctx.ui.notify(denial.reason, "error");
               return;
             }
-            if (command === "fast") controls.setFast(sessionId, true);
-            else controls.setPersistent(sessionId, true);
+            if (command === "fast") controls.setFast(sessionId, identity, true);
+            else controls.setPersistent(sessionId, identity, true);
             ctx.ui.notify(
               command === "fast"
                 ? `Fast enabled for this Gateway session on route "${selected.route.route_id}"; Persistent reasoning was turned off. Priority applies only while the selected route confirms Fast.`
@@ -859,18 +909,21 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             );
             return;
           }
-          if (command === "fast") controls.setFast(sessionId, false);
-          else controls.setPersistent(sessionId, false);
+          if (identity) {
+            if (command === "fast") controls.setFast(sessionId, identity, false);
+            else controls.setPersistent(sessionId, identity, false);
+          } else {
+            controls.clear(sessionId);
+          }
           ctx.ui.notify(`${label} disabled for this Gateway session; the next request uses the route's standard controls.`, "info");
           return;
         }
         if (command === "controls") {
           const sessionId = state.sessionId;
-          const current = controls.snapshot(sessionId);
-          const selected = ctx.model?.provider === GATEWAY_PROVIDER_ID
-            ? catalog.models().find((entry) => entry.id === ctx.model?.id)
-            : undefined;
-          if (!selected) {
+          const selected = selectedGatewayModel(ctx);
+          const identity = selectedRouteIdentity(ctx);
+          const current = identity ? controls.resolve(sessionId, identity) : GATEWAY_CONTROLS_OFF;
+          if (!selected || !identity) {
             ctx.ui.notify(`Gateway controls: fast=${current.fast ? "on" : "off"}, persistent=${current.persistent ? "on" : "off"}; select an authorized Gateway model to see route capabilities.`, "info");
             return;
           }
