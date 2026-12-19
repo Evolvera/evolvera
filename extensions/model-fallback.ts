@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import { VIRTUAL_MODEL_STATE_ENTRY, type ExtensionAPI, type ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { resolveDeepFastChain } from "./deep-fast";
+import {
+  classifyGatewayFallback, gatewayAccessActive, gatewayAccessBlockedMessage, gatewayFallbackChain,
+  gatewayPolicyForContext, recordGatewayAlternativePlan, refreshGatewayCatalog,
+} from "./gateway/access";
 
 type Level = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 type Step = { provider: string; model: string; level: Level };
@@ -73,12 +77,25 @@ const RETRYABLE_ERROR = /(?:\b429\b|\b5\d\d\b|overload|rate.?limit|timeout|timed
 // exhausted ChatGPT plan surfaces as "Invalid or missing API key" and kills the run on step one.
 const AUTH_ERROR = /invalid[_ ]?(?:or[_ ]missing[_ ])?api[_ ]?key|invalid_api_key|authentication[_ ]error|unauthorized|\b401\b|invalid_grant|token (?:expired|invalid|revoked)|not authenticated|missing credentials|no api key|insufficient permissions/i;
 
-export function classifyFallbackError(message: { stopReason?: string; errorMessage?: string } | undefined): "fallback" | "none" {
+export function classifyFallbackError(message: { stopReason?: string; errorMessage?: string; provider?: string; diagnostics?: unknown } | undefined): "fallback" | "none" {
   if (!message || message.stopReason !== "error" || !message.errorMessage) return "none";
+  const gateway = classifyGatewayFallback(message);
+  if (gateway === "terminal") return "none";
+  if (gateway === "alternative") return "fallback";
   if (/abort|cancel/i.test(message.errorMessage) || CONTEXT_OVERFLOW.test(message.errorMessage)) return "none";
   return QUOTA_ERROR.test(message.errorMessage) || RETRYABLE_ERROR.test(message.errorMessage) || AUTH_ERROR.test(message.errorMessage)
     ? "fallback"
     : "none";
+}
+
+function effectiveFallbackChain(
+  chainId: string,
+  configuredChain: FallbackChain,
+  registry: ModelRegistry | undefined,
+  policy: boolean,
+): FallbackChain {
+  if (gatewayAccessActive(registry as never, process.env, policy)) return gatewayFallbackChain(registry as never) as unknown as FallbackChain;
+  return resolveDeepFastChain(chainId, configuredChain, registry);
 }
 
 export function nextFallbackStep(chain: FallbackChain, step: number): number {
@@ -146,35 +163,74 @@ export default function modelFallbackExtension(pi: ExtensionAPI): void {
             registry = lastKnownGoodRegistry;
           }
           if (!registry) throw new Error(`Fallback chain '${id}' cannot route: model registry is unavailable`);
+          const runId = request.reason === "user" ? randomUUID() : request.state?.runId ?? lastUserId(request.messages);
+          const choose = (
+            chain: FallbackChain,
+            gateway: boolean,
+          ): { state: ChainState; chosen?: { step: Step; model: NonNullable<ReturnType<typeof registry.find>>; index: number }; unavailable: string[] } => {
+            const state = chain.length > 0 ? decideFallbackRoute(chain, request, runId) : { step: 0, runId };
+            const unavailable: string[] = [];
+            for (let index = state.step; index < chain.length; index++) {
+              const step = chain[index];
+              const model = registry.find(step.provider, step.model);
+              if (!model) {
+                unavailable.push(gateway
+                  ? `${step.provider}/${step.model}: absent from the authorized Gateway catalog`
+                  : `${step.provider}/${step.model}: model is not in the registry`);
+                continue;
+              }
+              if (!registry.hasConfiguredAuth(model)) {
+                unavailable.push(gateway
+                  ? `${step.provider}/${step.model}: Gateway authorization is not ready`
+                  : `${step.provider}/${step.model}: provider has no configured credentials`);
+                continue;
+              }
+              return { state, chosen: { step, model, index }, unavailable };
+            }
+            return { state, chosen: undefined, unavailable };
+          };
+          const publish = (
+            state: ChainState,
+            chosen: { step: Step; model: NonNullable<ReturnType<typeof registry.find>>; index: number },
+            chain: FallbackChain,
+            gateway: boolean,
+          ) => {
+            const { step, model, index } = chosen;
+            if (gateway) {
+              let sessionId: unknown;
+              try { sessionId = ctx.sessionManager?.getSessionId?.(); } catch { sessionId = undefined; }
+              recordGatewayAlternativePlan(sessionId, chain.slice(index + 1).map((entry) => entry.model));
+            }
+            const routedState = { ...state, step: index };
+            // Routing runs before every request, so listeners hold the model serving the current one.
+            // Only provider and model id travel: no message, session or account data.
+            const routed: RoutedModel = { provider: model.provider, modelId: model.id };
+            try { pi.events?.emit?.(ROUTED_MODEL_EVENT, routed); } catch { /* routing remains valid without the optional bridge event */ }
+            const desiredLevel = step.level === "inherit" ? request.thinkingLevel : step.level;
+            return { model, thinkingLevel: clampThinkingLevel(model, desiredLevel as any), state: routedState };
+          };
+          if (gatewayAccessActive(registry as never, process.env, gatewayPolicyForContext(ctx))) {
+            const blocked = (unavailable: string[]) => new Error(gatewayAccessBlockedMessage(
+              unavailable.length
+                ? `Fallback chain '${id}' has no eligible Gateway route: ${unavailable.join("; ")}.`
+                : `Fallback chain '${id}' has no eligible Gateway route in the authorized Gateway catalog.`,
+            ));
+            const gatewayChain = gatewayFallbackChain(registry as never) as unknown as FallbackChain;
+            const immediate = choose(gatewayChain, true);
+            if (immediate.chosen) return publish(immediate.state, immediate.chosen, gatewayChain, true);
+            if (typeof registry.refresh !== "function") throw blocked(immediate.unavailable);
+            return refreshGatewayCatalog(registry as never, request.signal).then(() => {
+              const refreshedChain = gatewayFallbackChain(registry as never) as unknown as FallbackChain;
+              const refreshed = choose(refreshedChain, true);
+              if (!refreshed.chosen) throw blocked(refreshed.unavailable);
+              return publish(refreshed.state, refreshed.chosen, refreshedChain, true);
+            });
+          }
           // Speed mode may serve a different chain for this id; the configured one is the default.
           const chain = resolveDeepFastChain(id, configuredChain, registry);
-          const runId = request.reason === "user" ? randomUUID() : request.state?.runId ?? lastUserId(request.messages);
-          const state = decideFallbackRoute(chain, request, runId);
-          let chosen: { step: Step; model: NonNullable<ReturnType<typeof registry.find>>; index: number } | undefined;
-          const unavailable: string[] = [];
-          for (let index = state.step; index < chain.length; index++) {
-            const step = chain[index];
-            const model = registry.find(step.provider, step.model);
-            if (!model) {
-              unavailable.push(`${step.provider}/${step.model}: model is not in the registry`);
-              continue;
-            }
-            if (!registry.hasConfiguredAuth(model)) {
-              unavailable.push(`${step.provider}/${step.model}: provider has no configured credentials`);
-              continue;
-            }
-            chosen = { step, model, index };
-            break;
-          }
-          if (!chosen) throw new Error(`Fallback chain '${id}' has no eligible step: ${unavailable.join("; ")}`);
-          const { step, model, index } = chosen;
-          const routedState = { ...state, step: index };
-          // Routing runs before every request, so listeners hold the model serving the current one.
-          // Only provider and model id travel: no message, session or account data.
-          const routed: RoutedModel = { provider: model.provider, modelId: model.id };
-          try { pi.events?.emit?.(ROUTED_MODEL_EVENT, routed); } catch { /* routing remains valid without the optional bridge event */ }
-          const desiredLevel = step.level === "inherit" ? request.thinkingLevel : step.level;
-          return { model, thinkingLevel: clampThinkingLevel(model, desiredLevel as any), state: routedState };
+          const outcome = choose(chain, false);
+          if (!outcome.chosen) throw new Error(`Fallback chain '${id}' has no eligible step: ${outcome.unavailable.join("; ")}`);
+          return publish(outcome.state, outcome.chosen, chain, false);
         },
       });
     }
@@ -191,7 +247,7 @@ export default function modelFallbackExtension(pi: ExtensionAPI): void {
     // route() does, with the same registry.
     let settleRegistry: ModelRegistry | undefined;
     try { settleRegistry = ctx.modelRegistry; } catch { settleRegistry = lastKnownGoodRegistry; }
-    const chain = resolveDeepFastChain(chainId, configuredChain, settleRegistry);
+    const chain = effectiveFallbackChain(chainId, configuredChain, settleRegistry, gatewayPolicyForContext(ctx));
 
     let branch: any[];
     try {

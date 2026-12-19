@@ -1,7 +1,8 @@
 import { GatewayError, type GatewayClient } from "./client.js";
 import type { GatewayCatalogModel, GatewayCatalogProfile, GatewayCatalogStore } from "./catalog.js";
 import { GATEWAY_PROVIDER_ID } from "./contract.js";
-import { createGatewayInferenceLedger, createGatewayInferenceStream, type GatewayInferenceHost } from "./inference.js";
+import { createGatewayInferenceLedger, type GatewayInferenceHost } from "./inference.js";
+import { createGatewayResilientStream } from "./alternatives.js";
 
 export interface GatewayProviderHost {
   readonly catalog: GatewayCatalogStore;
@@ -10,6 +11,8 @@ export interface GatewayProviderHost {
   clientFor(profile: GatewayCatalogProfile): GatewayClient;
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   onForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
+  authenticationError?(): string | undefined;
+  revalidateProfile?(profile: GatewayCatalogProfile): Promise<boolean>;
   readonly inference?: GatewayInferenceHost;
 }
 
@@ -52,6 +55,8 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
     isProfileActive: (candidate: GatewayCatalogProfile) => host.isProfileActive(candidate),
     onUnauthorized: (error: GatewayError, candidate: GatewayCatalogProfile) => host.onUnauthorized(error, candidate),
     onForbidden: (error: GatewayError, candidate: GatewayCatalogProfile) => host.onForbidden(error, candidate),
+    ...(host.authenticationError ? { authenticationError: () => host.authenticationError?.() } : {}),
+    ...(host.revalidateProfile ? { revalidateProfile: (profile: GatewayCatalogProfile) => host.revalidateProfile!(profile) } : {}),
     inference,
   };
   return {
@@ -66,7 +71,11 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
         },
         async resolve() {
           const profile = await host.activeProfile();
-          if (!profile) return undefined;
+          if (!profile) {
+            const failure = host.authenticationError?.();
+            if (failure) throw new GatewayError(failure, { code: "authentication" });
+            return undefined;
+          }
           return {
             auth: { apiKey: profile.credential, baseUrl: profile.origin },
             env: { PI_GATEWAY_PROFILE: profile.account, PI_GATEWAY_ORIGIN: profile.origin },
@@ -121,7 +130,7 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
         throw error;
       }
     },
-    stream: (model, context, options) => createGatewayInferenceStream(inferenceHosts, model, context, options, false),
-    streamSimple: (model, context, options) => createGatewayInferenceStream(inferenceHosts, model, context, options, true),
+    stream: (model, context, options) => createGatewayResilientStream(inferenceHosts, model, context, options, false),
+    streamSimple: (model, context, options) => createGatewayResilientStream(inferenceHosts, model, context, options, true),
   };
 }

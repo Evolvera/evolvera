@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { createGatewayExtension } from "../../gateway/index.js";
 import { GatewayVaultUnavailableError, NativeGatewayVault, type GatewayVault } from "../../gateway/vault.js";
 
@@ -23,6 +25,24 @@ function writeStore(store: Store): void {
   fs.chmodSync(file, 0o600);
 }
 
+function revokeAllDelegationGrants(): void {
+  const configured = process.env.PI_CODING_AGENT_DIR?.trim();
+  const agentDir = configured ? configured : join(homedir(), ".pi", "agent");
+  const dir = join(agentDir, "gateway", "delegations");
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const file = join(dir, name);
+    try {
+      const grant = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      if (grant.revokedAt !== null && grant.revokedAt !== undefined) continue;
+      fs.writeFileSync(file, `${JSON.stringify({ ...grant, revokedAt: Date.now() })}\n`, { mode: 0o600 });
+    } catch {
+      // The injected revocation is test-only evidence.
+    }
+  }
+}
+
 class TestFileVault implements GatewayVault {
   private fail(action: "read" | "write" | "remove"): void {
     const mode = process.env.PI_GATEWAY_TEST_VAULT_FAIL;
@@ -32,6 +52,15 @@ class TestFileVault implements GatewayVault {
 
   async read(service: string, account: string): Promise<string | undefined> {
     this.fail("read");
+    if (account.startsWith("credential:")) {
+      const delay = Number(process.env.PI_GATEWAY_TEST_VAULT_CREDENTIAL_DELAY_MS);
+      if (Number.isSafeInteger(delay) && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      const marker = process.env.PI_GATEWAY_TEST_VAULT_INJECT_MARKER;
+      if (marker && fs.existsSync(marker)) {
+        try { fs.rmSync(marker, { force: true }); } catch { /* consumed once */ }
+        revokeAllDelegationGrants();
+      }
+    }
     return readStore()[service]?.[account];
   }
 
@@ -51,6 +80,17 @@ class TestFileVault implements GatewayVault {
     }
     writeStore(store);
   }
+}
+
+function ledgerRecorder(file: string | undefined): ((record: unknown) => void) | undefined {
+  if (!file) return undefined;
+  return (record) => {
+    try {
+      fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+    } catch {
+      // Ledger recording is best-effort test evidence.
+    }
+  };
 }
 
 export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
@@ -80,5 +120,8 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
       return baseFetch(input, init);
     };
   }
-  createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}), ...recoveryOption })(pi);
+  const extension = createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}), ...recoveryOption });
+  const record = ledgerRecorder(process.env.PI_GATEWAY_TEST_LEDGER_FILE);
+  if (record) extension.inferenceLedger.onChange(record);
+  extension(pi);
 }

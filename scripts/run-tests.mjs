@@ -28,6 +28,7 @@ const tmpdirProprioPadrao = new Set([
   "codex-fast-mode.smoke.mjs", "communication-style.smoke.mjs", "gateway.smoke.mjs", "gateway.tui.smoke.mjs",
   "gateway.catalog.smoke.mjs", "gateway.catalog.tui.smoke.mjs",
   "gateway.inference.smoke.mjs", "gateway.inference.tui.smoke.mjs",
+  "gateway.subagents.smoke.mjs", "gateway.subagents.tui.smoke.mjs",
   "gateway.recovery.smoke.mjs", "gateway.recovery.tui.smoke.mjs",
   // Own mkdtemp agent dir; the mode is pure payload rewriting plus a raced cancel request.
   "persistent-reasoning.smoke.mjs",
@@ -118,7 +119,8 @@ const resultados = { aprovados: [], falhos: [], excluidos: [], naoClassificados:
 function executar(nome, comando, args, cwd, shell = false) {
   const suiteTimeoutMs = nome === "gateway.tui.smoke.mjs" ? 60_000
     : nome === "gateway.inference.tui.smoke.mjs" || nome === "gateway.recovery.tui.smoke.mjs" ? 120_000
-      : timeoutMs;
+      : nome === "gateway.subagents.tui.smoke.mjs" ? 180_000
+        : timeoutMs;
   const timeoutDoTeste = timeoutIndex === -1 ? suiteTimeoutMs : timeoutMs;
   const child = spawnSync(comando, args, {
     cwd, encoding: "utf8", timeout: timeoutDoTeste, maxBuffer: 1024 * 1024, shell,
