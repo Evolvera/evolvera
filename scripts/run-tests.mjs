@@ -34,6 +34,8 @@ const tmpdirProprioPadrao = new Set([
   "gateway.usage.tui.smoke.mjs",
   "gateway.subagents.smoke.mjs", "gateway.subagents.tui.smoke.mjs",
   "gateway.recovery.smoke.mjs", "gateway.recovery.tui.smoke.mjs",
+  "gateway.controls.smoke.mjs",
+  "gateway.controls.tui.smoke.mjs",
   // Own mkdtemp agent dir; the mode is pure payload rewriting plus a raced cancel request.
   "persistent-reasoning.smoke.mjs",
   "execution-mode.smoke.mjs", "native-compaction-routing.smoke.mjs",
@@ -122,7 +124,7 @@ const exclusoes = new Map([
 const resultados = { aprovados: [], falhos: [], excluidos: [], naoClassificados: [] };
 function executar(nome, comando, args, cwd, shell = false) {
   const suiteTimeoutMs = nome === "gateway.tui.smoke.mjs" ? 60_000
-    : nome === "gateway.inference.tui.smoke.mjs" || nome === "gateway.recovery.tui.smoke.mjs" ? 120_000
+    : nome === "gateway.inference.tui.smoke.mjs" || nome === "gateway.recovery.tui.smoke.mjs" || nome === "gateway.controls.tui.smoke.mjs" ? 120_000
       : nome === "gateway.subagents.tui.smoke.mjs" ? 180_000
         : nome === "gateway.usage.tui.smoke.mjs" ? 240_000
         : timeoutMs;

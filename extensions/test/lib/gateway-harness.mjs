@@ -27,6 +27,7 @@ export async function startSimulatorOrigin(simulator, certificate, options = {})
       url: request.url,
       authorization: request.headers.authorization ?? null,
       ifNoneMatch: request.headers["if-none-match"] ?? null,
+      body: Buffer.concat(chunks).toString("utf8"),
       status: 0,
     };
     requests.push(record);

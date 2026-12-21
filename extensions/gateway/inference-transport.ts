@@ -29,6 +29,9 @@ export interface GatewayStreamTrace {
   bytes: number;
   eof: boolean;
   reconnects: number;
+  responseItems: { item: unknown; index?: number }[];
+  terminalOutput?: unknown[];
+  deadlineExceeded: boolean;
 }
 
 export function createStreamTrace(): GatewayStreamTrace {
@@ -40,6 +43,8 @@ export function createStreamTrace(): GatewayStreamTrace {
     bytes: 0,
     eof: false,
     reconnects: 0,
+    responseItems: [],
+    deadlineExceeded: false,
   };
 }
 
@@ -99,6 +104,7 @@ export function sniffGatewayFrame(trace: GatewayStreamTrace, api: string, eventN
       trace.cursor = String(parsed.sequence_number);
     }
     if (type === "error") {
+      if (parsed.code === "reasoning_deadline_exceeded") trace.deadlineExceeded = true;
       trace.protocolError = {
         ...(typeof parsed.code === "string" ? { code: parsed.code } : {}),
         ...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
@@ -106,17 +112,33 @@ export function sniffGatewayFrame(trace: GatewayStreamTrace, api: string, eventN
     } else if (type === "response.created") {
       const response = isRecord(parsed.response) ? parsed.response : undefined;
       if (typeof response?.id === "string") trace.responseId = response.id;
+    } else if (type === "response.output_item.done") {
+      if (isRecord(parsed.item)) {
+        trace.responseItems.push({
+          item: parsed.item,
+          ...(typeof parsed.output_index === "number" && Number.isSafeInteger(parsed.output_index) && parsed.output_index >= 0
+            ? { index: parsed.output_index }
+            : {}),
+        });
+      }
     } else if (type === "response.completed" || type === "response.incomplete") {
       trace.terminalEventSeen = true;
       const response = isRecord(parsed.response) ? parsed.response : undefined;
       if (typeof response?.id === "string") trace.responseId = response.id;
+      if (response && Array.isArray(response.output)) trace.terminalOutput = response.output;
       if (response && isRecord(response.usage)) applyTraceUsage(trace, responsesUsageFrom(response.usage));
+      if (type === "response.incomplete") {
+        const details = isRecord(response?.incomplete_details) ? response.incomplete_details : undefined;
+        if (details?.reason === "reasoning_deadline_exceeded") trace.deadlineExceeded = true;
+      }
     } else if (type === "response.failed") {
       trace.terminalEventSeen = true;
       const response = isRecord(parsed.response) ? parsed.response : undefined;
       if (typeof response?.id === "string") trace.responseId = response.id;
+      if (response && Array.isArray(response.output)) trace.terminalOutput = response.output;
       const error = isRecord(response?.error) ? response.error : undefined;
       const details = isRecord(response?.incomplete_details) ? response.incomplete_details : undefined;
+      if (error?.code === "reasoning_deadline_exceeded" || details?.reason === "reasoning_deadline_exceeded") trace.deadlineExceeded = true;
       trace.protocolError = {
         ...(typeof error?.code === "string" ? { code: error.code } : typeof response?.status === "string" ? { code: response.status } : {}),
         ...(typeof error?.message === "string"
@@ -650,7 +672,16 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
   let decision: GatewayInferenceRecoveryDecision;
   let reason: string;
   let ambiguous = false;
-  switch (error.code) {
+  let phase: "pre-stream" | "incomplete" = "pre-stream";
+  let diagnosticCode = error.code;
+  if (error.nativeCode === "reasoning_deadline_exceeded") {
+    ambiguous = true;
+    decision = "inspect-by-idempotency-key";
+    reason = "The persistent reasoning deadline expired before the turn completed; automatic retry is disabled and no new window was opened.";
+    phase = "incomplete";
+    diagnosticCode = "reasoning_deadline_exceeded";
+    raw = `Gateway response incomplete: the persistent reasoning deadline expired [reasoning_deadline_exceeded${statusSuffix}].${cause}${requestSuffix(context)}`;
+  } else switch (error.code) {
     case "budget_exhausted":
       decision = "review-budget";
       reason = "The Gateway budget is exhausted; automatic retry is disabled and retrying cannot succeed until quota changes.";
@@ -712,8 +743,8 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
   return {
     message: finalizeGatewayErrorMessage(raw, { ambiguous }),
     diagnostic: {
-      phase: "pre-stream",
-      code: error.code,
+      phase,
+      code: diagnosticCode,
       ...(error.status !== undefined ? { status: error.status } : {}),
       requestId: context.requestId,
       ...(context.logicalId ? { logicalId: context.logicalId } : {}),
