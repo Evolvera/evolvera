@@ -188,3 +188,8 @@ export const SYNTHETIC_PROFILE: GatewayProfileFixture = Object.freeze({
     device: "synthetic-device",
   }),
 });
+
+export const GATEWAY_API_CONTRACT_VERSION = GATEWAY_API_PREFIX.replace(/^\//, "");
+export const GATEWAY_HOST_MIN_VERSION = "1.3.0";
+export const GATEWAY_HOST_MAX_MAJOR = 1;
+export const GATEWAY_VERIFIED_HOST_VERSIONS = Object.freeze(["1.3.0", "1.4.0", "1.5.0", "1.7.0"]);
