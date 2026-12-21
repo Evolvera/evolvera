@@ -14,8 +14,8 @@ const sdkRoot = process.env.SDK_140_ROOT
   : resolvePiSdkRoot(import.meta.url);
 // Recovery anchors below are pinned to these SDK releases; name the precondition instead of asserting bare.
 const sdkVersion = JSON.parse(fs.readFileSync(path.join(sdkRoot, 'package.json'), 'utf8')).version;
-assert.ok(['1.3.0', '1.4.0'].includes(sdkVersion),
-  `SDK at ${sdkRoot} is ${sdkVersion}; native-recovery anchors are pinned to 1.3.0 and 1.4.0 only`);
+assert.ok(['1.3.0', '1.4.0', '1.5.0', '1.7.0'].includes(sdkVersion),
+  `SDK at ${sdkRoot} is ${sdkVersion}; native-recovery anchors are pinned to 1.3.0, 1.4.0, 1.5.0 and 1.7.0 only`);
 const { AuthStorage } = await import(pathToFileURL(path.join(sdkRoot, 'dist/core/auth-storage.js')));
 let content = JSON.stringify({ synthetic: { type: 'api_key', key: 'fixture-only' } });
 let rejectRead = false;

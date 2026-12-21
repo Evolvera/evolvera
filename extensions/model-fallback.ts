@@ -18,6 +18,7 @@ const PRIMARY_MODEL_METADATA: Record<string, { name: string; contextWindow: numb
   "gpt-6.1-terra": { name: "GPT-6.1 Terra", contextWindow: 271_000, maxTokens: 128_000, input: ["text", "image"] },
   "gpt-6.2-sol": { name: "GPT-6.2 Sol", contextWindow: 271_000, maxTokens: 128_000, input: ["text", "image"] },
   "deepseek-v4.1-flash-1214": { name: "DeepSeek V4.1 Flash 1214", contextWindow: 320_000, maxTokens: 131_072, input: ["text", "image"] },
+  "deepseek/deepseek-v4.1-flash-ultrafast": { name: "DeepSeek V4.1 Flash UltraFast", contextWindow: 1_000_000, maxTokens: 65_536, input: ["text", "image"] },
 };
 
 // Extensions that gate behaviour on the provider/model (codex-fast-mode gates its service tier)
@@ -35,12 +36,14 @@ export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
     { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
   ],
   builder: [
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
     { provider: "anthropic", model: "claude-haiku-5-5", level: "inherit" },
   ],
   heavy: [
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "xhigh" },
     { provider: "openai-codex", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "xhigh" },
@@ -61,8 +64,10 @@ export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },
     { provider: "openai", model: "gpt-6-luna", level: "inherit" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
   ],
   conductor: [
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast", level: "high" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
     { provider: "openai-codex", model: "gpt-6.2-sol", level: "inherit" },
     { provider: "openai", model: "gpt-6.2-sol", level: "inherit" },

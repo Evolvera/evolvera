@@ -311,8 +311,18 @@ export function parseNewAccountInput(input) {
   return { id, label: label || id };
 }
 
+function headlessAccount(users, registryPath) {
+  let id;
+  try { id = fs.readFileSync(path.join(path.dirname(registryPath), "headless-account"), "utf8").trim(); } catch { return undefined; }
+  return users.some((user) => user.id === id) ? id : undefined;
+}
+
 async function askAccount(users, registryPath) {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw fail("ACCOUNT_SELECTION_REQUIRED");
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    const id = headlessAccount(users, registryPath);
+    if (id) return id;
+    throw fail("ACCOUNT_SELECTION_REQUIRED");
+  }
   const selected = await selectAccountMenu({ users, input: process.stdin, output: process.stdout });
   if (selected !== CREATE_ACCOUNT) return selected;
   const lines = readline.createInterface({ input: process.stdin, output: process.stdout });
