@@ -5,7 +5,9 @@ param(
     [switch]$PrepareUsuarioEntry,
     [string]$UsuarioBinDir,
     [string]$UsuarioSdkRoot,
-    [string]$UsuarioNodePath
+    [string]$UsuarioNodePath,
+    [string]$GatewayProfile,
+    [switch]$ClearGatewayProfile
 )
 
 if ($PrepareUsuarioEntry) {
@@ -80,6 +82,16 @@ if (
 }
 
 $sameRoot = $false
+
+if ($GatewayProfile -and $ClearGatewayProfile) {
+    throw "Use -GatewayProfile <origem> ou -ClearGatewayProfile, nao ambos."
+}
+if ($GatewayProfile) {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) { throw "Node.js nao encontrado. Instale Node 22.19.0 ou superior." }
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --set $GatewayProfile --validate-only --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Destino do perfil corporativo do Gateway recusado." }
+}
 
 # -- PI ---------------------------------------------------
 Step "Verificando PI"
@@ -226,6 +238,9 @@ if (-not $sameRoot) {
         Remove-Item (Join-Path $dest "maestro") -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item (Join-Path $dest "maestro.ts") -Force -ErrorAction SilentlyContinue
     }
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") install --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar o conector Gateway." }
+    Info "conector Gateway (extensions\gateway)"
     # Plastic Memory is intentionally not installed while its compaction path is disabled.
     # Its project-memory bridge imports that tree, so neither may remain installed alone.
     Remove-Item (Join-Path $PI_DIR "extensions\project-memory.ts") -Force -ErrorAction SilentlyContinue
@@ -338,6 +353,16 @@ if (-not $sameRoot) {
     Info "settings.json"
 } else {
     Info "origem e destino iguais - settings.json preservado"
+}
+
+if ($GatewayProfile) {
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --set $GatewayProfile --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao gravar o perfil corporativo do Gateway." }
+    Info "perfil corporativo do Gateway configurado"
+} elseif ($ClearGatewayProfile) {
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --clear --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao remover o perfil corporativo do Gateway." }
+    Info "perfil corporativo do Gateway removido"
 }
 
 # -- Done -------------------------------------------------
