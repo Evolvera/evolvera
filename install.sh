@@ -58,9 +58,14 @@ if [ -n "$GATEWAY_PROFILE" ] && [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
     echo "Use --gateway-profile <origem> ou --clear-gateway-profile, não ambos." >&2
     exit 2
 fi
-if [ -n "$GATEWAY_PROFILE" ]; then
+if [ -n "$GATEWAY_PROFILE" ] || [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
     command -v node &>/dev/null || { echo "Node.js não encontrado. Instale Node $MIN_NODE_VERSION ou superior." >&2; exit 1; }
+fi
+if [ -n "$GATEWAY_PROFILE" ]; then
     node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --validate-only --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" || exit 1
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --preflight-only --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" || exit 1
+elif [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --clear --preflight-only --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" || exit 1
 fi
 
 info() { echo -e "${GREEN}[✓]${NC} $1"; }
@@ -278,7 +283,9 @@ else
 fi
 
 if [ -n "$GATEWAY_PROFILE" ]; then
-    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR"
+    PI_NPM_ROOT="$(npm root -g 2>/dev/null || true)"
+    PI_PACKAGE_DIR="$PI_NPM_ROOT/@earendil-works/pi-coding-agent"
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" --pi-package "$PI_PACKAGE_DIR"
     info "perfil corporativo do Gateway configurado"
 elif [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
     node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --clear --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR"
