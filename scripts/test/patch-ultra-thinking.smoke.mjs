@@ -18,7 +18,23 @@ const sourceMeta = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'package.jso
 assert.equal(sourceMeta.name, main.PACKAGE_NAME);
 assert.ok(main.SUPPORTED_PACKAGE_VERSIONS.includes('1.4.0'), 'legacy 1.4.0 pin was dropped');
 assert.ok(main.SUPPORTED_PACKAGE_VERSIONS.includes('1.5.0'), '1.5.0 pin is missing');
+assert.ok(main.SUPPORTED_PACKAGE_VERSIONS.includes('1.7.0'), '1.7.0 pin is missing');
 assert.ok(main.SUPPORTED_PACKAGE_VERSIONS.includes(sourceMeta.version));
+const schemaBuilderVersions = ['1.5.0', '1.7.0'];
+const usesSchemaBuilder = schemaBuilderVersions.includes(sourceMeta.version);
+
+for (const version of main.SUPPORTED_PACKAGE_VERSIONS) {
+  const operations = main.operationsForVersion(version);
+  assert.ok(operations.length > 0, `${version}: no operations`);
+  const builderOperation = operations.some(({ before }) => before.includes('import("@earendil-works/pi-schema")'));
+  const typeboxOperation = operations.some(({ before }) => before.includes('Type.TEnum<'));
+  assert.equal(builderOperation, schemaBuilderVersions.includes(version), `${version}: pi-schema declaration anchors`);
+  assert.equal(typeboxOperation, !schemaBuilderVersions.includes(version), `${version}: typebox declaration anchors`);
+  const bundleTargets = [...new Set(operations.map(({ rel }) => rel).filter((rel) => rel.startsWith('dist/bundle/')))].sort();
+  const chunks = main.BUNDLE_CHUNKS[version];
+  assert.deepEqual(bundleTargets, chunks ? [...new Set(Object.values(chunks))].sort() : [], `${version}: bundle chunk targets`);
+}
+assert.deepEqual(Object.keys(main.BUNDLE_CHUNKS), ['1.5.0', '1.7.0']);
 
 function normalizeOwnedCopy(packageRoot) {
   const grouped = new Map();
@@ -77,17 +93,18 @@ try {
   console.log = (...values) => { help += values.join(' '); };
   try { cli.printHelp(); } finally { console.log = originalLog; }
   assert.match(help, /max, ultra/);
-  if (sourceMeta.version === '1.5.0') {
-    // 1.5.0 ships a pre-bundled CLI next to the unbundled dist/ artifacts.
-    const bundlePath = path.join(piRoot, 'dist/bundle/chunks/chunk-44DLKSKE.js');
-    const bundle = fs.readFileSync(bundlePath, 'utf8');
-    assert.match(bundle, /VALID_THINKING_LEVELS=\["off","minimal","low","medium","high","xhigh","max","ultra"\]/);
-    assert.match(bundle, /ThinkingLevelMapSchema=openObject2\(\{[^}]*ultra:opt\(ThinkingLevelMapValueSchema\)\}/);
-    assert.equal(bundle.split('ultra:"Ultra reasoning"').length - 1, 2, 'bundle selector labels do not both include ultra');
-    assert.match(bundle, /Set thinking level: off, minimal, low, medium, high, xhigh, max, ultra/);
-    assert.match(bundle, /THINKING_LEVEL_OPTIONS=\["off","minimal","low","medium","high","xhigh","max","ultra"\]/);
-    assert.match(bundle, /,THINKING_LEVELS=\["off","minimal","low","medium","high","xhigh","max","ultra"\]/);
-    assert.match(bundle, /for\(let level of\["off","minimal","low","medium","high","xhigh","max","ultra"\]\)/);
+  const bundleChunks = main.BUNDLE_CHUNKS[sourceMeta.version];
+  if (bundleChunks) {
+    // 1.5.0 and 1.7.0 ship a pre-bundled CLI next to the unbundled dist/ artifacts.
+    const cliBundle = fs.readFileSync(path.join(piRoot, bundleChunks.cli), 'utf8');
+    const schemaBundle = fs.readFileSync(path.join(piRoot, bundleChunks.schema), 'utf8');
+    assert.match(cliBundle, /VALID_THINKING_LEVELS=\["off","minimal","low","medium","high","xhigh","max","ultra"\]/);
+    assert.match(schemaBundle, /ThinkingLevelMapSchema=openObject2\(\{[^}]*ultra:opt\(ThinkingLevelMapValueSchema\)\}/);
+    assert.equal(cliBundle.split('ultra:"Ultra reasoning"').length - 1, 2, 'bundle selector labels do not both include ultra');
+    assert.match(cliBundle, /Set thinking level: off, minimal, low, medium, high, xhigh, max, ultra/);
+    assert.match(cliBundle, /THINKING_LEVEL_OPTIONS=\["off","minimal","low","medium","high","xhigh","max","ultra"\]/);
+    assert.match(schemaBundle, /,THINKING_LEVELS=\["off","minimal","low","medium","high","xhigh","max","ultra"\]/);
+    assert.match(schemaBundle, /for\(let level of\["off","minimal","low","medium","high","xhigh","max","ultra"\]\)/);
   }
   const parse = cli.parseArgs(['--thinking', 'ultra']);
   assert.equal(parse.thinking, 'ultra');
@@ -98,7 +115,7 @@ try {
   const aiTypes = fs.readFileSync(path.join(piRoot, 'node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts'), 'utf8');
   assert.match(coreTypes, /"max" \| "ultra"/);
   assert.match(aiTypes, /"max", "ultra"/);
-  if (sourceMeta.version === '1.5.0') {
+  if (usesSchemaBuilder) {
     assert.match(aiTypes, /ModelThinkingLevelSchema: import\("@earendil-works\/pi-schema"\)\.Schema<[^;]*"ultra"/);
   } else {
     // 1.3.0/1.4.0 build the same declarations with typebox.
@@ -112,7 +129,7 @@ try {
 
   const read = (rel) => fs.readFileSync(path.join(piRoot, rel), 'utf8');
   assert.match(read('node_modules/@earendil-works/pi-ai/dist/providers/model-schema.js'), /"max", "ultra"/);
-  if (sourceMeta.version === '1.5.0') {
+  if (usesSchemaBuilder) {
     assert.match(read('node_modules/@earendil-works/pi-ai/dist/providers/model-schema.js'), /ultra: opt\(ThinkingLevelMapValueSchema\)/, 'runtime thinking-level map schema omits ultra');
   } else {
     // The legacy schema derives its map from the level list, so the level entry is the whole patch.

@@ -48,7 +48,12 @@ assert.equal(DEEP_FAST_CHAINS.heavy.thinking, "inherit");
 // The configured setup is untouched by the policy itself.
 assert.deepEqual(
   FALLBACK_CHAINS.luna.map(({ provider, model }) => ({ provider, model })),
-  [{ provider: "openai-codex", model: "gpt-6-luna" }, { provider: "openai", model: "gpt-6-luna" }, { provider: "refuseless", model: "deepseek-v4.1-flash-1214" }],
+  [
+    { provider: "openai-codex", model: "gpt-6-luna" },
+    { provider: "openai", model: "gpt-6-luna" },
+    { provider: "refuseless", model: "deepseek-v4.1-flash-1214" },
+    { provider: "opengateway", model: "deepseek/deepseek-v4.1-flash-ultrafast" },
+  ],
   "the configured luna chain still starts on its primary",
 );
 

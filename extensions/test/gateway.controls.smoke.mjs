@@ -83,8 +83,8 @@ function createHarness(options = {}) {
   const projection = projectGatewayCatalog(routes, { origin: ORIGIN });
   store.commit({ profile, revision: "rev-controls-1", fetchedAt: Date.now(), providers, routes, models: projection.models, excluded: projection.excluded });
   const ledger = createGatewayInferenceLedger();
-  const controlStore = new GatewayControlStore();
-  const controlSession = "synthetic-controls-session";
+  const controlStore = options.controlStore ?? new GatewayControlStore();
+  const controlSession = options.sessionId ?? "synthetic-controls-session";
   const state = { active: true, profile, controller: new AbortController() };
   const host = {
     catalog: store,
@@ -99,6 +99,10 @@ function createHarness(options = {}) {
       ledger,
       fetchImpl: options.fetchImpl ?? simulator.fetch,
       signal: () => state.controller.signal,
+      session: () => ({
+        sessionId: controlSession,
+        ...(options.parentSessionId ? { parentSessionId: options.parentSessionId, delegated: true } : {}),
+      }),
       controls: { resolve: (identity) => controlStore.resolve(controlSession, identity) },
     },
   };
@@ -123,7 +127,7 @@ function createHarness(options = {}) {
   const run = async (routeId, context, requestOptions = {}) => {
     const events = [];
     const stream = provider.streamSimple(model(routeId), context, {
-      apiKey: state.profile?.credential ?? TOKEN_A, sessionId: "synthetic-controls-session", ...requestOptions,
+      apiKey: state.profile?.credential ?? TOKEN_A, sessionId: controlSession, ...requestOptions,
     });
     for await (const event of stream) events.push(event);
     const last = events.at(-1);
@@ -202,6 +206,26 @@ console.log("gateway controls smoke: control state store and route evaluation");
     thinking: { thinkingLevel: "medium" },
   }), undefined);
   console.log("  control store and route evaluation ok");
+}
+
+console.log("gateway controls smoke: delegated child controls stay bound to the child session and route");
+{
+  const controls = new GatewayControlStore();
+  const parent = createHarness({ controlStore: controls, sessionId: "synthetic-controls-parent" });
+  const child = createHarness({ controlStore: controls, sessionId: "synthetic-controls-child", parentSessionId: "synthetic-controls-parent" });
+  parent.simulator.setInference(() => sse([responsesSse({ text: "parent" })]));
+  child.simulator.setInference(() => sse([responsesSse({ text: "child" })]));
+  controls.setPersistent("synthetic-controls-child", child.identityFor("route-controls"), true);
+  const parentRun = await parent.run("route-controls", systemContext([user("delegated parent" )]));
+  const childRun = await child.run("route-controls", systemContext([user("delegated child") ]));
+  assert.equal(parentRun.last.type, "done", parentRun.last.error?.errorMessage);
+  assert.equal(parentRun.requests.at(-1).body.reasoning?.experimental?.persistent, undefined, "the child control leaked into the parent session");
+  assert.equal(childRun.last.type, "done");
+  assert.deepEqual(childRun.requests.at(-1).body.reasoning?.experimental?.persistent, { deadline: "24h", clock: { type: "hosted" } });
+  assert.equal(childRun.ledger.sessionId, "synthetic-controls-child");
+  assert.equal(childRun.ledger.parentSessionId, "synthetic-controls-parent");
+  assert.equal(childRun.ledger.delegated, true);
+  console.log("  delegated child controls stay bound to its session and route ok");
 }
 
 console.log("gateway controls smoke: bodies for mode off, on and denied");
