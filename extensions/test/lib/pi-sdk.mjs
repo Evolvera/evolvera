@@ -78,6 +78,7 @@ export async function createSdkJiti(importMetaUrl) {
   return createJiti(importMetaUrl, {
     fsCache: false,
     alias: {
+      "@earendil-works/pi-coding-agent": path.join(packageRoot, "dist", "index.js"),
       "@earendil-works/pi-ai": path.join(dist, "compat.js"),
       "@earendil-works/pi-ai/compat": path.join(dist, "compat.js"),
       "@earendil-works/pi-ai/models": path.join(dist, "models.js"),
