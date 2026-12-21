@@ -1,7 +1,7 @@
 ---
 name: builder
-description: "Implement bounded changes across code, interfaces, design, prompts, documentation and tests. Model: openai/gpt-6-luna high."
-display_name: 🔨 Builder · GPT-6 Luna · high
+description: "Implement bounded changes across code, interfaces, design, prompts, documentation and tests. Model: opengateway/deepseek/deepseek-v4.1-flash-ultrafast high."
+display_name: 🔨 Builder · DeepSeek V4.1 Flash UltraFast · high
 tools: read, grep, find, ls, bash, write, edit
 model: fallback/builder
 thinking: high

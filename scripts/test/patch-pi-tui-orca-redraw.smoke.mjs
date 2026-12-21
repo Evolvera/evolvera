@@ -51,8 +51,16 @@ try {
   assert.ok(patchedText.startsWith('const unrelated = `\\r\\x1b[K`;\n'));
   assert.throws(() => patcher.patchSource(pristine.replace('buffer += `\\x1b[${row + 1};1H\\x1b[2K`;\n', '')), /anchor count mismatch/);
 
-  // Pristine -> patched, mode preserved; second run is a no-op on both supported PI releases.
-  for (const version of ['1.2.0', '1.3.0', '1.4.0']) {
+  assert.deepEqual(patcher.SUPPORTED_PACKAGE_VERSIONS, ['1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.7.0']);
+  for (const version of patcher.SUPPORTED_PACKAGE_VERSIONS) {
+    const { unpatched, patched } = patcher.VERSIONED_PINS[version];
+    assert.match(unpatched, /^[a-f0-9]{64}$/, `${version}: unpatched pin`);
+    assert.match(patched, /^[a-f0-9]{64}$/, `${version}: patched pin`);
+    assert.notEqual(unpatched, patched, `${version}: pins must differ`);
+  }
+
+  // Pristine -> patched, mode preserved; second run is a no-op on every supported PI release.
+  for (const version of ['1.2.0', '1.3.0', '1.4.0', '1.5.0', '1.7.0']) {
     const ok = fixture(`ok-${version}`, { piVersion: version, tuiVersion: version });
     const originalMode = fs.statSync(ok.target).mode & 0o777;
     assert.deepEqual(await patcher.applyPatch({ packageRoot: ok.packageRoot, pins }), { status: 'patched', target: ok.target });
@@ -68,15 +76,15 @@ try {
   assert.equal(fs.readFileSync(drift.target, 'utf8'), `${pristine}// drift\n`);
 
   // Unsupported or mismatched SDK/TUI versions are skipped untouched.
-  for (const [name, options] of [['old-pi', { piVersion: '0.83.0' }], ['other-tui', { tuiVersion: '1.1.0' }], ['mismatched-pair', { piVersion: '1.2.0', tuiVersion: '1.3.0' }]]) {
+  for (const [name, options] of [['old-pi', { piVersion: '0.83.0' }], ['other-tui', { tuiVersion: '1.1.0' }], ['mismatched-pair', { piVersion: '1.2.0', tuiVersion: '1.3.0' }], ['gap-pair', { piVersion: '1.6.0', tuiVersion: '1.6.0' }], ['future-pair', { piVersion: '1.7.1', tuiVersion: '1.7.1' }], ['mismatched-modern-pair', { piVersion: '1.7.0', tuiVersion: '1.5.0' }]]) {
     const other = fixture(name, options);
     const result = await patcher.applyPatch({ packageRoot: other.packageRoot, pins });
     assert.equal(result.status, 'skipped');
     assert.equal(fs.readFileSync(other.target, 'utf8'), pristine);
   }
 
-  // Check the real published 1.2.0 and 1.3.0 files in temporary copies; never patch either SDK root.
-  for (const [version, sdkRoot] of [['1.2.0', process.env.SDK_120_ROOT], ['1.3.0', process.env.SDK_130_ROOT], ['1.4.0', process.env.SDK_140_ROOT]]) {
+  // Check the real published files in temporary copies; never patch any SDK root.
+  for (const [version, sdkRoot] of [['1.2.0', process.env.SDK_120_ROOT], ['1.3.0', process.env.SDK_130_ROOT], ['1.4.0', process.env.SDK_140_ROOT], ['1.5.0', process.env.SDK_150_ROOT], ['1.7.0', process.env.SDK_170_ROOT]]) {
     if (!sdkRoot) continue;
     const sdkMetadata = JSON.parse(fs.readFileSync(path.join(sdkRoot, 'package.json'), 'utf8'));
     const tuiRoot = path.join(sdkRoot, 'node_modules', ...patcher.TUI_PACKAGE_NAME.split('/'));

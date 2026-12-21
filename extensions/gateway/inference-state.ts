@@ -82,6 +82,9 @@ export interface GatewayInferenceRecord {
   readonly idempotencyKey: string;
   readonly route: GatewayInferenceRouteRef;
   readonly account?: string;
+  readonly sessionId?: string;
+  readonly parentSessionId?: string;
+  readonly delegated?: boolean;
   readonly cursor?: string;
   readonly responseId?: string;
   readonly eventCount: number;
@@ -101,6 +104,9 @@ export interface GatewayInferenceRegisterInput {
   readonly idempotencyKey?: string;
   readonly route: GatewayInferenceRouteRef;
   readonly account?: string;
+  readonly sessionId?: string;
+  readonly parentSessionId?: string;
+  readonly delegated?: boolean;
   readonly mode: "stream" | "json" | "local";
 }
 
@@ -149,6 +155,9 @@ export class GatewayInferenceLedger {
       idempotencyKey: input.idempotencyKey ?? "",
       route: { ...input.route },
       ...(input.account ? { account: input.account } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+      ...(input.delegated ? { delegated: true } : {}),
       eventCount: 0,
       mode: input.mode,
       status: "registered",

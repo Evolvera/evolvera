@@ -6,36 +6,40 @@ import { fileURLToPath } from 'node:url';
 
 const PACKAGE_NAME = '@earendil-works/pi-coding-agent';
 const PACKAGE_VERSION = '1.3.0';
-const SUPPORTED_PACKAGE_VERSIONS = Object.freeze(['1.3.0', '1.4.0', '1.5.0']);
-const PI_AI_150_SCHEMA_VERSIONS = Object.freeze(['1.5.0']);
+const SUPPORTED_PACKAGE_VERSIONS = Object.freeze(['1.3.0', '1.4.0', '1.5.0', '1.7.0']);
+const PI_SCHEMA_BUILDER_VERSIONS = Object.freeze(['1.5.0', '1.7.0']);
 // pi-ai switched its schema builder between 1.4.0 and 1.5.0 (typebox Type.* to pi-schema
 // oneOf/opt), so the same logical level addition has a different text per version.
 const LEGACY_SCHEMA_VERSIONS = Object.freeze(['1.3.0', '1.4.0']);
 const PULSE_MS = 350;
 
-const BUNDLE_150_PATCHES = [
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+const BUNDLE_ANCHORS = [
+  ['cli',
     'VALID_THINKING_LEVELS=["off","minimal","low","medium","high","xhigh","max"]',
     'VALID_THINKING_LEVELS=["off","minimal","low","medium","high","xhigh","max","ultra"]'],
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+  ['schema',
     'ThinkingLevelMapSchema=openObject2({off:opt(ThinkingLevelMapValueSchema),minimal:opt(ThinkingLevelMapValueSchema),low:opt(ThinkingLevelMapValueSchema),medium:opt(ThinkingLevelMapValueSchema),high:opt(ThinkingLevelMapValueSchema),xhigh:opt(ThinkingLevelMapValueSchema),max:opt(ThinkingLevelMapValueSchema)},{',
     'ThinkingLevelMapSchema=openObject2({off:opt(ThinkingLevelMapValueSchema),minimal:opt(ThinkingLevelMapValueSchema),low:opt(ThinkingLevelMapValueSchema),medium:opt(ThinkingLevelMapValueSchema),high:opt(ThinkingLevelMapValueSchema),xhigh:opt(ThinkingLevelMapValueSchema),max:opt(ThinkingLevelMapValueSchema),ultra:opt(ThinkingLevelMapValueSchema)},{'],
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+  ['cli',
     '={off:"No reasoning",minimal:"Very brief reasoning (~1k tokens)",low:"Light reasoning (~2k tokens)",medium:"Moderate reasoning (~8k tokens)",high:"Deep reasoning (~16k tokens)",xhigh:"Extra-high reasoning (~32k tokens)",max:"Maximum reasoning"}',
     '={off:"No reasoning",minimal:"Very brief reasoning (~1k tokens)",low:"Light reasoning (~2k tokens)",medium:"Moderate reasoning (~8k tokens)",high:"Deep reasoning (~16k tokens)",xhigh:"Extra-high reasoning (~32k tokens)",max:"Maximum reasoning",ultra:"Ultra reasoning"}', 2],
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+  ['cli',
     'Set thinking level: off, minimal, low, medium, high, xhigh, max',
     'Set thinking level: off, minimal, low, medium, high, xhigh, max, ultra'],
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+  ['cli',
     'THINKING_LEVEL_OPTIONS=["off","minimal","low","medium","high","xhigh","max"]',
     'THINKING_LEVEL_OPTIONS=["off","minimal","low","medium","high","xhigh","max","ultra"]'],
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+  ['schema',
     ',THINKING_LEVELS=["off","minimal","low","medium","high","xhigh","max"]',
     ',THINKING_LEVELS=["off","minimal","low","medium","high","xhigh","max","ultra"]'],
-  ['dist/bundle/chunks/chunk-44DLKSKE.js',
+  ['schema',
     'for(let level of["off","minimal","low","medium","high","xhigh","max"])',
     'for(let level of["off","minimal","low","medium","high","xhigh","max","ultra"])'],
 ];
+const BUNDLE_CHUNKS = Object.freeze({
+  '1.5.0': Object.freeze({ cli: 'dist/bundle/chunks/chunk-44DLKSKE.js', schema: 'dist/bundle/chunks/chunk-44DLKSKE.js' }),
+  '1.7.0': Object.freeze({ cli: 'dist/bundle/chunks/chunk-Q6QBNASS.js', schema: 'dist/bundle/chunks/chunk-4RDFYA35.js' }),
+});
 
 const PATCHES = [
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.js',
@@ -49,26 +53,26 @@ const PATCHES = [
     'MODEL_THINKING_LEVELS: readonly ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]'],
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts',
     'export declare const ThinkingLevelSchema: import("@earendil-works/pi-schema").Schema<"high" | "low" | "max" | "medium" | "minimal" | "xhigh">;',
-    'export declare const ThinkingLevelSchema: import("@earendil-works/pi-schema").Schema<"high" | "low" | "max" | "medium" | "minimal" | "ultra" | "xhigh">;', 1, PI_AI_150_SCHEMA_VERSIONS],
+    'export declare const ThinkingLevelSchema: import("@earendil-works/pi-schema").Schema<"high" | "low" | "max" | "medium" | "minimal" | "ultra" | "xhigh">;', 1, PI_SCHEMA_BUILDER_VERSIONS],
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts',
     'export declare const ThinkingLevelSchema: Type.TEnum<["minimal", "low", "medium", "high", "xhigh", "max"]>;',
     'export declare const ThinkingLevelSchema: Type.TEnum<["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]>;', 1, LEGACY_SCHEMA_VERSIONS],
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts',
     'export declare const ModelThinkingLevelSchema: import("@earendil-works/pi-schema").Schema<"high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh">;',
-    'export declare const ModelThinkingLevelSchema: import("@earendil-works/pi-schema").Schema<"high" | "low" | "max" | "medium" | "minimal" | "off" | "ultra" | "xhigh">;', 1, PI_AI_150_SCHEMA_VERSIONS],
+    'export declare const ModelThinkingLevelSchema: import("@earendil-works/pi-schema").Schema<"high" | "low" | "max" | "medium" | "minimal" | "off" | "ultra" | "xhigh">;', 1, PI_SCHEMA_BUILDER_VERSIONS],
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts',
     'export declare const ModelThinkingLevelSchema: Type.TEnum<["off", "minimal", "low", "medium", "high", "xhigh", "max"]>;',
     'export declare const ModelThinkingLevelSchema: Type.TEnum<["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]>;', 1, LEGACY_SCHEMA_VERSIONS],
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts',
     '    xhigh?: string | null | undefined;\n    max?: string | null | undefined;\n}>;',
-    '    xhigh?: string | null | undefined;\n    max?: string | null | undefined;\n    ultra?: string | null | undefined;\n}>;', 1, PI_AI_150_SCHEMA_VERSIONS],
+    '    xhigh?: string | null | undefined;\n    max?: string | null | undefined;\n    ultra?: string | null | undefined;\n}>;', 1, PI_SCHEMA_BUILDER_VERSIONS],
   // 1.3.0/1.4.0 order the map members alphabetically and close the block with xhigh.
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.d.ts',
     '    xhigh: Type.TOptional<Type.TUnion<[Type.TString, Type.TNull]>>;\n}>;',
     '    xhigh: Type.TOptional<Type.TUnion<[Type.TString, Type.TNull]>>;\n    ultra: Type.TOptional<Type.TUnion<[Type.TString, Type.TNull]>>;\n}>;', 1, LEGACY_SCHEMA_VERSIONS],
   ['node_modules/@earendil-works/pi-ai/dist/providers/model-schema.js',
     '    max: opt(ThinkingLevelMapValueSchema),\n}, {',
-    '    max: opt(ThinkingLevelMapValueSchema),\n    ultra: opt(ThinkingLevelMapValueSchema),\n}, {', 1, PI_AI_150_SCHEMA_VERSIONS],
+    '    max: opt(ThinkingLevelMapValueSchema),\n    ultra: opt(ThinkingLevelMapValueSchema),\n}, {', 1, PI_SCHEMA_BUILDER_VERSIONS],
   ['node_modules/@earendil-works/pi-agent-core/dist/types.d.ts',
     'export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";',
     'export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";'],
@@ -114,12 +118,16 @@ const PATCHES = [
 ];
 
 function count(source, value) { return source.split(value).length - 1; }
+function bundlePatchesForVersion(version) {
+  const chunks = BUNDLE_CHUNKS[version];
+  return chunks ? BUNDLE_ANCHORS.map(([role, ...operation]) => [chunks[role], ...operation]) : [];
+}
 /** Every anchor that applies to one package version, in declaration order. */
 function operationsForVersion(version) {
-  const all = [...PATCHES, ...(version === '1.5.0' ? BUNDLE_150_PATCHES : [])];
+  const all = [...PATCHES, ...bundlePatchesForVersion(version)];
   const operations = [];
   for (const [rel, before, after, expected = 1, versions = SUPPORTED_PACKAGE_VERSIONS] of all) {
-    if (!versions.includes(version) || (rel.startsWith('dist/bundle/') && version !== '1.5.0')) continue;
+    if (!versions.includes(version)) continue;
     operations.push({ rel, before, after, expectedCount: expected });
   }
   return operations;
@@ -185,4 +193,4 @@ async function main() {
   catch (error) { console.error(`Pi ultra-thinking patch refused: ${error instanceof Error ? error.message : 'unknown error'}`); process.exitCode = 1; }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
-export { PACKAGE_NAME, PACKAGE_VERSION, SUPPORTED_PACKAGE_VERSIONS, PATCHES, BUNDLE_150_PATCHES, PULSE_MS, operationsForVersion, patch, resolveRoot };
+export { PACKAGE_NAME, PACKAGE_VERSION, SUPPORTED_PACKAGE_VERSIONS, PATCHES, BUNDLE_CHUNKS, PULSE_MS, operationsForVersion, patch, resolveRoot };

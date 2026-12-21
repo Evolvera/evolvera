@@ -17,6 +17,7 @@ export interface GatewayUsageHost {
   isProfileActive(profile: GatewayCatalogProfile): boolean;
   clientFor(profile: GatewayCatalogProfile): GatewayClient;
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
+  authenticationError?(): string | undefined;
   setFooter(text: string | undefined): void;
   notify(message: string, type?: "info" | "warning" | "error"): void;
   signal(): AbortSignal | undefined;
@@ -77,11 +78,13 @@ export class GatewayUsageController {
     const generation = this.generation;
     const profileGeneration = this.host.profileGeneration();
     const profile = await this.host.activeProfile();
+    const authenticationError = profile ? undefined : this.host.authenticationError?.();
+    if (authenticationError) throw new GatewayError(authenticationError, { code: "authentication" });
     if (generation !== this.generation || profileGeneration !== this.host.profileGeneration()) {
       throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
     }
     if (!profile) {
-      throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+      throw new GatewayError(this.host.authenticationError?.() ?? "Configure a Gateway device credential with /gateway login.", { code: "authentication" });
     }
     if (!this.host.isProfileActive(profile)) {
       throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
@@ -137,12 +140,14 @@ export class GatewayUsageController {
     let profile = this.profile;
     if (!profile) {
       profile = await this.host.activeProfile();
+      const authenticationError = profile ? undefined : this.host.authenticationError?.();
+      if (authenticationError) throw new GatewayError(authenticationError, { code: "authentication" });
       if (generation !== this.generation || profileGeneration !== this.host.profileGeneration()) {
         throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });
       }
     }
     if (!profile) {
-      throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+      throw new GatewayError(this.host.authenticationError?.() ?? "Configure a Gateway device credential with /gateway login.", { code: "authentication" });
     }
     if (!this.host.isProfileActive(profile)) {
       throw new GatewayError("Gateway usage result is stale.", { code: "cancelled" });

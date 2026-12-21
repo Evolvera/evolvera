@@ -271,14 +271,14 @@ assert.match(retirementHelper, /hashFile\(entrypoint\) === hash/);
 assert.match(retirementHelper, /fs\.renameSync\(item\.file, archivedPath\)/);
 assert.match(retirementHelper, /source === destination/);
 for (const [label, text] of [['shell', shellText], ['PowerShell', powershellText]]) {
-  assert.match(text, /PI_CODING_AGENT_VERSION.*1\.5\.0/, `${label}: PI default must be 1.5.0`);
+  assert.match(text, /PI_CODING_AGENT_VERSION.*1\.7\.0/, `${label}: PI default must be 1.7.0`);
   const install = text.indexOf('npm install -g ');
   for (const patch of ['patch-pi-threshold-cancel.mjs', 'patch-pi-tui-orca-redraw.mjs', 'patch-pi-ultra-thinking.mjs']) {
     assert.ok(text.indexOf(patch) > install, `${label}: ${patch} must follow PI install`);
   }
   assert.doesNotMatch(text, /patch-pi-083-/, `${label}: obsolete 0.83 patchers must not run`);
 }
-const antigravityPackage = 'npm:pi-antigravity@0.14.0';
+const antigravityPackage = 'npm:pi-antigravity@0.16.0';
 const settingsPackages = JSON.parse(fs.readFileSync(path.join(root, 'config/settings.json'), 'utf8')).packages;
 const antigravityEntries = settingsPackages.filter((entry) => (typeof entry === 'string' ? entry : entry?.source) === antigravityPackage);
 assert.equal(antigravityEntries.length, 1, 'config/settings.json must include pi-antigravity exactly once');

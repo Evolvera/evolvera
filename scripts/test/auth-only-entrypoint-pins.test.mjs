@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const cli = path.join(repo, "scripts/users/entrypoints.mjs");
-const sdk14 = process.env.SDK_140_ROOT;
-assert.ok(sdk14 && path.isAbsolute(sdk14), "SDK_140_ROOT must explicitly name the pinned SDK 1.4 fixture");
+const supportedFixtures = [["1.4.0", "SDK_140_ROOT"], ["1.7.0", "SDK_170_ROOT"]].map(([version, variable]) => ({ version, variable, sdkRoot: process.env[variable] }));
+for (const { version, variable, sdkRoot } of supportedFixtures) {
+  assert.ok(sdkRoot && path.isAbsolute(sdkRoot), `${variable} must explicitly name the pinned SDK ${version} fixture`);
+}
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-entrypoint-pins-"));
 const fakeSdk = path.join(root, "unsupported-sdk");
 fs.mkdirSync(fakeSdk);
@@ -23,12 +25,16 @@ function run(sdkRoot) {
   });
 }
 
-test("entrypoint CLI validates supported SDK pins before emitting descriptors", () => {
-  assert.equal(fs.existsSync(sdk14), true, "the installed pinned SDK 1.4 fixture is available");
-  const supported = run(sdk14);
-  assert.equal(supported.status, 0, supported.stderr);
-  assert.equal(JSON.parse(supported.stdout).some(({ path: entry }) => entry.endsWith("pi-account-entry.mjs")), true);
+for (const { version, sdkRoot } of supportedFixtures) {
+  test(`entrypoint CLI emits descriptors for the pinned SDK ${version} fixture`, () => {
+    assert.equal(fs.existsSync(sdkRoot), true, `the installed pinned SDK ${version} fixture is available`);
+    const supported = run(sdkRoot);
+    assert.equal(supported.status, 0, supported.stderr);
+    assert.equal(JSON.parse(supported.stdout).some(({ path: entry }) => entry.endsWith("pi-account-entry.mjs")), true);
+  });
+}
 
+test("entrypoint CLI refuses unsupported SDK pins before emitting descriptors", () => {
   const unsupported = run(fakeSdk);
   assert.notEqual(unsupported.status, 0);
   assert.equal(unsupported.stdout, "", "rejected SDK produces no JSON descriptors");

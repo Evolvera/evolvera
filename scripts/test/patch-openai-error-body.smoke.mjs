@@ -81,8 +81,18 @@ function response(body, status = 402, headers = {}) {
 }
 
 try {
-  assert.ok(['1.3.0', '1.4.0', '1.5.0'].includes(piMetadata.version));
+  const supportedVersions = ['1.3.0', '1.4.0', '1.5.0', '1.7.0'];
+  assert.ok(supportedVersions.includes(piMetadata.version));
   assert.equal(piMetadata.version, aiMetadata.version);
+  assert.deepEqual(patcher.PI_SUPPORTED_VERSIONS, supportedVersions);
+  assert.deepEqual(patcher.AI_SUPPORTED_VERSIONS, supportedVersions);
+  assert.deepEqual(Object.keys(patcher.VERSIONED_HASHES), supportedVersions);
+  for (const version of supportedVersions) {
+    const { unpatched, patched } = patcher.VERSIONED_HASHES[version];
+    assert.match(unpatched, /^[a-f0-9]{64}$/, `${version}: unpatched pin`);
+    assert.match(patched, /^[a-f0-9]{64}$/, `${version}: patched pin`);
+    assert.notEqual(unpatched, patched, `${version}: pins must differ`);
+  }
   assert.equal(patcher.TARGET_RELATIVE_PATH, 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js');
   assert.deepEqual(
     patcher.packageRootFromArgs(['--pi-package-root', piRoot], () => { throw new Error('live npm root resolver used'); }),
@@ -94,6 +104,14 @@ try {
   const mismatch = runPatcher();
   assert.notEqual(mismatch.status, 0, 'mismatched PI/pi-ai versions were accepted');
   assert.deepEqual(fs.readFileSync(target), mismatchedPair, 'mismatched package pair changed target');
+
+  for (const version of [...supportedVersions.filter((candidate) => candidate !== piMetadata.version), '1.6.0', '1.7.1']) {
+    createFixture(baseline, { piVersion: version, aiVersion: version });
+    const wrongVersion = fs.readFileSync(target);
+    const refused = runPatcher();
+    assert.notEqual(refused.status, 0, `${version}: bytes pinned for ${piMetadata.version} were accepted`);
+    assert.deepEqual(fs.readFileSync(target), wrongVersion, `${version}: refused fixture changed`);
+  }
 
   createFixture();
   const before = fs.readFileSync(target);

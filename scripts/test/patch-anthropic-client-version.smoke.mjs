@@ -141,11 +141,18 @@ try {
 
   assert.ok(patcher.PI_SUPPORTED_VERSIONS.includes('1.4.0'), 'legacy 1.4.0 pin was dropped');
   assert.ok(patcher.PI_SUPPORTED_VERSIONS.includes('1.5.0'), '1.5.0 pin is missing');
+  assert.ok(patcher.PI_SUPPORTED_VERSIONS.includes('1.7.0'), '1.7.0 pin is missing');
+  const newerNative170 = patcher.PI_NEWER_NATIVE_ANCHORS['1.7.0'];
+  assert.deepEqual(Object.keys(patcher.PI_NEWER_NATIVE_ANCHORS), ['1.7.0']);
+  assert.equal(newerNative170.sha256, createHash('sha256').update(newerNative170.anchor).digest('hex'), '1.7.0 newer native anchor digest pin changed');
+  const clientBuild = (anchor) => Number(anchor.match(/"2\.1\.(\d+)"/)[1]);
+  assert.ok(clientBuild(newerNative170.anchor) > clientBuild(patcher.PI_PATCHED_ANCHOR), '1.7.0 native client version must be newer than the patch target');
   assert.equal(patcher.PI_140_NATIVE_SHA256, '360298eff89e8c517c213880088db33c93b56ba737c91e885b22e7e125ca5d55', 'legacy 1.4.0 native hash pin changed');
   // The native 1.5 section only means something against a resolved 1.5.0 SDK; the
   // synthetic fixtures below still cover the patcher on every SDK version.
   if (sdkMetadata.version === '1.5.0') {
-    assert.ok(sdkPiTarget.toString('utf8').includes(patcher.PI_PATCHED_ANCHOR), '1.5.0 client-version target pin missing');
+    const knownClientAnchors = [patcher.PI_PATCHED_ANCHOR, ...patcher.PI_SUPERSEDED_ANCHORS.map(({ anchor }) => anchor)];
+    assert.equal(knownClientAnchors.filter((anchor) => sdkPiTarget.toString('utf8').includes(anchor)).length, 1, '1.5.0 client-version target pin missing');
     createFixture({ piVersion: sdkMetadata.version, piSource: sdkPiTarget.toString('utf8') });
     const nativePiBefore = fs.readFileSync(piTarget);
     const nativeAuthBefore = fs.readFileSync(authTarget);
@@ -195,9 +202,51 @@ try {
     const nativePatchedSnapshot = fixtureSnapshot();
     assert.equal(runPatcher().status, 0, 'native PI 1.4 rerun was not idempotent');
     assert.deepEqual(fixtureSnapshot(), nativePatchedSnapshot, 'native PI 1.4 rerun changed fixture bytes');
+  } else if (sdkMetadata.version === '1.7.0') {
+    assert.equal(sdkPiTarget.toString('utf8').split(newerNative170.anchor).length - 1, 1, '1.7.0 native client-version anchor is not unique');
+    assert.equal(sdkPiTarget.toString('utf8').includes(patcher.PI_PATCHED_ANCHOR), false, '1.7.0 native client version already carries the patch target');
+    createFixture({ piVersion: sdkMetadata.version, piSource: sdkPiTarget.toString('utf8') });
+    const nativePiBefore = fs.readFileSync(piTarget);
+    const nativeAuthBefore = fs.readFileSync(authTarget);
+    const nativeFirst = runPatcher();
+    assert.equal(nativeFirst.status, 0, nativeFirst.stderr);
+    assert.deepEqual(fs.readFileSync(piTarget), nativePiBefore, 'native PI 1.7 client version was rewritten');
+    assert.deepEqual(fs.readFileSync(authTarget), expectedReplacement(
+      nativeAuthBefore.toString('utf8'), patcher.AUTH_UNPATCHED_ANCHOR, patcher.AUTH_PATCHED_ANCHOR,
+    ));
+    const nativeSnapshot = fixtureSnapshot();
+    assert.equal(runPatcher().status, 0, 'native PI 1.7 rerun was not idempotent');
+    assert.deepEqual(fixtureSnapshot(), nativeSnapshot, 'native PI 1.7 rerun changed fixture bytes');
   } else {
-    console.log(`native PI 1.4/1.5 sections skipped: resolved SDK ${sdkRoot} is ${sdkMetadata.version}`);
+    console.log(`native PI 1.4/1.5/1.7 sections skipped: resolved SDK ${sdkRoot} is ${sdkMetadata.version}`);
   }
+
+  createFixture({ piVersion: '1.7.0', piSource: sourceAround(newerNative170.anchor) });
+  const newerPiBefore = fs.readFileSync(piTarget);
+  const newerAuthBefore = fs.readFileSync(authTarget);
+  const newerFirst = runPatcher();
+  assert.equal(newerFirst.status, 0, newerFirst.stderr);
+  assert.deepEqual(fs.readFileSync(piTarget), newerPiBefore, 'PI client version newer than the target was downgraded');
+  assert.deepEqual(fs.readFileSync(authTarget), expectedReplacement(
+    newerAuthBefore.toString('utf8'), patcher.AUTH_UNPATCHED_ANCHOR, patcher.AUTH_PATCHED_ANCHOR,
+  ));
+  const newerSnapshot = fixtureSnapshot();
+  assert.equal(runPatcher().status, 0, 'newer native rerun was not idempotent');
+  assert.deepEqual(fixtureSnapshot(), newerSnapshot, 'newer native rerun changed fixture bytes');
+  assertRefused('newer native anchor mixed with the patch target', {
+    piVersion: '1.7.0', piSource: `${sourceAround(newerNative170.anchor)}\n${patcher.PI_PATCHED_ANCHOR}`,
+  });
+  assertRefused('newer native anchor mixed with a pristine anchor', {
+    piVersion: '1.7.0', piSource: `${sourceAround(newerNative170.anchor)}\n${patcher.PI_UNPATCHED_ANCHOR}`,
+  });
+  assertRefused('duplicated newer native anchor', {
+    piVersion: '1.7.0', piSource: `${sourceAround(newerNative170.anchor)}\n${newerNative170.anchor}`,
+  });
+  for (const version of ['1.3.0', '1.5.0']) {
+    assertRefused(`1.7.0 native anchor under PI ${version}`, { piVersion: version, piSource: sourceAround(newerNative170.anchor) });
+  }
+  assertRefused('unknown anchor under PI 1.7.0', { piVersion: '1.7.0', piSource: sourceAround('const claudeCodeVersion = "2.1.999";') });
+  assertRefused('unsupported PI 1.6.0', { piVersion: '1.6.0', piSource: sourceAround(newerNative170.anchor) });
 
   createFixture();
   const piBefore = fs.readFileSync(piTarget);

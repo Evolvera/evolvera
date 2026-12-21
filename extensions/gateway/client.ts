@@ -5,6 +5,10 @@ import {
   type GatewayClientOptions,
   type GatewayFieldState,
   type GatewayHttpResult,
+  type GatewayJobCancelResult,
+  type GatewayJobEvent,
+  type GatewayJobEventsResult,
+  type GatewayJobState,
   type GatewayModels,
   type GatewayOfficialQuota,
   type GatewayOperation,
@@ -12,6 +16,7 @@ import {
   type GatewayProvider,
   type GatewayProvidersPage,
   type GatewayRequestOptions,
+  type GatewayRequestStatus,
   type GatewayRoute,
   type GatewayUsage,
   type GatewayUsageWindowState,
@@ -231,6 +236,93 @@ function parseModelsPage(value: unknown): GatewayModels {
 
 function usageFieldError(field: string): never {
   throw contractError(`Gateway usage response has an invalid "${field}" field.`);
+}
+
+/** Maximum encoded recovery metadata body accepted from the Gateway (256 KiB). */
+export const GATEWAY_RECOVERY_MAX_BODY_BYTES = 256 * 1024;
+
+function parseRecoveryStatusText(value: unknown, field: string): string {
+  if (typeof value !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(value)) {
+    throw contractError(`Gateway recovery response has an invalid "${field}" field.`);
+  }
+  return value;
+}
+
+function parseRecoveryCount(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 1_000) {
+    throw contractError(`Gateway recovery response has an invalid "${field}" field.`);
+  }
+  return value;
+}
+
+function parseRecoveryMeta(value: unknown): { status: string; retry: number; maxRetries: number; resumeSupported: boolean; id?: string; recoveryStage?: string | null } {
+  if (!isRecord(value)) throw contractError("Gateway recovery response is not a JSON object.");
+  const status = parseRecoveryStatusText(value.status, "status");
+  const retry = parseRecoveryCount(value.retry, "retry");
+  const maxRetries = parseRecoveryCount(value.max_retries, "max_retries");
+  if (typeof value.resume_supported !== "boolean") throw contractError("Gateway recovery response has an invalid \"resume_supported\" field.");
+  if (value.id !== undefined && !asNonemptyString(value.id)) throw contractError("Gateway recovery response has an invalid \"id\" field.");
+  if (value.recovery_stage !== undefined && value.recovery_stage !== null && !asNonemptyString(value.recovery_stage)) {
+    throw contractError("Gateway recovery response has an invalid \"recovery_stage\" field.");
+  }
+  return {
+    status,
+    retry,
+    maxRetries,
+    resumeSupported: value.resume_supported,
+    ...(typeof value.id === "string" ? { id: value.id } : {}),
+    ...(value.recovery_stage !== undefined ? { recoveryStage: value.recovery_stage as string | null } : {}),
+  };
+}
+
+function parseRequestStatus(value: unknown): GatewayRequestStatus {
+  return parseRecoveryMeta(value);
+}
+
+function parseJobEvent(value: unknown): GatewayJobEvent {
+  if (!isRecord(value) || typeof value.sequence !== "number" || !Number.isSafeInteger(value.sequence) || value.sequence < 1
+    || typeof value.eventId !== "string" || !asNonemptyString(value.eventId) || value.eventId.length > 200
+    || typeof value.eventType !== "string" || !asNonemptyString(value.eventType) || value.eventType.length > 200
+    || !(value.cursor === null || (typeof value.cursor === "string" && value.cursor.length <= 500))
+    || !Array.isArray(value.toolCallIds) || !value.toolCallIds.every((item) => typeof item === "string" && item.length <= 200)
+    || typeof value.confirmed !== "boolean") {
+    throw contractError("Gateway job event is incompatible with API /v1.");
+  }
+  return {
+    sequence: value.sequence,
+    eventId: value.eventId,
+    eventType: value.eventType,
+    cursor: value.cursor,
+    toolCallIds: value.toolCallIds as string[],
+    confirmed: value.confirmed,
+  };
+}
+
+function parseJobEvents(value: unknown): GatewayJobEvent[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > GATEWAY_CATALOG_MAX_PAGE_ITEMS) throw contractError("Gateway job events are incompatible with API /v1.");
+  return value.map(parseJobEvent);
+}
+
+function parseJobState(value: unknown): GatewayJobState {
+  const meta = parseRecoveryMeta(value);
+  if (!isRecord(value) || !(value.remote_cursor === null || (typeof value.remote_cursor === "string" && value.remote_cursor.length <= 500))) {
+    throw contractError("Gateway job state is incompatible with API /v1.");
+  }
+  return { ...meta, remoteCursor: value.remote_cursor, events: parseJobEvents(value.events) };
+}
+
+function parseJobCancelResult(value: unknown): GatewayJobCancelResult {
+  if (!isRecord(value)) throw contractError("Gateway cancellation response is not a JSON object.");
+  const status = parseRecoveryStatusText(value.status, "status");
+  return { status, pending: value.pending === true, confirmed: value.confirmed === true };
+}
+
+function parseJobEventsEnvelope(value: unknown): { status: string; resumeSupported: boolean; pending: boolean; events: GatewayJobEvent[] } {
+  if (!isRecord(value)) throw contractError("Gateway job events response is not a JSON object.");
+  const status = parseRecoveryStatusText(value.status, "status");
+  if (typeof value.resume_supported !== "boolean") throw contractError("Gateway job events response has an invalid \"resume_supported\" field.");
+  return { status, resumeSupported: value.resume_supported, pending: value.pending === true, events: parseJobEvents(value.events) };
 }
 
 function usageText(value: unknown, field: string, max: number): string {
@@ -483,6 +575,56 @@ function sameProviderScope(left: GatewayProvider, right: GatewayProvider): boole
     && [...left.operations].sort().join("\0") === [...right.operations].sort().join("\0");
 }
 
+async function readBoundedRecoveryJson(response: Response, requestId: string, timeout: AbortSignal, signal?: AbortSignal): Promise<unknown> {
+  if (!response.body) return undefined;
+  const declared = response.headers.get("content-length");
+  if (declared !== null && declared.trim() !== "") {
+    const declaredBytes = Number(declared);
+    if (Number.isFinite(declaredBytes) && declaredBytes > GATEWAY_RECOVERY_MAX_BODY_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw contractError(`Gateway recovery response exceeded the maximum of ${GATEWAY_RECOVERY_MAX_BODY_BYTES} bytes.`);
+    }
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  const abortListener = () => cancel();
+  signal?.addEventListener("abort", abortListener, { once: true });
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId });
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > GATEWAY_RECOVERY_MAX_BODY_BYTES) {
+        cancel();
+        throw contractError(`Gateway recovery response exceeded the maximum of ${GATEWAY_RECOVERY_MAX_BODY_BYTES} bytes.`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch (cause) {
+    if (cause instanceof GatewayError) throw cause;
+    if (signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
+    if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
+    throw contractError("Gateway returned an invalid JSON recovery response.", cause);
+  } finally {
+    signal?.removeEventListener("abort", abortListener);
+    reader.releaseLock();
+  }
+  if (!text.trim()) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch (cause) {
+    throw contractError("Gateway returned an invalid JSON recovery response.", cause);
+  }
+}
+
 export class GatewayClient {
   private readonly origin: string;
   private readonly credentials: GatewayClientOptions["credentials"];
@@ -650,6 +792,77 @@ export class GatewayClient {
     return this.get(`/me/usage?${query}`, parseUsage, { signal, maxResponseBytes: GATEWAY_USAGE_MAX_RESPONSE_BYTES, responseLabel: "usage" });
   }
 
+  async readRequest(requestId: string, options: { signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayRequestStatus>> {
+    if (!asNonemptyString(requestId) || requestId.length > 200) {
+      throw new GatewayError("A Gateway request ID is required.", { code: "invalid_request" });
+    }
+    return this.request(`/requests/${encodeURIComponent(requestId)}`, "GET", undefined, parseRequestStatus, options);
+  }
+
+  async readRequestByKey(idempotencyKey: string, options: { signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayRequestStatus>> {
+    if (!asNonemptyString(idempotencyKey) || idempotencyKey.length > 200) {
+      throw new GatewayError("An Idempotency-Key is required to look up a Gateway request.", { code: "invalid_request" });
+    }
+    return this.request("/requests/by-key", "GET", undefined, parseRequestStatus, {
+      ...options,
+      headers: { "Idempotency-Key": idempotencyKey },
+    });
+  }
+
+  async readJob(jobId: string, options: { signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayJobState>> {
+    if (!asNonemptyString(jobId) || jobId.length > 200) {
+      throw new GatewayError("A Gateway job ID is required.", { code: "invalid_request" });
+    }
+    return this.request(`/jobs/${encodeURIComponent(jobId)}`, "GET", undefined, parseJobState, options);
+  }
+
+  async readJobEvents(jobId: string, after: number, options: { signal?: AbortSignal } = {}): Promise<GatewayJobEventsResult> {
+    if (!asNonemptyString(jobId) || jobId.length > 200) {
+      throw new GatewayError("A Gateway job ID is required.", { code: "invalid_request" });
+    }
+    if (!Number.isSafeInteger(after) || after < 0) {
+      throw new GatewayError("A Gateway job event cursor must be a non-negative integer.", { code: "invalid_request" });
+    }
+    const query = new URLSearchParams({ after: String(after) });
+    const { response, requestId, timeout } = await this.send(`/jobs/${encodeURIComponent(jobId)}/events?${query}`, "GET", undefined, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      headers: { Accept: "application/json, text/event-stream" },
+    });
+    if (response.status !== 200 && response.status !== 202 && response.status !== 409) {
+      const parsed = await readBoundedRecoveryJson(response, requestId, timeout, options.signal);
+      throw gatewayErrorFromHttp(response.status, parsed, response.headers, requestId);
+    }
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (response.status === 200 && contentType.includes("text/event-stream")) {
+      if (!response.body) throw contractError("Gateway job events stream had no body.");
+      const recoveryStage = response.headers.get("x-gateway-recovery") ?? undefined;
+      return { kind: "stream", body: response.body, requestId: response.headers.get("x-request-id") ?? requestId, status: response.status, ...(recoveryStage ? { recoveryStage } : {}) };
+    }
+    const parsed = await readBoundedRecoveryJson(response, requestId, timeout, options.signal);
+    const envelope = parseJobEventsEnvelope(parsed);
+    const id = response.headers.get("x-request-id") ?? requestId;
+    if (response.status === 202 || envelope.pending) {
+      return { kind: "cancel-pending", requestId: id, status: envelope.status, resumeSupported: envelope.resumeSupported };
+    }
+    if (response.status === 409 || envelope.status === "uncertain") {
+      return { kind: "uncertain", requestId: id, status: envelope.status, resumeSupported: envelope.resumeSupported, events: envelope.events };
+    }
+    return { kind: "terminal", requestId: id, status: envelope.status, resumeSupported: envelope.resumeSupported, events: envelope.events };
+  }
+
+  async cancelJob(jobId: string, reason: string, options: { signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayJobCancelResult>> {
+    if (!asNonemptyString(jobId) || jobId.length > 200) {
+      throw new GatewayError("A Gateway job ID is required.", { code: "invalid_request" });
+    }
+    if (!asNonemptyString(reason) || reason.length > 256) {
+      throw new GatewayError("A Gateway cancellation reason is required.", { code: "invalid_request" });
+    }
+    return this.request(`/jobs/${encodeURIComponent(jobId)}/cancel`, "POST", { reason }, parseJobCancelResult, {
+      ...options,
+      acceptStatuses: [409],
+    });
+  }
+
   async infer<T = unknown>(
     provider: string,
     operation: GatewayOperation,
@@ -682,13 +895,12 @@ export class GatewayClient {
     return this.request(path, "GET", undefined, decode, { ...options, headers: options.etag ? { "If-None-Match": options.etag } : undefined });
   }
 
-  private async request<T>(
+  private async send(
     path: string,
     method: "GET" | "POST",
     body: unknown,
-    decode: (value: unknown) => T,
-    options: { signal?: AbortSignal; etag?: string; headers?: Record<string, string>; stream?: boolean; maxResponseBytes?: number; responseLabel?: string },
-  ): Promise<GatewayHttpResult<T>> {
+    options: { signal?: AbortSignal; headers?: Record<string, string> },
+  ): Promise<{ response: Response; requestId: string; timeout: AbortSignal }> {
     const url = new URL(`${GATEWAY_API_PREFIX}${path}`, this.origin);
     if (url.origin !== this.origin || !url.pathname.startsWith(`${GATEWAY_API_PREFIX}/`) || url.pathname.includes("//")) {
       throw new GatewayError("Gateway request path is not allowed.", { code: "configuration" });
@@ -730,10 +942,21 @@ export class GatewayClient {
     if (response.status >= 300 && response.status < 400 && response.status !== 304) {
       throw new GatewayError("Gateway redirects are not followed; verify the configured origin.", { code: "redirect", status: response.status, requestId });
     }
+    return { response, requestId, timeout };
+  }
+
+  private async request<T>(
+    path: string,
+    method: "GET" | "POST",
+    body: unknown,
+    decode: (value: unknown) => T,
+    options: { signal?: AbortSignal; etag?: string; headers?: Record<string, string>; stream?: boolean; maxResponseBytes?: number; responseLabel?: string; acceptStatuses?: readonly number[] },
+  ): Promise<GatewayHttpResult<T>> {
+    const { response, requestId, timeout } = await this.send(path, method, body, options);
     if (response.status === 304) {
       return { value: undefined, requestId, etag: response.headers.get("etag") ?? options.etag, notModified: true };
     }
-    if (!response.ok) {
+    if (!response.ok && !options.acceptStatuses?.includes(response.status)) {
       const parsed = await readJsonResponse(response, {
         cap: GATEWAY_ERROR_MAX_RESPONSE_BYTES,
         label: "error",

@@ -28,6 +28,7 @@ export interface GatewayStreamTrace {
   limitFailure?: { code: string; message: string };
   bytes: number;
   eof: boolean;
+  reconnects: number;
 }
 
 export function createStreamTrace(): GatewayStreamTrace {
@@ -38,6 +39,7 @@ export function createStreamTrace(): GatewayStreamTrace {
     terminalEventSeen: false,
     bytes: 0,
     eof: false,
+    reconnects: 0,
   };
 }
 
@@ -93,6 +95,9 @@ export function sniffGatewayFrame(trace: GatewayStreamTrace, api: string, eventN
   }
   if (api === "openai-responses") {
     const type = typeof parsed.type === "string" ? parsed.type : eventName;
+    if (typeof parsed.sequence_number === "number" && Number.isSafeInteger(parsed.sequence_number) && parsed.sequence_number >= 0) {
+      trace.cursor = String(parsed.sequence_number);
+    }
     if (type === "error") {
       trace.protocolError = {
         ...(typeof parsed.code === "string" ? { code: parsed.code } : {}),
@@ -143,6 +148,8 @@ export interface GatewayStreamMonitorOptions {
   signal?: AbortSignal;
   trace: GatewayStreamTrace;
   onUpdate?: () => void;
+  reconnect?: (trace: GatewayStreamTrace) => Promise<ReadableStream<Uint8Array> | undefined>;
+  maxReconnects?: number;
 }
 
 function consumeLine(text: string, final: boolean): { line: string; rest: string } | null {
@@ -159,10 +166,29 @@ function consumeLine(text: string, final: boolean): { line: string; rest: string
   return { line: text.slice(0, index), rest: text.slice(next) };
 }
 
+function gatewayFrameIdentity(id: string | undefined, data: string): string | undefined {
+  if (id) return `id:${id}`;
+  if (!data || data === "[DONE]") return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  if (typeof parsed.sequence_number === "number" && Number.isSafeInteger(parsed.sequence_number) && parsed.sequence_number >= 0) {
+    return `seq:${parsed.sequence_number}`;
+  }
+  if (typeof parsed.id === "string" && parsed.id && (parsed.type === "response.created" || parsed.type === "message_start")) {
+    return `evt:${parsed.type}:${parsed.id}`;
+  }
+  return undefined;
+}
+
 export function monitorGatewayStream(upstream: ReadableStream<Uint8Array>, options: GatewayStreamMonitorOptions): ReadableStream<Uint8Array> {
   const { api, limits, signal, trace } = options;
-  const reader = upstream.getReader();
-  const decoder = new TextDecoder();
+  let reader = upstream.getReader();
+  let decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
   let frameBytes = 0;
@@ -173,6 +199,8 @@ export function monitorGatewayStream(upstream: ReadableStream<Uint8Array>, optio
   let closed = false;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
   const outQueue: Uint8Array[] = [];
+  const seenFrames = new Set<string>();
+  const maxReconnects = Number.isSafeInteger(options.maxReconnects) && (options.maxReconnects ?? -1) >= 0 ? options.maxReconnects! : 4;
 
   const cleanup = () => {
     closed = true;
@@ -194,23 +222,58 @@ export function monitorGatewayStream(upstream: ReadableStream<Uint8Array>, optio
     }
   };
 
-  const flushFrame = () => {
-    if (frameId !== undefined) {
-      if (frameId !== "") trace.cursor = frameId;
-      frameId = undefined;
+  const resetFrame = () => {
+    buffer = "";
+    decoder = new TextDecoder();
+    frameBytes = 0;
+    frameEvent = undefined;
+    frameId = undefined;
+    frameLines = [];
+    rawLines = [];
+  };
+
+  const tryReconnect = async (): Promise<boolean> => {
+    const reconnect = options.reconnect;
+    if (!reconnect || closed || signal?.aborted) return false;
+    if (trace.terminalEventSeen || trace.limitFailure || trace.protocolError) return false;
+    if (trace.reconnects >= maxReconnects) return false;
+    resetFrame();
+    void reader.cancel().catch(() => undefined);
+    let next: ReadableStream<Uint8Array> | undefined;
+    try {
+      next = await reconnect(trace);
+    } catch {
+      next = undefined;
     }
+    if (closed) {
+      void next?.cancel().catch(() => undefined);
+      return false;
+    }
+    if (!next) return false;
+    trace.reconnects += 1;
+    reader = next.getReader();
+    return true;
+  };
+
+  const flushFrame = () => {
+    const pendingId = frameId;
     const hasContent = frameEvent !== undefined || frameLines.length > 0;
     const data = frameLines.join("\n");
     const eventName = frameEvent;
     const raw = rawLines;
+    frameId = undefined;
     frameEvent = undefined;
     frameLines = [];
     rawLines = [];
     frameBytes = 0;
+    const identity = hasContent ? gatewayFrameIdentity(pendingId, data) : undefined;
+    if (identity && seenFrames.has(identity)) return;
+    if (pendingId !== undefined && pendingId !== "") trace.cursor = pendingId;
     if (!hasContent) {
       if (raw.length === 0) outQueue.push(encoder.encode("\n"));
       return;
     }
+    if (identity) seenFrames.add(identity);
     trace.eventCount += 1;
     if (trace.eventCount > limits.maxEvents) {
       throw limitError("event_count_exceeded", `Gateway stream exceeded the maximum of ${limits.maxEvents} events.`);
@@ -300,12 +363,28 @@ export function monitorGatewayStream(upstream: ReadableStream<Uint8Array>, optio
       if (closed) return;
       try {
         while (outQueue.length === 0) {
-          const { value, done } = await reader.read();
+          let chunk: ReadableStreamReadResult<Uint8Array>;
+          try {
+            chunk = await reader.read();
+          } catch (error) {
+            if (closed) return;
+            const limit = (error as { gatewayLimit?: LimitExceeded }).gatewayLimit;
+            if (limit) {
+              trace.limitFailure = limit;
+              throw error;
+            }
+            if (await tryReconnect()) continue;
+            if (closed) return;
+            throw error;
+          }
           if (closed) return;
-          if (done) {
+          if (chunk.done) {
+            if (await tryReconnect()) continue;
+            if (closed) return;
             finish(controller);
             return;
           }
+          const value = chunk.value;
           if (!value || value.byteLength === 0) continue;
           trace.bytes += value.byteLength;
           if (trace.bytes > limits.maxResponseBytes) {
@@ -748,6 +827,37 @@ export function describeGatewayUnexpectedFailure(
       retryable: false,
       ambiguous: input.requestSent,
       recovery: recovery(false, decision, reason),
+      usage: context.usage,
+    },
+  };
+}
+
+export interface GatewayRecoveryFailureInput {
+  code: string;
+  detail: string;
+  phase?: "incomplete" | "stream" | "pre-stream";
+  nativeMessage?: string;
+  context: GatewayFailureContext;
+}
+
+export function describeGatewayRecoveryFailure(input: GatewayRecoveryFailureInput): GatewayFailureDescription {
+  const { context } = input;
+  const detail = sanitizeGatewayText(input.detail) ?? "safe replay is unavailable";
+  const native = causeSuffix(input.nativeMessage);
+  const raw = `Gateway recovery could not safely resume the interrupted request: ${detail} [${input.code}]. Known history was preserved; continue manually when ready.${native}${requestSuffix(context)}`;
+  return {
+    message: finalizeGatewayErrorMessage(raw, { ambiguous: true }),
+    diagnostic: {
+      phase: input.phase ?? "incomplete",
+      code: input.code,
+      requestId: context.requestId,
+      ...(context.logicalId ? { logicalId: context.logicalId } : {}),
+      ...(context.cursor ? { cursor: context.cursor } : {}),
+      ...(context.idempotencyKey ? { idempotencyKey: context.idempotencyKey } : {}),
+      ...(sanitizeGatewayText(input.nativeMessage) ? { nativeMessage: sanitizeGatewayText(input.nativeMessage) } : {}),
+      retryable: false,
+      ambiguous: true,
+      recovery: recovery(false, "inspect-by-idempotency-key", "Safe replay is unavailable; the response was not regenerated automatically and the request may have consumed quota. Continue manually after inspecting the request by Idempotency-Key."),
       usage: context.usage,
     },
   };
