@@ -1,10 +1,8 @@
 import { VERSION as PI_HOST_VERSION } from "@earendil-works/pi-coding-agent";
 import {
   GATEWAY_API_CONTRACT_VERSION,
-  GATEWAY_API_PREFIX,
   GATEWAY_HOST_MAX_MAJOR,
   GATEWAY_HOST_MIN_VERSION,
-  GATEWAY_PROVIDER_ID,
   GATEWAY_VERIFIED_HOST_VERSIONS,
 } from "./contract.js";
 
@@ -13,13 +11,6 @@ export interface GatewayHostCompatibility {
   readonly hostVersion: string;
   readonly contractVersion: string;
   readonly message?: string;
-}
-
-export interface GatewayConnectorDescriptor {
-  readonly hostVersion: string;
-  readonly contractVersion: string;
-  readonly apiPrefix: string;
-  readonly providerId: string;
 }
 
 function parseSemver(value: unknown): readonly [number, number, number] | undefined {
@@ -61,13 +52,4 @@ export function gatewayHostCompatibility(hostVersion: string = PI_HOST_VERSION):
     };
   }
   return { supported: true, hostVersion, contractVersion: GATEWAY_API_CONTRACT_VERSION };
-}
-
-export function gatewayConnectorDescriptor(hostVersion: string = PI_HOST_VERSION): GatewayConnectorDescriptor {
-  return {
-    hostVersion,
-    contractVersion: GATEWAY_API_CONTRACT_VERSION,
-    apiPrefix: GATEWAY_API_PREFIX,
-    providerId: GATEWAY_PROVIDER_ID,
-  };
 }
