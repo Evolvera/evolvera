@@ -11,6 +11,7 @@ await establishIsolation(import.meta.url);
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const sandbox = sandboxRoot();
 const connectorScript = path.join(repoRoot, "scripts/gateway-connector.mjs");
+const ptyDriverPath = path.join(repoRoot, "extensions/test/lib/pty-session.py");
 const sourceConnectorDir = path.join(repoRoot, "extensions/gateway");
 const sdkRoot = resolvePiSdkRoot(import.meta.url);
 const piCliPath = path.join(sdkRoot, "dist/bundle/cli.js");
@@ -95,6 +96,52 @@ function runProcess(command, args, { env, timeoutMs = 40_000 } = {}) {
     child.once("error", (error) => { clearTimeout(timer); reject(error); });
     child.once("exit", (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout, stderr }); });
   });
+}
+
+function runProcessWithInput(command, args, { env, input, timeoutMs = 30_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: sandbox, env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("exit", (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout, stderr }); });
+    child.stdin.end(input);
+  });
+}
+
+async function runConnectorPty(args, { env = baseEnv, steps, label }) {
+  const transcriptPath = path.join(sandbox, `install-pty-${label}.log`);
+  const config = {
+    argv: [process.execPath, connectorScript, ...args],
+    cwd: sandbox,
+    env,
+    transcript: transcriptPath,
+    steps,
+    exitTimeoutMs: 6_000,
+  };
+  const driver = await runProcessWithInput("python3", [ptyDriverPath], {
+    env: {
+      PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: path.join(sandbox, "home"),
+      TMPDIR: path.join(sandbox, "tmp"),
+      LANG: "C.UTF-8",
+    },
+    input: JSON.stringify(config),
+    timeoutMs: 30_000,
+  });
+  let parsed;
+  try {
+    parsed = JSON.parse(driver.stdout.trim());
+  } catch {
+    throw new Error(`${label}: invalid pty driver output: ${driver.stdout} ${driver.stderr}`);
+  }
+  const transcript = fs.existsSync(transcriptPath) ? fs.readFileSync(transcriptPath, "utf8") : "";
+  return { ...parsed, transcript };
 }
 
 function createRpcSession({ agentDir, sessionId, label }) {
@@ -221,6 +268,7 @@ try {
 
   // Default install must not create a corporate profile; the explicit profile has validated destinations.
   const profileFile = path.join(agentDir, "gateway", "corporate-profile.json");
+  const markerFile = path.join(agentDir, "gateway", "corporate-profile.marker");
   assert.equal(fs.existsSync(profileFile), false, "default install created a corporate profile");
   for (const invalid of [
     "http://gateway.synthetic.invalid",
@@ -246,31 +294,141 @@ try {
   ]);
   assert.equal(validateOnly.status, 0, validateOnly.stderr);
   assert.equal(fs.existsSync(profileFile), false, "--validate-only wrote the profile");
-  const setProfile = runConnector(["profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", agentDir]);
+  const hostRefusalDir = path.join(sandbox, "host-refusal-agent");
+  const fakeVersionHost = path.join(sandbox, "fake-host-version");
+  fs.mkdirSync(fakeVersionHost, { recursive: true });
+  fs.writeFileSync(path.join(fakeVersionHost, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "2.0.0" }));
+  const refusedVersion = runConnector(["profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", hostRefusalDir, "--pi-package", fakeVersionHost]);
+  assert.notEqual(refusedVersion.status, 0, "an incompatible PI host accepted a corporate profile");
+  assert.match(refusedVersion.stderr, /outside the verified compatible range/);
+  assert.equal(fs.existsSync(path.join(hostRefusalDir, "gateway")), false, "an incompatible host accepted a corporate profile");
+  const fakeNoHooksHost = path.join(sandbox, "fake-host-no-hooks");
+  fs.mkdirSync(path.join(fakeNoHooksHost, "dist/core/extensions"), { recursive: true });
+  fs.writeFileSync(path.join(fakeNoHooksHost, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.5.0" }));
+  fs.writeFileSync(path.join(fakeNoHooksHost, "dist/core/extensions/runner.js"), "export {};\n");
+  const refusedHooks = runConnector(["profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", hostRefusalDir, "--pi-package", fakeNoHooksHost]);
+  assert.notEqual(refusedHooks.status, 0, "a PI host without blocking hooks accepted a corporate profile");
+  assert.match(refusedHooks.stderr, /does not expose the input and compaction hooks/);
+  assert.equal(fs.existsSync(path.join(hostRefusalDir, "gateway")), false);
+  const refusedNoPackage = runConnector(["profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", hostRefusalDir]);
+  assert.notEqual(refusedNoPackage.status, 0, "a corporate profile was accepted without verifying the PI host package");
+  assert.match(refusedNoPackage.stderr, /host package directory was not provided/);
+  assert.equal(fs.existsSync(path.join(hostRefusalDir, "gateway")), false);
+
+  const setProfile = runConnector(["profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", agentDir, "--pi-package", sdkRoot]);
   assert.equal(setProfile.status, 0, setProfile.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(profileFile, "utf8")), { version: 1, origin: "https://gateway.synthetic.invalid" });
   assert.equal(fs.statSync(profileFile).mode & 0o777, 0o600);
   assert.equal(fs.statSync(path.dirname(profileFile)).mode & 0o777, 0o700);
+  const markerHash = (origin) => createHash("sha256").update(origin).digest("hex");
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerFile, "utf8")), {
+    version: 1, configured: true, originHash: markerHash("https://gateway.synthetic.invalid"),
+  });
+  assert.equal(fs.statSync(markerFile).mode & 0o777, 0o600);
   const profileSnapshot = fs.readFileSync(profileFile, "utf8");
+  const markerSnapshot = fs.readFileSync(markerFile, "utf8");
   const profileTree = snapshotTree(agentDir);
   const reinstallWithProfile = runConnector(["install", "--repo", repoRoot, "--agent-dir", agentDir]);
   assert.equal(reinstallWithProfile.status, 0, reinstallWithProfile.stderr);
   assert.equal(fs.readFileSync(profileFile, "utf8"), profileSnapshot, "reinstall changed the operator corporate profile");
+  assert.equal(fs.readFileSync(markerFile, "utf8"), markerSnapshot, "reinstall changed the corporate mode marker");
   assert.deepEqual(snapshotTree(agentDir), profileTree, "reinstall changed unrelated configuration or left stale files");
   const unrelatedWithProfile = snapshotTree(agentDir).filter(([relative]) => !relative.startsWith("gateway/"));
   for (const entry of unrelatedFiles) {
     assert.deepEqual(unrelatedWithProfile.find((item) => item[0] === entry[0]), entry, `profile changed unrelated entry ${entry[0]}`);
   }
-  for (const [, kind, digest] of snapshotTree(installedManagement)) {
-    if (kind === "file") assert.equal(String(digest).length, 64);
-  }
+  for (const [, , digest] of snapshotTree(installedManagement)) assert.equal(String(digest).length, 64);
   for (const file of listInstalledFiles(installedManagement)) {
     assertNoSecrets(fs.readFileSync(file, "utf8"), `installed connector file ${path.basename(file)}`);
   }
   assertNoSecrets(firstInstall.stdout + firstInstall.stderr + secondInstall.stdout + updateInstall.stdout, "installer output");
-  const clearFirst = runConnector(["profile", "--clear", "--repo", repoRoot, "--agent-dir", agentDir]);
-  assert.equal(clearFirst.status, 0, clearFirst.stderr);
+
+  const switchingOrigin = "https://gateway2.synthetic.invalid";
+  const currentProfileBytes = () => [
+    fs.existsSync(profileFile) ? fs.readFileSync(profileFile, "utf8") : null,
+    fs.existsSync(markerFile) ? fs.readFileSync(markerFile, "utf8") : null,
+  ];
+  const beforeSwitch = currentProfileBytes();
+  const fakePi = path.join(sandbox, "pi");
+  fs.symlinkSync(process.execPath, fakePi);
+  const parentScript = `const { spawnSync } = require("node:child_process");
+const result = spawnSync(process.execPath, ${JSON.stringify([connectorScript, "profile", "--set", switchingOrigin, "--repo", repoRoot, "--agent-dir", agentDir, "--pi-package", sdkRoot])}, { stdio: "inherit", env: process.env });
+process.exit(result.status ?? 1);`;
+  const parentPiRefusal = spawnSync(fakePi, ["-e", parentScript], { cwd: sandbox, encoding: "utf8", env: baseEnv, timeout: 20_000 });
+  assert.notEqual(parentPiRefusal.status, 0, "a PI parent process changed the corporate profile");
+  assert.match(parentPiRefusal.stderr, /parent process is PI/);
+  assert.deepEqual(currentProfileBytes(), beforeSwitch, "a PI parent process changed the corporate profile");
+
+  const switchNoTty = runConnector(["profile", "--set", switchingOrigin, "--repo", repoRoot, "--agent-dir", agentDir, "--pi-package", sdkRoot]);
+  assert.notEqual(switchNoTty.status, 0, "a switch without a TTY was accepted");
+  assert.match(switchNoTty.stderr, /without an interactive terminal/);
+  assert.deepEqual(currentProfileBytes(), beforeSwitch, "a non-interactive switch changed the corporate profile");
+  const replacePhrase = `REPLACE GATEWAY PROFILE https://gateway.synthetic.invalid WITH ${switchingOrigin}`;
+  const switchWrongPhrase = await runConnectorPty(["profile", "--set", switchingOrigin, "--repo", repoRoot, "--agent-dir", agentDir, "--pi-package", sdkRoot], {
+    label: "switch-wrong-phrase",
+    steps: [
+      { waitFor: "REPLACE GATEWAY PROFILE https://gateway.synthetic.invalid WITH", timeoutMs: 6000 },
+      { send: `${replacePhrase} extra\r`, pauseMs: 100 },
+      { waitFor: "Confirmation phrase did not match", timeoutMs: 6000 },
+    ],
+  });
+  assert.notEqual(switchWrongPhrase.exitCode, 0, "a wrong confirmation phrase switched the profile");
+  assert.deepEqual(currentProfileBytes(), beforeSwitch, "a wrong confirmation phrase changed the corporate profile");
+  const switchInPiEnv = await runConnectorPty(["profile", "--set", switchingOrigin, "--repo", repoRoot, "--agent-dir", agentDir, "--pi-package", sdkRoot], {
+    label: "switch-in-pi-session",
+    env: { ...baseEnv, PI_GATEWAY_DELEGATION: "a".repeat(64) },
+    steps: [{ waitFor: "inside a PI session", timeoutMs: 6000 }],
+  });
+  assert.notEqual(switchInPiEnv.exitCode, 0, "a PI session delegation environment switched the profile");
+  assert.match(switchInPiEnv.transcript, /PI_GATEWAY_DELEGATION/);
+  assert.deepEqual(currentProfileBytes(), beforeSwitch, "a PI session env changed the corporate profile");
+  const switchSuccess = await runConnectorPty(["profile", "--set", switchingOrigin, "--repo", repoRoot, "--agent-dir", agentDir, "--pi-package", sdkRoot], {
+    label: "switch-confirmed",
+    steps: [
+      { waitFor: "REPLACE GATEWAY PROFILE https://gateway.synthetic.invalid WITH", timeoutMs: 6000 },
+      { send: `${replacePhrase}\r` },
+    ],
+  });
+  assert.equal(switchSuccess.exitCode, 0, `confirmed switch failed: ${switchSuccess.transcript}`);
+  assert.deepEqual(JSON.parse(fs.readFileSync(profileFile, "utf8")), { version: 1, origin: switchingOrigin });
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerFile, "utf8")), {
+    version: 1, configured: true, originHash: markerHash(switchingOrigin),
+  });
+  const afterSwitch = currentProfileBytes();
+
+  const clearNoTty = runConnector(["profile", "--clear", "--repo", repoRoot, "--agent-dir", agentDir]);
+  assert.notEqual(clearNoTty.status, 0, "clear without a TTY was accepted");
+  assert.match(clearNoTty.stderr, /without an interactive terminal/);
+  assert.deepEqual(currentProfileBytes(), afterSwitch, "non-interactive clear changed the corporate profile");
+  const clearPhrase = `CLEAR GATEWAY PROFILE ${switchingOrigin}`;
+  const clearWrongPhrase = await runConnectorPty(["profile", "--clear", "--repo", repoRoot, "--agent-dir", agentDir], {
+    label: "clear-wrong-phrase",
+    steps: [
+      { waitFor: clearPhrase, timeoutMs: 6000 },
+      { send: "CLEAR GATEWAY PROFILE https://gateway.synthetic.invalid\r", pauseMs: 100 },
+      { waitFor: "Confirmation phrase did not match", timeoutMs: 6000 },
+    ],
+  });
+  assert.notEqual(clearWrongPhrase.exitCode, 0, "a wrong confirmation phrase cleared the profile");
+  assert.deepEqual(currentProfileBytes(), afterSwitch, "a wrong confirmation phrase changed the corporate profile");
+  const clearInPiEnv = await runConnectorPty(["profile", "--clear", "--repo", repoRoot, "--agent-dir", agentDir], {
+    label: "clear-in-pi-session",
+    env: { ...baseEnv, PI_SESSION_ID: "synthetic-session" },
+    steps: [{ waitFor: "inside a PI session", timeoutMs: 6000 }],
+  });
+  assert.notEqual(clearInPiEnv.exitCode, 0, "a PI session environment cleared the profile");
+  assert.match(clearInPiEnv.transcript, /PI_SESSION_ID/);
+  assert.deepEqual(currentProfileBytes(), afterSwitch, "a PI session env changed the corporate profile");
+  const clearSuccess = await runConnectorPty(["profile", "--clear", "--repo", repoRoot, "--agent-dir", agentDir], {
+    label: "clear-confirmed",
+    steps: [
+      { waitFor: clearPhrase, timeoutMs: 6000 },
+      { send: `${clearPhrase}\r` },
+    ],
+  });
+  assert.equal(clearSuccess.exitCode, 0, `confirmed clear failed: ${clearSuccess.transcript}`);
   assert.equal(fs.existsSync(profileFile), false);
+  assert.equal(fs.existsSync(markerFile), false, "the corporate mode marker survived an authorized clear");
   const clearSecond = runConnector(["profile", "--clear", "--repo", repoRoot, "--agent-dir", agentDir]);
   assert.equal(clearSecond.status, 0, clearSecond.stderr);
 
@@ -282,11 +440,14 @@ try {
     assert.match(text, /--agent-dir/);
     assert.match(text, /profile --set/);
     assert.match(text, /profile --clear/);
+    assert.match(text, /--pi-package/);
   }
   assert.match(fs.readFileSync(path.join(repoRoot, "install.sh"), "utf8"), /--gateway-profile/);
   assert.match(fs.readFileSync(path.join(repoRoot, "install.sh"), "utf8"), /--clear-gateway-profile/);
   assert.match(fs.readFileSync(path.join(repoRoot, "install.ps1"), "utf8"), /-GatewayProfile/);
   assert.match(fs.readFileSync(path.join(repoRoot, "install.ps1"), "utf8"), /-ClearGatewayProfile/);
+  assert.match(fs.readFileSync(path.join(repoRoot, "install.ps1"), "utf8"), /UserInteractive/);
+  assert.match(fs.readFileSync(path.join(repoRoot, "install.ps1"), "utf8"), /IsInputRedirected/);
   const shellSyntax = spawnSync("bash", ["-n", path.join(repoRoot, "install.sh")], { encoding: "utf8" });
   assert.equal(shellSyntax.status, 0, shellSyntax.stderr || "install.sh syntax failed");
   const shellEnv = {
@@ -307,6 +468,42 @@ try {
     assert.equal(rejectedShell.stdout.includes("Setup completo"), false);
   }
   assert.equal(fs.existsSync(path.join(shellEnv.HOME, ".pi")), false, "a rejected corporate destination mutated the runtime");
+
+  const preflightHome = path.join(sandbox, "preflight-home");
+  const preflightAgent = path.join(preflightHome, ".pi", "agent");
+  fs.mkdirSync(path.join(preflightAgent, "gateway"), { recursive: true });
+  const preflightOrigin = "https://gateway.synthetic.invalid";
+  profileFormat.writeGatewayCorporateProfileFile(path.join(preflightAgent, "gateway", "corporate-profile.json"), preflightOrigin);
+  profileFormat.writeGatewayCorporateMarkerFile(path.join(preflightAgent, "gateway", "corporate-profile.marker"), profileFormat.gatewayCorporateOriginHash(preflightOrigin));
+  fs.writeFileSync(path.join(preflightAgent, "settings.json"), `${JSON.stringify({ theme: "preflight" })}\n`);
+  const preflightSnapshot = snapshotTree(preflightHome);
+  const fakeNodeDir = path.join(sandbox, "fake-node-bin");
+  fs.mkdirSync(fakeNodeDir, { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(fakeNodeDir, "node"));
+  const dirnameBinary = spawnSync("sh", ["-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+  assert.ok(dirnameBinary.startsWith("/"), "dirname binary not found");
+  fs.symlinkSync(dirnameBinary, path.join(fakeNodeDir, "dirname"));
+  const preflightEnv = {
+    PATH: fakeNodeDir,
+    HOME: preflightHome,
+    TMPDIR: path.join(sandbox, "tmp"),
+    LANG: "C.UTF-8",
+  };
+  const bashBinary = "/usr/bin/bash";
+  const clearRefusedShell = spawnSync(bashBinary, [path.join(repoRoot, "install.sh"), "--clear-gateway-profile"], { encoding: "utf8", env: preflightEnv, timeout: 15_000 });
+  assert.notEqual(clearRefusedShell.status, 0, "install.sh cleared the profile without an interactive terminal");
+  assert.match(clearRefusedShell.stderr, /without an interactive terminal/);
+  assert.deepEqual(snapshotTree(preflightHome), preflightSnapshot, "a refused install.sh clear mutated the runtime");
+  const switchRefusedShell = spawnSync(bashBinary, [path.join(repoRoot, "install.sh"), "--gateway-profile", "https://gateway2.synthetic.invalid"], { encoding: "utf8", env: preflightEnv, timeout: 15_000 });
+  assert.notEqual(switchRefusedShell.status, 0, "install.sh switched the profile without an interactive terminal");
+  assert.match(switchRefusedShell.stderr, /without an interactive terminal/);
+  assert.deepEqual(snapshotTree(preflightHome), preflightSnapshot, "a refused install.sh switch mutated the runtime");
+  const sessionRefusedShell = spawnSync(bashBinary, [path.join(repoRoot, "install.sh"), "--clear-gateway-profile"], {
+    encoding: "utf8", env: { ...preflightEnv, PI_SESSION_ID: "synthetic-session" }, timeout: 15_000,
+  });
+  assert.notEqual(sessionRefusedShell.status, 0, "install.sh cleared the profile from a PI session environment");
+  assert.match(sessionRefusedShell.stderr, /inside a PI session/);
+  assert.deepEqual(snapshotTree(preflightHome), preflightSnapshot, "a PI session env install.sh clear mutated the runtime");
 
   // Real PI discovers the installed connector once from the agent directory, without an explicit --extension path.
   const discovery = createRpcSession({ agentDir, sessionId: "gateway-install-discovery", label: "install-discovery" });
@@ -345,6 +542,45 @@ try {
   assert.equal(loaded.runtime.pendingNativeProviderRegistrations[0].provider.id, "gateway");
   assert.equal(loaded.extensions.flatMap((extension) => [...(extension.commands?.keys?.() ?? [])]).filter((name) => name === "gateway").length, 1);
 
+  {
+    const gatewayModule = await jiti.import(path.join(sourceConnectorDir, "index.ts"));
+    const fakeAgentDir = path.join(sandbox, "fake-nohook-agent");
+    fs.mkdirSync(path.join(fakeAgentDir, "gateway"), { recursive: true });
+    const fakeProfileFile = path.join(fakeAgentDir, "gateway", "corporate-profile.json");
+    const fakeMarkerFile = path.join(fakeAgentDir, "gateway", "corporate-profile.marker");
+    profileFormat.writeGatewayCorporateProfileFile(fakeProfileFile, "https://gateway.synthetic.invalid");
+    profileFormat.writeGatewayCorporateMarkerFile(fakeMarkerFile, profileFormat.gatewayCorporateOriginHash("https://gateway.synthetic.invalid"));
+    const fakeVault = { async read() { return undefined; }, async write() {}, async remove() {} };
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = fakeAgentDir;
+    const captured = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk) => { captured.push(String(chunk)); return true; };
+    try {
+      gatewayModule.createGatewayExtension({ vault: fakeVault, hostVersion: "2.0.0" })({});
+      assert.match(captured.join(""), /Gateway connector error:/);
+      assert.match(captured.join(""), /Blocking hooks are unavailable on this PI host/);
+      assert.match(captured.join(""), /--clear-gateway-profile/);
+      captured.length = 0;
+      const hooks = new Map();
+      const partialPi = { on(event, handler) { hooks.set(event, handler); } };
+      gatewayModule.createGatewayExtension({ vault: fakeVault, hostVersion: "2.0.0" })(partialPi);
+      assert.equal(typeof hooks.get("input"), "function");
+      assert.equal(typeof hooks.get("session_before_compact"), "function");
+      assert.deepEqual(hooks.get("input")({}, {}), { action: "handled" });
+      assert.deepEqual(hooks.get("session_before_compact")({}, {}), { cancel: true });
+      assert.match(captured.join(""), /Gateway connector error:/);
+      assert.match(captured.join(""), /corporate Gateway profile is configured/);
+      const gatewayIndex = fs.readFileSync(path.join(sourceConnectorDir, "index.ts"), "utf8");
+      assert.equal(gatewayIndex.includes("removeGatewayCorporateProfile"), false, "the PI agent exposes clearing the operator profile");
+      assert.equal(gatewayIndex.includes("writeGatewayCorporateProfile"), false, "the PI agent exposes switching the operator profile");
+    } finally {
+      process.stderr.write = originalWrite;
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    }
+  }
+
   // Local reversible rehearsal in fresh directories with isolated executable, HOME, agent directory, and vault.
   const rehearsalRoot = path.join(sandbox, "rehearsal");
   const rehearsalHome = path.join(rehearsalRoot, "home");
@@ -368,17 +604,38 @@ try {
   });
   assert.equal(rehearsalInstall.status, 0, rehearsalInstall.stderr);
   const rehearsalProfile = spawnSync(process.execPath, [
-    connectorScript, "profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", rehearsalAgent,
+    connectorScript, "profile", "--set", "https://gateway.synthetic.invalid", "--repo", repoRoot, "--agent-dir", rehearsalAgent, "--pi-package", sdkRoot,
   ], { cwd: rehearsalRoot, encoding: "utf8", env: rehearsalEnv, timeout: 30_000 });
   assert.equal(rehearsalProfile.status, 0, rehearsalProfile.stderr);
   assert.deepEqual(snapshotTree(path.join(rehearsalAgent, "extensions/gateway")), sourceSnapshot);
-  assert.ok(fs.existsSync(path.join(rehearsalAgent, "gateway/corporate-profile.json")));
-  assert.equal(fs.readFileSync(rehearsalVault, "utf8").includes("synthetic"), false);
-  // Return to the previous state in the fresh directories.
-  const rehearsalProfileClear = spawnSync(process.execPath, [
-    connectorScript, "profile", "--clear", "--repo", repoRoot, "--agent-dir", rehearsalAgent,
+  const rehearsalProfileFile = path.join(rehearsalAgent, "gateway/corporate-profile.json");
+  const rehearsalMarkerFile = path.join(rehearsalAgent, "gateway/corporate-profile.marker");
+  assert.ok(fs.existsSync(rehearsalProfileFile));
+  assert.deepEqual(JSON.parse(fs.readFileSync(rehearsalMarkerFile, "utf8")), {
+    version: 1, configured: true, originHash: createHash("sha256").update("https://gateway.synthetic.invalid").digest("hex"),
+  });
+  const rehearsalProfileBytes = fs.readFileSync(rehearsalProfileFile, "utf8");
+  const rehearsalMarkerBytes = fs.readFileSync(rehearsalMarkerFile, "utf8");
+  const rehearsalReinstall = spawnSync(process.execPath, [
+    connectorScript, "install", "--repo", repoRoot, "--agent-dir", rehearsalAgent,
   ], { cwd: rehearsalRoot, encoding: "utf8", env: rehearsalEnv, timeout: 30_000 });
-  assert.equal(rehearsalProfileClear.status, 0, rehearsalProfileClear.stderr);
+  assert.equal(rehearsalReinstall.status, 0, rehearsalReinstall.stderr);
+  assert.deepEqual(snapshotTree(path.join(rehearsalAgent, "extensions/gateway")), sourceSnapshot, "rehearsal reinstall was not idempotent");
+  assert.equal(fs.readFileSync(rehearsalProfileFile, "utf8"), rehearsalProfileBytes, "rehearsal reinstall changed the profile");
+  assert.equal(fs.readFileSync(rehearsalMarkerFile, "utf8"), rehearsalMarkerBytes, "rehearsal reinstall changed the marker");
+  assert.equal(fs.readFileSync(rehearsalVault, "utf8").includes("synthetic"), false);
+  // Return to the previous state in the fresh directories; clearing needs the operator confirmation phrase on a TTY.
+  const rehearsalProfileClear = await runConnectorPty(["profile", "--clear", "--repo", repoRoot, "--agent-dir", rehearsalAgent], {
+    env: rehearsalEnv,
+    label: "rehearsal-clear",
+    steps: [
+      { waitFor: "CLEAR GATEWAY PROFILE https://gateway.synthetic.invalid", timeoutMs: 6000 },
+      { send: "CLEAR GATEWAY PROFILE https://gateway.synthetic.invalid\r" },
+    ],
+  });
+  assert.equal(rehearsalProfileClear.exitCode, 0, `rehearsal clear failed: ${rehearsalProfileClear.transcript}`);
+  assert.equal(fs.existsSync(rehearsalProfileFile), false);
+  assert.equal(fs.existsSync(rehearsalMarkerFile), false);
   fs.rmSync(path.join(rehearsalAgent, "extensions/gateway"), { recursive: true, force: true });
   fs.rmSync(path.join(rehearsalAgent, "gateway"), { recursive: true, force: true });
   assert.deepEqual(snapshotTree(rehearsalAgent), rehearsalBefore, "rehearsal return did not restore the original state");

@@ -75,6 +75,8 @@ const vaultFile = path.join(sandbox, "test-vault.json");
 const agentDir = path.join(sandbox, "agent");
 const defaultAgentDir = path.join(sandbox, "agent-default");
 const corpProfileFile = path.join(agentDir, "gateway", "corporate-profile.json");
+const corpMarkerFile = path.join(agentDir, "gateway", "corporate-profile.marker");
+const tamperAgentDir = path.join(sandbox, "agent-tamper");
 const guard = networkGuardEnvironment(sandbox);
 
 function seedAgentSession(targetAgentDir, sessionId, text = "Seed conversation message.") {
@@ -133,6 +135,11 @@ for (const session of ["corp-session-a", "corp-session-tool", "corp-session-revo
   seedAgentSession(agentDir, session);
 }
 assert.equal(writeGatewayCorporateProfile(origin, { allowLoopback: true, agentDir: agentDir }), origin);
+setupAgentDir(tamperAgentDir);
+seedAgentSession(tamperAgentDir, "corp-session-tamper");
+assert.equal(writeGatewayCorporateProfile(origin, { allowLoopback: true, agentDir: tamperAgentDir }), origin);
+const tamperProfileFile = path.join(tamperAgentDir, "gateway", "corporate-profile.json");
+const tamperMarkerFile = path.join(tamperAgentDir, "gateway", "corporate-profile.marker");
 const vaultService = {};
 for (const session of ["corp-session-tool", "corp-session-offline"]) {
   vaultService[gatewayProfileAccount(session)] = JSON.stringify({ origin, account: accountA });
@@ -146,6 +153,7 @@ const modelsBefore = fs.readFileSync(path.join(agentDir, "models.json"), "utf8")
 const defaultAuthBefore = fs.readFileSync(path.join(defaultAgentDir, "auth.json"), "utf8");
 const defaultModelsBefore = fs.readFileSync(path.join(defaultAgentDir, "models.json"), "utf8");
 const profileBefore = fs.readFileSync(corpProfileFile, "utf8");
+const markerBefore = fs.readFileSync(corpMarkerFile, "utf8");
 const settingsSnapshot = markGatewaySettingsSnapshot(sandbox);
 
 function piEnv(targetAgentDir, overrides = {}) {
@@ -566,12 +574,21 @@ try {
     simulator.revoke(TOKEN_B);
     const revoked = createRpcSession({ targetAgentDir: agentDir, sessionId: "corp-session-revoked", label: "corp-revoked" });
     try {
-      const status = await revoked.prompt("/gateway status");
-      assert.match(status.notifications.at(-1)?.message ?? "", /Configure a Gateway device credential/);
+      const deadline = Date.now() + 5_000;
+      let statusText = "";
+      let models;
+      do {
+        const status = await revoked.prompt("/gateway status");
+        statusText = status.notifications.at(-1)?.message ?? "";
+        models = await revoked.availableModels();
+        if (/Configure a Gateway device credential|Gateway access revoked/.test(statusText)
+          && !models.some((model) => model.provider === "refuseless" || model.provider === "openai")) break;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      } while (Date.now() < deadline);
+      assert.match(statusText, /Configure a Gateway device credential|Gateway access revoked/);
       const vaultAfterRevoke = readVaultStore(vaultFile)["pi.gateway.device.v1"] ?? {};
       assert.equal(JSON.stringify(vaultAfterRevoke).includes(TOKEN_B), false, "revoked credential remained in the vault");
       assert.equal(fs.readFileSync(corpProfileFile, "utf8"), profileBefore);
-      const models = await revoked.availableModels();
       assert.equal(models.some((model) => model.provider === "refuseless" || model.provider === "openai"), false, "revoked corporate mode exposed direct providers");
       const rejectedDirect = await revoked.setModel(DIRECT_MODEL_ID, "refuseless", false);
       assert.equal(rejectedDirect.success, false);
@@ -618,6 +635,68 @@ try {
       assert.match(status.notifications.at(-1)?.message ?? "", /Configure a Gateway device credential/);
     } finally {
       await subprocess.close();
+    }
+    guard.assertNoViolations();
+  }
+
+  console.log("gateway corporate profile real PI: marker tamper fails closed");
+  {
+    fs.rmSync(tamperProfileFile, { force: true });
+    const markMissing = originServer.requests.length;
+    const missing = createRpcSession({
+      targetAgentDir: tamperAgentDir,
+      sessionId: "corp-session-tamper",
+      flags: [...noToolsFlags, "--model", `refuseless/${DIRECT_MODEL_ID}`],
+      label: "corp-tamper-missing",
+    });
+    try {
+      const deadline = Date.now() + 5_000;
+      let tamperModels = await missing.availableModels();
+      while (Date.now() < deadline && tamperModels.some((model) => model.provider === "refuseless" || model.provider === "openai")) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        tamperModels = await missing.availableModels();
+      }
+      assert.equal(tamperModels.some((model) => model.provider === "refuseless" || model.provider === "openai"), false, "marker without a profile exposed direct providers");
+      const blocked = await missing.prompt("missing profile direct probe");
+      assert.equal(blocked.response.success, true);
+      assert.equal(blocked.response.data?.disposition, "handled");
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /Gateway access is configured/);
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /missing while the corporate mode marker exists/);
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /Repair the corporate Gateway profile with install\.sh/);
+      const status = await missing.prompt("/gateway status");
+      assert.match(status.notifications.at(-1)?.message ?? "", /missing while the corporate mode marker exists/);
+      assert.match(status.notifications.at(-1)?.message ?? "", /\[configuration\]/);
+      assert.equal(directRequests(markMissing).length, 0, "marker without a profile reached a direct provider");
+    } finally {
+      await missing.close();
+    }
+    fs.writeFileSync(tamperProfileFile, `${JSON.stringify({ version: 1, origin: "https://other-gateway.synthetic.invalid" }, null, 2)}\n`, { mode: 0o600 });
+    const markMismatch = originServer.requests.length;
+    const mismatch = createRpcSession({
+      targetAgentDir: tamperAgentDir,
+      sessionId: "corp-session-tamper",
+      flags: [...noToolsFlags, "--model", `refuseless/${DIRECT_MODEL_ID}`],
+      label: "corp-tamper-mismatch",
+    });
+    try {
+      const deadline = Date.now() + 5_000;
+      let tamperModels = await mismatch.availableModels();
+      while (Date.now() < deadline && tamperModels.some((model) => model.provider === "refuseless" || model.provider === "openai")) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        tamperModels = await mismatch.availableModels();
+      }
+      assert.equal(tamperModels.some((model) => model.provider === "refuseless" || model.provider === "openai"), false, "tampered profile exposed direct providers");
+      const blocked = await mismatch.prompt("tampered destination probe");
+      assert.equal(blocked.response.success, true);
+      assert.equal(blocked.response.data?.disposition, "handled");
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /does not match the corporate mode marker/);
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /Repair the corporate Gateway profile with install\.sh/);
+      const status = await mismatch.prompt("/gateway status");
+      assert.match(status.notifications.at(-1)?.message ?? "", /does not match the corporate mode marker/);
+      assert.equal(directRequests(markMismatch).length, 0, "tampered corporate destination reached a direct provider");
+      assert.equal(fs.existsSync(tamperMarkerFile), true);
+    } finally {
+      await mismatch.close();
     }
     guard.assertNoViolations();
   }
@@ -685,12 +764,62 @@ try {
     guard.assertNoViolations();
   }
 
+  console.log("gateway corporate profile real PI: incompatible PI host fails closed");
+  {
+    const mark = originServer.requests.length;
+    const incompatible = createRpcSession({
+      targetAgentDir: agentDir,
+      sessionId: "corp-session-incompatible",
+      env: piEnv(agentDir, { PI_GATEWAY_TEST_HOST_VERSION: "2.0.0" }),
+      flags: [...noToolsFlags, "--model", `refuseless/${DIRECT_MODEL_ID}`],
+      label: "corp-incompatible-host",
+    });
+    let closed;
+    try {
+      const warning = await incompatible.waitFor(
+        (record) => record.type === "extension_ui_request" && record.method === "notify"
+          && /Gateway connector is incompatible/.test(record.message ?? "")
+          && /corporate Gateway profile is configured/.test(record.message ?? ""),
+        { timeoutMs: 15_000, waitLabel: "corporate incompatibility guidance" },
+      );
+      assert.match(warning.record.message, /direct providers stay blocked/i);
+      assert.match(warning.record.message, /Repair: run install\.sh/);
+      assert.match(warning.record.message, /--clear-gateway-profile/);
+      assert.match(warning.record.message, /interactive authorization/);
+      const deadline = Date.now() + 5_000;
+      let incompatibleModels = await incompatible.availableModels();
+      while (Date.now() < deadline && incompatibleModels.some((model) => model.provider === "refuseless" || model.provider === "openai")) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        incompatibleModels = await incompatible.availableModels();
+      }
+      assert.equal(incompatibleModels.some((model) => model.provider === "refuseless" || model.provider === "openai"), false, "incompatible corporate host exposed direct providers");
+      const commands = await incompatible.request({ type: "get_commands" });
+      assert.equal((commands.data?.commands ?? []).some((command) => command.name === "gateway"), false, "incompatible corporate host registered the gateway command");
+      const rejectedDirect = await incompatible.request({ type: "set_model", provider: "refuseless", modelId: DIRECT_MODEL_ID });
+      assert.equal(rejectedDirect.success, false, "incompatible corporate host allowed a direct model selection");
+      const blocked = await incompatible.prompt("incompatible corporate direct probe");
+      assert.equal(blocked.response.success, true);
+      assert.equal(blocked.response.data?.disposition, "handled", "incompatible corporate host allowed a direct prompt");
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /Gateway connector is incompatible/);
+      assert.match(blocked.notifications.at(-1)?.message ?? "", /--clear-gateway-profile/);
+      assert.equal(directRequests(mark).length, 0, "incompatible corporate host reached a direct provider");
+      closed = await incompatible.close();
+      assert.match(closed.stderrText, /Gateway connector error:/);
+      assert.match(closed.stderrText, /corporate Gateway profile is configured/);
+      assert.match(closed.stderrText, /Repair: run install\.sh/);
+    } finally {
+      if (incompatible.child.exitCode === null) await incompatible.close().catch(() => undefined);
+    }
+    guard.assertNoViolations();
+  }
+
   assertGatewaySettingsUnchanged(sandbox, settingsSnapshot);
   assert.equal(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8"), authBefore);
   assert.equal(fs.readFileSync(path.join(agentDir, "models.json"), "utf8"), modelsBefore);
   assert.equal(fs.readFileSync(path.join(defaultAgentDir, "auth.json"), "utf8"), defaultAuthBefore);
   assert.equal(fs.readFileSync(path.join(defaultAgentDir, "models.json"), "utf8"), defaultModelsBefore);
   assert.equal(fs.readFileSync(corpProfileFile, "utf8"), profileBefore, "the operator corporate profile changed during the run");
+  assert.equal(fs.readFileSync(corpMarkerFile, "utf8"), markerBefore, "the corporate mode marker changed during the run");
   assert.equal(fs.existsSync(path.join(defaultAgentDir, "gateway", "corporate-profile.json")), false);
   assert.equal(fs.existsSync(path.join(sandbox, "home", ".pi")), false, "the suite touched ~/.pi");
   for (const entry of transcripts) {
