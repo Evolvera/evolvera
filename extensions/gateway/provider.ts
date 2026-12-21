@@ -11,6 +11,7 @@ export interface GatewayProviderHost {
   clientFor(profile: GatewayCatalogProfile): GatewayClient;
   onUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
   onForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void>;
+  onCatalogChange?(): void;
   authenticationError?(): string | undefined;
   revalidateProfile?(profile: GatewayCatalogProfile): Promise<boolean>;
   readonly inference?: GatewayInferenceHost;
@@ -89,7 +90,7 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
     refreshModels: async (context) => {
       const profile = await host.activeProfile();
       if (!profile) {
-        await context.publish({ update: () => { host.catalog.invalidate({ clearSnapshot: true }); } });
+        await context.publish({ update: () => { host.catalog.invalidate({ clearSnapshot: true }); host.onCatalogChange?.(); } });
         return;
       }
       if (!context.allowNetwork || context.signal.aborted) return;
@@ -116,6 +117,7 @@ export function createGatewayProvider(host: GatewayProviderHost): GatewayProvide
             if (!host.catalog.isCurrent(outcome.generation)) return;
             if (!host.isProfileActive(profile)) return;
             host.catalog.commit(snapshot);
+            host.onCatalogChange?.();
           },
         });
       } catch (error) {
