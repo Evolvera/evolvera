@@ -121,6 +121,7 @@ Account selection in the actual launcher has a separate activation process from 
 | [Installation and operation](docs/setup.md) | Full setup, updates, daily use, compatibility, and troubleshooting. |
 | [Accounts and sessions](docs/auth-only-accounts.md) | Managed launcher, credentials, and per-session account binding. |
 | [OpenGateway](docs/opengateway.md) | Native API-key login, model discovery, and protocol compatibility. |
+| [Gateway connector](docs/gateway.md) | Default and corporate installation, `/gateway` commands, logout versus revocation, contract errors, compatibility, and support. |
 | [Safe updates](skills/self-update/SKILL.md) | Isolated preparation, compatibility checks, activation, and recovery boundaries. |
 | [Terminal artwork](docs/terminal-art.md) | Visual identity, rendering, and preview. |
 | [Engineering principles](ENGINEERING.md) | Project technical conventions. |

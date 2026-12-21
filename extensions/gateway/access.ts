@@ -1,6 +1,7 @@
 import { GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID } from "./contract.js";
 import type { GatewayInferenceDiagnostic } from "./inference-state.js";
 import { gatewayPolicyActive } from "./delegation.js";
+import { gatewayCorporateProfileActive, gatewayCorporateProfileRepairGuidance, readGatewayCorporateProfile } from "./corporate-profile.js";
 
 const VIRTUAL_MODEL_API = "pi-virtual";
 const ALTERNATIVE_PLAN_SYMBOL = Symbol.for("pi.gateway.alternativePlans");
@@ -64,10 +65,11 @@ export function classifyGatewayFallback(message: GatewayFallbackMessage | undefi
   return "terminal";
 }
 
-/** Operator-configured corporate destination. */
+/** Operator-configured Gateway destination: the corporate profile or the explicit PI_GATEWAY_URL override. */
 export function gatewayModeConfigured(env: Record<string, string | undefined> = process.env): boolean {
   const value = env[GATEWAY_ENV_URL];
-  return typeof value === "string" && value.trim().length > 0;
+  if (typeof value === "string" && value.trim().length > 0) return true;
+  return gatewayCorporateProfileActive();
 }
 
 /** Physical Gateway catalog routes published in the model registry, never virtual entries. */
@@ -184,5 +186,6 @@ export async function refreshGatewayCatalog(registry: GatewayRegistryLike | unde
 
 export function gatewayAccessBlockedMessage(detail: string): string {
   const suffix = detail ? ` ${detail}` : "";
-  return `Gateway access is configured but no authorized Gateway route is available.${suffix} Direct providers stay unused while Gateway access applies; run /gateway login or /gateway refresh, then retry.`;
+  const repair = readGatewayCorporateProfile().status === "invalid" ? ` ${gatewayCorporateProfileRepairGuidance()}` : "";
+  return `Gateway access is configured but no authorized Gateway route is available.${suffix} Direct providers stay unused while Gateway access applies; run /gateway login or /gateway refresh, then retry.${repair}`;
 }

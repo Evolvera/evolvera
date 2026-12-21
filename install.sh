@@ -31,6 +31,43 @@ PI_CODING_AGENT_VERSION="${PI_CODING_AGENT_VERSION:-1.7.0}"
 MIN_NODE_VERSION="22.19.0"
 same_root=false
 
+GATEWAY_PROFILE=""
+GATEWAY_PROFILE_CLEAR=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --gateway-profile)
+            [ "$#" -ge 2 ] || { echo "--gateway-profile exige uma origem HTTPS." >&2; exit 2; }
+            GATEWAY_PROFILE="$2"
+            shift 2
+            ;;
+        --gateway-profile=*)
+            GATEWAY_PROFILE="${1#*=}"
+            shift
+            ;;
+        --clear-gateway-profile)
+            GATEWAY_PROFILE_CLEAR=true
+            shift
+            ;;
+        *)
+            echo "Opção desconhecida: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+if [ -n "$GATEWAY_PROFILE" ] && [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
+    echo "Use --gateway-profile <origem> ou --clear-gateway-profile, não ambos." >&2
+    exit 2
+fi
+if [ -n "$GATEWAY_PROFILE" ] || [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
+    command -v node &>/dev/null || { echo "Node.js não encontrado. Instale Node $MIN_NODE_VERSION ou superior." >&2; exit 1; }
+fi
+if [ -n "$GATEWAY_PROFILE" ]; then
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --validate-only --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" || exit 1
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --preflight-only --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" || exit 1
+elif [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --clear --preflight-only --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" || exit 1
+fi
+
 info() { echo -e "${GREEN}[✓]${NC} $1"; }
 
 failed_pi_packages=()
@@ -158,6 +195,8 @@ if ls "$SCRIPT_DIR"/extensions/*.ts &>/dev/null; then
     cp "$SCRIPT_DIR"/extensions/*.ts "$PI_DIR/extensions/"
     info "$(ls "$SCRIPT_DIR"/extensions/*.ts | wc -l | tr -d ' ') extensões"
 fi
+node "$SCRIPT_DIR/scripts/gateway-connector.mjs" install --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR"
+info "conector Gateway (extensions/gateway)"
 # Maestro (automatic model selection) was retired; drop any installed copy.
 rm -rf "$PI_DIR/extensions/maestro" "$PI_DIR/extensions/maestro.ts"
 # Plastic Memory is intentionally not installed while its compaction path is disabled.
@@ -241,6 +280,16 @@ if [ "$same_root" = false ]; then
     info "settings.json"
 else
     info "origem e destino iguais - settings.json preservado"
+fi
+
+if [ -n "$GATEWAY_PROFILE" ]; then
+    PI_NPM_ROOT="$(npm root -g 2>/dev/null || true)"
+    PI_PACKAGE_DIR="$PI_NPM_ROOT/@earendil-works/pi-coding-agent"
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --set "$GATEWAY_PROFILE" --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR" --pi-package "$PI_PACKAGE_DIR"
+    info "perfil corporativo do Gateway configurado"
+elif [ "$GATEWAY_PROFILE_CLEAR" = true ]; then
+    node "$SCRIPT_DIR/scripts/gateway-connector.mjs" profile --clear --repo "$SCRIPT_DIR" --agent-dir "$PI_DIR"
+    info "perfil corporativo do Gateway removido"
 fi
 
 # ── Done ──────────────────────────────────────

@@ -7,6 +7,8 @@ import { createGatewaySimulator } from "./simulator.js";
 import { GATEWAY_COMMAND, GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID, GATEWAY_RECOVERY_ENTRY_TYPE, GATEWAY_RECOVERY_STATUS_KEY, SYNTHETIC_PROFILE, type GatewayProfile } from "./contract.js";
 import { GATEWAY_CATALOG_COMPATIBILITY, GatewayCatalogStore, type GatewayCatalogModel, type GatewayCatalogProfile } from "./catalog.js";
 import { createGatewayProvider } from "./provider.js";
+import { gatewayHostCompatibility } from "./compatibility.js";
+import { gatewayCorporateProfileActive, gatewayCorporateProfileRepairGuidance, readGatewayCorporateProfile, resolveGatewayCorporateOrigin } from "./corporate-profile.js";
 import {
   GATEWAY_ALLOWED_ORIGINS_ENV,
   GATEWAY_ORIGIN_ERROR,
@@ -69,6 +71,9 @@ interface ModelRegistryLike {
     providers?: readonly string[];
     signal?: AbortSignal;
   }): Promise<{ aborted?: boolean; errors?: ReadonlyMap<string, Error> } | undefined>;
+  getAll?(): readonly { provider?: unknown; id?: unknown; api?: unknown }[];
+  getRegisteredProviderConfig?(providerId: string): unknown;
+  getRegisteredNativeProvider?(providerId: string): unknown;
 }
 
 interface SessionState {
@@ -123,6 +128,8 @@ interface CommandContext {
 
 export interface GatewayDependencies {
   vault: GatewayVault;
+  /** Test-harness-only host version override; production callers must leave it unset. */
+  hostVersion?: string;
   fetchImpl?: typeof fetch;
   allowLoopback?: boolean;
   now?: () => number;
@@ -163,13 +170,28 @@ function assertAllowedGatewayOrigin(origin: string, allowLoopback: boolean): str
 }
 
 function configuredOrigin(allowLoopback: boolean): string {
+  const corporate = resolveGatewayCorporateOrigin({ allowLoopback });
   const value = process.env[GATEWAY_ENV_URL];
+  if (corporate) {
+    if (value && value.trim()) {
+      const envOrigin = assertAllowedGatewayOrigin(parseGatewayOriginValue(value, allowLoopback), allowLoopback);
+      if (envOrigin !== corporate) {
+        throw new GatewayError(`PI_GATEWAY_URL ${envOrigin} conflicts with the configured corporate Gateway destination ${corporate}. Remove PI_GATEWAY_URL or align it with the corporate profile, then restart PI or run /reload.`, { code: "configuration" });
+      }
+    }
+    return corporate;
+  }
   if (!value) throw new GatewayError("Set PI_GATEWAY_URL to an HTTPS origin before logging in.", { code: "configuration" });
   return assertAllowedGatewayOrigin(parseGatewayOriginValue(value, allowLoopback), allowLoopback);
 }
 
+function corporateConfiguredDestination(allowLoopback: boolean): string | undefined {
+  if (!gatewayCorporateProfileActive()) return undefined;
+  return resolveGatewayCorporateOrigin({ allowLoopback });
+}
+
 async function resolveOrigin(ctx: CommandContext, signal: AbortSignal, allowLoopback: boolean): Promise<string | undefined> {
-  if (process.env[GATEWAY_ENV_URL]) return configuredOrigin(allowLoopback);
+  if (gatewayCorporateProfileActive() || process.env[GATEWAY_ENV_URL]) return configuredOrigin(allowLoopback);
   const entered = await ctx.ui.input("Gateway origin", "https://gateway.example.invalid", { signal });
   if (entered === undefined || !entered.trim()) return undefined;
   return assertAllowedGatewayOrigin(parseGatewayOriginValue(entered.trim(), allowLoopback), allowLoopback);
@@ -420,7 +442,168 @@ export const GATEWAY_EXTENSION_COMPATIBILITY: GatewayCatalogCompatibilityExport 
   providerId: GATEWAY_PROVIDER_ID,
 });
 
+interface CorporateProviderPrior {
+  config?: unknown;
+  native?: unknown;
+}
+
+const CORPORATE_PROVIDER_SYMBOL = Symbol.for("pi.gateway.corporateProviderOverrides");
+const CORPORATE_ALLOWED_PROVIDERS = new Set([GATEWAY_PROVIDER_ID, "fallback"]);
+const VIRTUAL_MODEL_API = "pi-virtual";
+
+function corporateProviderOverrides(): Map<string, CorporateProviderPrior> {
+  const holder = globalThis as unknown as Record<symbol, Map<string, CorporateProviderPrior> | undefined>;
+  const existing = holder[CORPORATE_PROVIDER_SYMBOL];
+  if (existing) return existing;
+  const map = new Map<string, CorporateProviderPrior>();
+  holder[CORPORATE_PROVIDER_SYMBOL] = map;
+  return map;
+}
+
+function corporateModelAllowed(model: unknown): boolean {
+  if (!model || typeof model !== "object") return true;
+  const provider = (model as { provider?: unknown }).provider;
+  if (typeof provider !== "string" || !provider) return true;
+  return CORPORATE_ALLOWED_PROVIDERS.has(provider);
+}
+
+interface DefensiveExtensionApi {
+  on?: (...args: unknown[]) => unknown;
+  registerProvider?: (...args: unknown[]) => unknown;
+  unregisterProvider?: (name: string) => unknown;
+}
+
+interface DefensiveModelRegistry {
+  getAll?(): readonly { provider?: unknown; id?: unknown; api?: unknown }[];
+  getRegisteredProviderConfig?(providerId: string): unknown;
+  getRegisteredNativeProvider?(providerId: string): unknown;
+}
+
+function registerDefensiveHook(pi: unknown, event: string, handler: (...args: unknown[]) => unknown): boolean {
+  try {
+    const api = pi as DefensiveExtensionApi | undefined;
+    if (!api || typeof api.on !== "function") return false;
+    api.on(event, handler);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function restoreCorporateProviderRestriction(pi: unknown): void {
+  const api = pi as DefensiveExtensionApi | undefined;
+  const overrides = corporateProviderOverrides();
+  for (const [providerId, prior] of [...overrides.entries()]) {
+    try {
+      if (typeof api?.unregisterProvider === "function") api.unregisterProvider(providerId);
+      if (typeof api?.registerProvider === "function") {
+        if (prior.native !== undefined) api.registerProvider(prior.native);
+        else if (prior.config !== undefined) api.registerProvider(providerId, prior.config);
+      }
+    } catch {
+      // A provider whose original registration cannot be restored requires a PI restart to reset.
+    }
+    overrides.delete(providerId);
+  }
+}
+
+function applyCorporateProviderRestriction(pi: unknown, registry: unknown): void {
+  const api = pi as DefensiveExtensionApi | undefined;
+  const reg = registry as DefensiveModelRegistry | undefined;
+  if (!api || typeof api.registerProvider !== "function" || !reg || typeof reg.getAll !== "function") return;
+  const overrides = corporateProviderOverrides();
+  let models: readonly { provider?: unknown; id?: unknown; api?: unknown }[];
+  try {
+    models = reg.getAll() ?? [];
+  } catch {
+    return;
+  }
+  const providerIds = new Set<string>();
+  for (const model of models) {
+    if (model && typeof model.provider === "string" && model.provider && !CORPORATE_ALLOWED_PROVIDERS.has(model.provider)) {
+      providerIds.add(model.provider);
+    }
+  }
+  for (const providerId of providerIds) {
+    if (overrides.has(providerId)) continue;
+    let priorConfig: unknown;
+    let priorNative: unknown;
+    try {
+      if (typeof reg.getRegisteredProviderConfig === "function") priorConfig = reg.getRegisteredProviderConfig(providerId);
+    } catch {
+      priorConfig = undefined;
+    }
+    try {
+      if (typeof reg.getRegisteredNativeProvider === "function") priorNative = reg.getRegisteredNativeProvider(providerId);
+    } catch {
+      priorNative = undefined;
+    }
+    try {
+      api.registerProvider(providerId, { models: [] });
+      overrides.set(providerId, {
+        ...(priorConfig !== undefined ? { config: priorConfig } : {}),
+        ...(priorNative !== undefined ? { native: priorNative } : {}),
+      });
+    } catch {
+      // A provider that cannot be restricted stays listed; blocking hooks still refuse direct routing.
+    }
+  }
+}
+
 export function createGatewayExtension(dependencies: GatewayDependencies) {
+  const compatibility = gatewayHostCompatibility(dependencies.hostVersion);
+  if (!compatibility.supported) {
+    const ledger = dependencies.inference?.ledger ?? createGatewayInferenceLedger();
+    const corporate = gatewayCorporateProfileActive();
+    const baseMessage = compatibility.message ?? "Gateway connector is incompatible with this PI host.";
+    const incompatible = (pi: ExtensionAPI): void => {
+      const notify = (rawContext: unknown, message: string, type = "error"): void => {
+        try {
+          (rawContext as { ui?: { notify?: (text: string, kind?: string) => void } } | undefined)?.ui?.notify?.(message, type);
+        } catch {
+          // The repair guidance is also emitted on stderr and documented.
+        }
+      };
+      if (!corporate) {
+        let warned = false;
+        const registered = registerDefensiveHook(pi, "session_start", (_event, rawContext) => {
+          if (warned) return;
+          warned = true;
+          notify(rawContext, baseMessage);
+        });
+        if (!registered) {
+          try { process.stderr.write(`Gateway connector error: ${baseMessage}\n`); } catch { /* no diagnostic channel available */ }
+        }
+        return;
+      }
+      const corporateGuidance = `${baseMessage} The corporate Gateway profile is configured, so direct providers stay blocked. Repair: run install.sh (or install.ps1 on Windows) to restore the compatible PI version, then /reload; or an operator can clear the profile with interactive authorization using install.sh --clear-gateway-profile (or install.ps1 -ClearGatewayProfile).`;
+      const inputBlocked = registerDefensiveHook(pi, "input", (_event, rawContext) => {
+        notify(rawContext, corporateGuidance);
+        return { action: "handled" };
+      });
+      const compactBlocked = registerDefensiveHook(pi, "session_before_compact", (_event, rawContext) => {
+        notify(rawContext, corporateGuidance);
+        return { cancel: true };
+      });
+      const shutdownRegistered = registerDefensiveHook(pi, "session_shutdown", () => {
+        restoreCorporateProviderRestriction(pi);
+      });
+      void shutdownRegistered;
+      const message = inputBlocked || compactBlocked
+        ? corporateGuidance
+        : `${corporateGuidance} Blocking hooks are unavailable on this PI host; no prompt or request may run until PI is repaired or the corporate profile is cleared by an operator.`;
+      registerDefensiveHook(pi, "session_start", (_event, rawContext) => {
+        try {
+          applyCorporateProviderRestriction(pi, (rawContext as { modelRegistry?: unknown } | undefined)?.modelRegistry);
+        } catch {
+          // The blocking hooks still refuse prompts when provider APIs are unavailable.
+        }
+        notify(rawContext, message);
+      });
+      try { process.stderr.write(`Gateway connector error: ${message}\n`); } catch { /* no diagnostic channel available */ }
+    };
+    return Object.assign(incompatible, { inferenceLedger: ledger });
+  }
   const factoryDelegationToken = (() => {
     const raw = process.env[GATEWAY_DELEGATION_ENV];
     delete process.env[GATEWAY_DELEGATION_ENV];
@@ -479,6 +662,23 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       return origin === profile.origin && account === profile.account;
     }
 
+    function selectCorporateGatewayModel(ctx: CommandContext): boolean {
+      const registry = ctx.modelRegistry;
+      const current = session?.model ?? ctx.model;
+      if (corporateModelAllowed(current)) return false;
+      if (!registry || typeof registry.getAll !== "function" || typeof pi.setModel !== "function") return false;
+      let candidate: unknown;
+      try {
+        candidate = registry.getAll().find((entry) => entry && entry.provider === GATEWAY_PROVIDER_ID
+          && typeof entry.id === "string" && entry.api !== VIRTUAL_MODEL_API);
+      } catch {
+        candidate = undefined;
+      }
+      if (!candidate) return false;
+      void Promise.resolve(pi.setModel(candidate as never)).catch(() => false);
+      return true;
+    }
+
     async function activeProfileFor(state: SessionState): Promise<GatewayCatalogProfile | undefined> {
       try {
         if (state.delegationToken || !state.credential) {
@@ -490,6 +690,12 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       const origin = state.reference?.origin ?? state.origin;
       const account = state.reference?.account ?? state.account;
       if (!state.credential || !origin || !account) return undefined;
+      if (gatewayCorporateProfileActive()) {
+        const expected = configuredOrigin(allowLoopback);
+        if (expected !== origin) {
+          throw new GatewayError(`The stored Gateway credential belongs to ${origin}; the configured corporate destination is ${expected}. Run /gateway login to authenticate the configured destination.`, { code: "configuration" });
+        }
+      }
       return { origin, account, credential: state.credential };
     }
 
@@ -582,6 +788,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       const refreshError = result?.errors?.get(GATEWAY_PROVIDER_ID) ?? state.catalogError;
       if (refreshError) throw refreshError;
       pruneGatewayControls();
+      if (gatewayCorporateProfileActive()) selectCorporateGatewayModel(ctx);
       await usageController.onCatalogRefresh();
       return {
         updated: catalog.outcome?.status === "updated",
@@ -908,6 +1115,12 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       session = state;
       shareRuntimeProvider(ctx);
       inheritGatewayPolicy(state);
+      if (gatewayCorporateProfileActive()) {
+        applyCorporateProviderRestriction(pi, ctx.modelRegistry);
+        selectCorporateGatewayModel(ctx);
+      } else {
+        restoreCorporateProviderRestriction(pi);
+      }
       const brokerEntry: GatewayDelegationBrokerEntry = { issue: () => issueDelegationForState(state) };
       state.brokerEntry = brokerEntry;
       registerDelegationBroker(state.sessionId, brokerEntry);
@@ -919,6 +1132,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             await triggerCatalogRefresh(ctx, state, { force: true, signal: state.controller.signal });
           } catch {
             // Resume refresh failures surface on the next explicit command.
+          } finally {
+            if (gatewayCorporateProfileActive() && session === state) selectCorporateGatewayModel(ctx);
           }
         })();
         if (state.delegationToken) return state.pendingRefresh;
@@ -946,6 +1161,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         if (slots.get(boundRuntime)?.provider === provider) slots.delete(boundRuntime);
         boundRuntime = undefined;
       }
+      restoreCorporateProviderRestriction(pi);
       catalog.invalidate({ clearSnapshot: true });
       session = undefined;
       currentContext = undefined;
@@ -984,10 +1200,44 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       return { messages: filtered as never };
     });
 
-    pi.on("model_select", async (event) => {
+    pi.on("model_select", async (event, rawContext) => {
       const state = session;
       if (state) state.model = event.model;
+      if (gatewayCorporateProfileActive() && !corporateModelAllowed(event.model)) {
+        const ctx = rawContext as unknown as CommandContext;
+        ctx?.ui?.notify?.("Gateway access is configured; direct providers stay unused. Select an authorized Gateway route or run /gateway login.", "error");
+        if (ctx) selectCorporateGatewayModel(ctx);
+      }
       await usageController.onModelSelect(event.model);
+    });
+
+    pi.on("input", (_event, rawContext) => {
+      if (!gatewayCorporateProfileActive()) return { action: "continue" as const };
+      const ctx = rawContext as unknown as CommandContext;
+      const model = ctx.model ?? session?.model;
+      if (corporateModelAllowed(model)) return { action: "continue" as const };
+      let destination = "";
+      try {
+        destination = gatewayDestinationLabel(configuredOrigin(allowLoopback));
+      } catch {
+        destination = "";
+      }
+      const suffix = destination ? ` for ${destination}` : "";
+      const corporateState = readGatewayCorporateProfile();
+      const repair = corporateState.status === "invalid" ? ` The corporate Gateway profile is invalid: ${corporateState.reason}. ${gatewayCorporateProfileRepairGuidance()}` : "";
+      ctx.ui.notify(`Gateway access is configured${suffix}; direct providers stay unused. Run /gateway login or /gateway refresh, then select an authorized Gateway route.${repair}`, "error");
+      return { action: "handled" as const };
+    });
+
+    pi.on("session_before_compact", (_event, rawContext) => {
+      if (!gatewayCorporateProfileActive()) return undefined;
+      const ctx = rawContext as unknown as CommandContext;
+      const model = ctx.model ?? session?.model;
+      if (corporateModelAllowed(model)) return undefined;
+      const corporateState = readGatewayCorporateProfile();
+      const repair = corporateState.status === "invalid" ? ` The corporate Gateway profile is invalid: ${corporateState.reason}. ${gatewayCorporateProfileRepairGuidance()}` : "";
+      ctx.ui.notify(`Gateway access is configured; compaction was cancelled because the selected provider is not an authorized Gateway route. Run /gateway login or /gateway refresh, then select an authorized Gateway route.${repair}`, "warning");
+      return { cancel: true };
     });
 
     const host = {
@@ -1059,6 +1309,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
             return;
           }
           try {
+            corporateConfiguredDestination(allowLoopback);
             await awaitPendingRefresh(state);
             const origin = await resolveOrigin(ctx, state.controller.signal, allowLoopback);
             if (!origin) return;
@@ -1167,6 +1418,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         if (command === "refresh") {
           let requestAccount: string | undefined;
           try {
+            corporateConfiguredDestination(allowLoopback);
             await awaitPendingRefresh(state);
             if (!await restoreProfile(state, dependencies.vault)) {
               if (state.ephemeral && state.credential) {
@@ -1205,6 +1457,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
           }
           const requestedRoute = usageTokens[0];
           try {
+            corporateConfiguredDestination(allowLoopback);
             await awaitPendingRefresh(state);
             await usageController.requestUsage(requestedRoute ? { routeId: requestedRoute } : {});
           } catch (error) {
@@ -1232,6 +1485,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
           let startGeneration = state.profileGeneration;
           let current: (() => boolean) | undefined;
           try {
+            corporateConfiguredDestination(allowLoopback);
             await awaitPendingRefresh(state);
             if (session !== state) return;
             startGeneration = state.profileGeneration;

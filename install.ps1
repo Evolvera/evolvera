@@ -5,7 +5,9 @@ param(
     [switch]$PrepareUsuarioEntry,
     [string]$UsuarioBinDir,
     [string]$UsuarioSdkRoot,
-    [string]$UsuarioNodePath
+    [string]$UsuarioNodePath,
+    [string]$GatewayProfile,
+    [switch]$ClearGatewayProfile
 )
 
 if ($PrepareUsuarioEntry) {
@@ -80,6 +82,40 @@ if (
 }
 
 $sameRoot = $false
+
+function Assert-GatewayOperatorConsole($action) {
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+        throw ("Operador interativo necessario para " + $action + " o perfil corporativo do Gateway (Console/UserInteractive com stdin e stdout interativos).")
+    }
+}
+
+if ($GatewayProfile -and $ClearGatewayProfile) {
+    throw "Use -GatewayProfile <origem> ou -ClearGatewayProfile, nao ambos."
+}
+if ($GatewayProfile -or $ClearGatewayProfile) {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) { throw "Node.js nao encontrado. Instale Node 22.19.0 ou superior." }
+}
+$gwExistingProfile = Join-Path $PI_DIR "gateway\corporate-profile.json"
+$gwExistingMarker = Join-Path $PI_DIR "gateway\corporate-profile.marker"
+$gwConfigured = (Test-Path $gwExistingProfile) -or (Test-Path $gwExistingMarker)
+if ($GatewayProfile) {
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --set $GatewayProfile --validate-only --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Destino do perfil corporativo do Gateway recusado." }
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --set $GatewayProfile --preflight-only --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Troca do perfil corporativo do Gateway recusada." }
+} elseif ($ClearGatewayProfile) {
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --clear --preflight-only --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Limpeza do perfil corporativo do Gateway recusada." }
+}
+if ($ClearGatewayProfile -and $gwConfigured) { Assert-GatewayOperatorConsole "limpar" }
+if ($GatewayProfile -and $gwConfigured) {
+    $sameDestEarly = $false
+    if ((Test-Path $gwExistingProfile) -and (Test-Path $gwExistingMarker)) {
+        try { $sameDestEarly = ((Get-Content $gwExistingProfile -Raw | ConvertFrom-Json).origin -eq $GatewayProfile) } catch { $sameDestEarly = $false }
+    }
+    if (-not $sameDestEarly) { Assert-GatewayOperatorConsole "trocar" }
+}
 
 # -- PI ---------------------------------------------------
 Step "Verificando PI"
@@ -226,6 +262,9 @@ if (-not $sameRoot) {
         Remove-Item (Join-Path $dest "maestro") -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item (Join-Path $dest "maestro.ts") -Force -ErrorAction SilentlyContinue
     }
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") install --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar o conector Gateway." }
+    Info "conector Gateway (extensions\gateway)"
     # Plastic Memory is intentionally not installed while its compaction path is disabled.
     # Its project-memory bridge imports that tree, so neither may remain installed alone.
     Remove-Item (Join-Path $PI_DIR "extensions\project-memory.ts") -Force -ErrorAction SilentlyContinue
@@ -338,6 +377,31 @@ if (-not $sameRoot) {
     Info "settings.json"
 } else {
     Info "origem e destino iguais - settings.json preservado"
+}
+
+if ($GatewayProfile) {
+    $existingProfile = Join-Path $PI_DIR "gateway\corporate-profile.json"
+    $existingMarker = Join-Path $PI_DIR "gateway\corporate-profile.marker"
+    $existingConfigured = (Test-Path $existingProfile) -or (Test-Path $existingMarker)
+    $sameDestination = $false
+    if ($existingConfigured -and (Test-Path $existingProfile) -and (Test-Path $existingMarker)) {
+        try { $sameDestination = ((Get-Content $existingProfile -Raw | ConvertFrom-Json).origin -eq $GatewayProfile) } catch { $sameDestination = $false }
+    }
+    if ($existingConfigured -and -not $sameDestination) { Assert-GatewayOperatorConsole "trocar" }
+    $piHostDir = $null
+    if ($globalRoot) { $piHostDir = Join-Path $globalRoot.Trim() "@earendil-works\pi-coding-agent" }
+    $profileArgs = @((Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs"), "profile", "--set", $GatewayProfile, "--repo", $SCRIPT_DIR, "--agent-dir", $PI_DIR)
+    if ($piHostDir) { $profileArgs += @("--pi-package", $piHostDir) }
+    & node @profileArgs
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao gravar o perfil corporativo do Gateway." }
+    Info "perfil corporativo do Gateway configurado"
+} elseif ($ClearGatewayProfile) {
+    if ((Test-Path (Join-Path $PI_DIR "gateway\corporate-profile.json")) -or (Test-Path (Join-Path $PI_DIR "gateway\corporate-profile.marker"))) {
+        Assert-GatewayOperatorConsole "limpar"
+    }
+    & node (Join-Path $SCRIPT_DIR "scripts\gateway-connector.mjs") profile --clear --repo $SCRIPT_DIR --agent-dir $PI_DIR
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao remover o perfil corporativo do Gateway." }
+    Info "perfil corporativo do Gateway removido"
 }
 
 # -- Done -------------------------------------------------

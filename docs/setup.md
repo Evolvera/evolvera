@@ -127,7 +127,7 @@ Os instaladores:
 2. install the configured version of `@earendil-works/pi-coding-agent`;
 3. create the runtime directories;
 4. copy the versioned configuration to `~/.pi/agent`;
-5. copy agents, skills, regular extensions, and themes; `extensions/plastic-memory/` is not installed while its compaction path is disabled; copy the event relay and `notify-conductor` to `~/.pi/agent/bin` (the existing `$PI_DIR/bin` destination) on non-same-root installs;
+5. copy agents, skills, regular extensions, and themes; `extensions/plastic-memory/` is not installed while its compaction path is disabled; synchronize the versioned `extensions/gateway/` connector directory through `scripts/gateway-connector.mjs` so PI discovers it once on clean installs and updates; copy the event relay and `notify-conductor` to `~/.pi/agent/bin` (the existing `$PI_DIR/bin` destination) on non-same-root installs;
 6. install only the configured PI packages (Goal Mode and helper integrations); the configuration template does not enable `plastic-memory` or `pi-observational-memory`;
 7. create `mcp.json` from `config/mcp.json` only if it does not already exist (the template declares the Blender MCP server);
 8. write `settings.json` last, after all resources have been prepared. The template sets `compaction.reserveTokens: 65536` to begin compaction with more headroom before the output limit.
@@ -227,12 +227,23 @@ During the transition, `install.sh` (Linux/macOS) and `install.ps1` (Windows) st
 
 In that case, preserve campaign data in `.pi/flow`; it is not the legacy skill. Also preserve the legacy directory and move it manually outside the skill-discovery tree, for example to a backup folder outside `~/.pi/agent/skills` (or `$HOME\.pi\agent\skills` on Windows). No installer automatically deletes or moves this directory. Then rerun your platform's installer.
 
+### Gateway Connector and Corporate Profile
+
+The installed `extensions/gateway/` connector adds the `gateway` provider and the `/gateway` command without changing existing providers or personal credentials. A default installation creates no corporate profile and keeps direct providers working as before.
+
+The operator enables corporate mode explicitly with `./install.sh --gateway-profile https://gateway.example.invalid` (or `-GatewayProfile` on PowerShell). The destination must be a trusted HTTPS origin without path, query, credentials, IP literal, or `localhost`, and must match `PI_GATEWAY_ALLOWED_ORIGINS` when that variable is set. The installer refuses to configure the profile unless the PI host exposes the blocking input and compaction hooks. The profile is stored at `<agent dir>/gateway/corporate-profile.json` (`0600`) together with a durable `corporate-profile.marker` (`0600`, destination hash); if the marker exists while the profile is missing, invalid, or tampered, corporate restrictions stay active and repair guidance is shown instead of returning to the default mode. Reinstalling without flags preserves the profile and marker. Invalid destinations fail before anything is written.
+
+Clearing or switching the operator profile requires interactive operator authorization on a real TTY with an exact confirmation phrase naming the current destination (`CLEAR GATEWAY PROFILE <origin>` or `REPLACE GATEWAY PROFILE <origin> WITH <new origin>`); without a TTY, with a wrong phrase, from a PI session/subprocess environment, or with PI as parent process the command refuses and changes nothing. No PI command or tool clears or switches the operator profile.
+
+In corporate mode the connector restricts model choice, fallback, delegated sub-sessions, and request resumption to authorized Gateway routes, hides direct providers for the session without deleting personal credentials, and fails closed when the Gateway is offline or the credential was revoked, including in PI subprocesses sharing the agent directory. `/gateway logout` is local only and keeps the operator profile; revocation is server-side. Without a corporate profile an incompatible PI host version deactivates the connector with repair guidance while leaving direct providers available; with a corporate profile configured the connector fails closed, blocks direct prompts and compaction, and shows explicit repair guidance. The [Gateway connector guide](gateway.md) documents onboarding, `/gateway login`, `status`, `refresh`, `usage`, and `logout`, logout versus revocation, identity switching, contract errors, version compatibility, and support.
+
 ### What Is Preserved
 
 - local authentication;
 - sessions and history;
 - runtime files without a name collision;
-- `~/.pi/agent/mcp.json` if it already exists.
+- `~/.pi/agent/mcp.json` if it already exists;
+- the Gateway device credential in the native vault and the operator corporate profile unless explicitly cleared.
 
 This means changing `config/mcp.json` does not automatically replace the MCP configuration of an existing installation. Update that file deliberately in the runtime.
 
@@ -533,6 +544,7 @@ This harness version includes the skill and policy verified **statically** (skil
 | Command | Usage |
 |---|---|
 | `/login` | Authenticate or select a provider/model. |
+| `/gateway login` / `status` / `refresh` / `usage` / `logout` | Connect PI to the configured Gateway, check identity and catalog state, refresh the authorized catalog, read balance and quota, or disconnect locally. A configured corporate profile restricts routes to authorized Gateway routes. See the [Gateway connector guide](gateway.md). |
 | `/persist on` / `off` / `status` | Persistent reasoning for the GPT-6.3 Astra, saved as `persistentReasoning` in `settings.json` and off by default. While on, every request to `openai/gpt-6.3-astra` is rewritten to `reasoning.experimental.persistent.deadline: "24h"` with the hosted `clock` tool, `background: true`, and `reasoning.encrypted_content`; the fixed `reasoning` effort is dropped because the API rejects both in one request, and a mid-run `configuration_update` that carries an effort is rewritten into a deadline renewal instead of re-enabling the fixed mode. Astra can then work toward a goal for up to 24 hours per turn, so latency and cost follow the time actually spent. The extension cancels the still-running background response when a turn is aborted, and turns an expired deadline (`reasoning_deadline_exceeded`) into an explanation instead of a bare error. Only this model accepts the mode; other models keep their configured effort. Long turns may also need `httpIdleTimeoutMs: "disabled"`. See [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning). |
 | `/reload` | Reload configuration, agents, skills, and extensions after changes. |
 | `/communication-mode` | Select the communication style (default, default+caveman, or caveman). |
