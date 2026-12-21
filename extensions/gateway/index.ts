@@ -8,7 +8,7 @@ import { GATEWAY_COMMAND, GATEWAY_ENV_URL, GATEWAY_PROVIDER_ID, GATEWAY_RECOVERY
 import { GATEWAY_CATALOG_COMPATIBILITY, GatewayCatalogStore, type GatewayCatalogModel, type GatewayCatalogProfile } from "./catalog.js";
 import { createGatewayProvider } from "./provider.js";
 import { gatewayHostCompatibility } from "./compatibility.js";
-import { gatewayCorporateProfileActive, resolveGatewayCorporateOrigin } from "./corporate-profile.js";
+import { gatewayCorporateProfileActive, gatewayCorporateProfileRepairGuidance, readGatewayCorporateProfile, resolveGatewayCorporateOrigin } from "./corporate-profile.js";
 import {
   GATEWAY_ALLOWED_ORIGINS_ENV,
   GATEWAY_ORIGIN_ERROR,
@@ -467,21 +467,140 @@ function corporateModelAllowed(model: unknown): boolean {
   return CORPORATE_ALLOWED_PROVIDERS.has(provider);
 }
 
+interface DefensiveExtensionApi {
+  on?: (...args: unknown[]) => unknown;
+  registerProvider?: (...args: unknown[]) => unknown;
+  unregisterProvider?: (name: string) => unknown;
+}
+
+interface DefensiveModelRegistry {
+  getAll?(): readonly { provider?: unknown; id?: unknown; api?: unknown }[];
+  getRegisteredProviderConfig?(providerId: string): unknown;
+  getRegisteredNativeProvider?(providerId: string): unknown;
+}
+
+function registerDefensiveHook(pi: unknown, event: string, handler: (...args: unknown[]) => unknown): boolean {
+  try {
+    const api = pi as DefensiveExtensionApi | undefined;
+    if (!api || typeof api.on !== "function") return false;
+    api.on(event, handler);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function restoreCorporateProviderRestriction(pi: unknown): void {
+  const api = pi as DefensiveExtensionApi | undefined;
+  const overrides = corporateProviderOverrides();
+  for (const [providerId, prior] of [...overrides.entries()]) {
+    try {
+      if (typeof api?.unregisterProvider === "function") api.unregisterProvider(providerId);
+      if (typeof api?.registerProvider === "function") {
+        if (prior.native !== undefined) api.registerProvider(prior.native);
+        else if (prior.config !== undefined) api.registerProvider(providerId, prior.config);
+      }
+    } catch {
+      // A provider whose original registration cannot be restored requires a PI restart to reset.
+    }
+    overrides.delete(providerId);
+  }
+}
+
+function applyCorporateProviderRestriction(pi: unknown, registry: unknown): void {
+  const api = pi as DefensiveExtensionApi | undefined;
+  const reg = registry as DefensiveModelRegistry | undefined;
+  if (!api || typeof api.registerProvider !== "function" || !reg || typeof reg.getAll !== "function") return;
+  const overrides = corporateProviderOverrides();
+  let models: readonly { provider?: unknown; id?: unknown; api?: unknown }[];
+  try {
+    models = reg.getAll() ?? [];
+  } catch {
+    return;
+  }
+  const providerIds = new Set<string>();
+  for (const model of models) {
+    if (model && typeof model.provider === "string" && model.provider && !CORPORATE_ALLOWED_PROVIDERS.has(model.provider)) {
+      providerIds.add(model.provider);
+    }
+  }
+  for (const providerId of providerIds) {
+    if (overrides.has(providerId)) continue;
+    let priorConfig: unknown;
+    let priorNative: unknown;
+    try {
+      if (typeof reg.getRegisteredProviderConfig === "function") priorConfig = reg.getRegisteredProviderConfig(providerId);
+    } catch {
+      priorConfig = undefined;
+    }
+    try {
+      if (typeof reg.getRegisteredNativeProvider === "function") priorNative = reg.getRegisteredNativeProvider(providerId);
+    } catch {
+      priorNative = undefined;
+    }
+    try {
+      api.registerProvider(providerId, { models: [] });
+      overrides.set(providerId, {
+        ...(priorConfig !== undefined ? { config: priorConfig } : {}),
+        ...(priorNative !== undefined ? { native: priorNative } : {}),
+      });
+    } catch {
+      // A provider that cannot be restricted stays listed; blocking hooks still refuse direct routing.
+    }
+  }
+}
+
 export function createGatewayExtension(dependencies: GatewayDependencies) {
   const compatibility = gatewayHostCompatibility(dependencies.hostVersion);
   if (!compatibility.supported) {
     const ledger = dependencies.inference?.ledger ?? createGatewayInferenceLedger();
+    const corporate = gatewayCorporateProfileActive();
+    const baseMessage = compatibility.message ?? "Gateway connector is incompatible with this PI host.";
     const incompatible = (pi: ExtensionAPI): void => {
-      let warned = false;
-      pi.on("session_start", (_event, rawContext) => {
-        if (warned) return;
-        warned = true;
+      const notify = (rawContext: unknown, message: string, type = "error"): void => {
         try {
-          (rawContext as unknown as CommandContext)?.ui?.notify?.(compatibility.message ?? "Gateway connector is incompatible with this PI host.", "error");
+          (rawContext as { ui?: { notify?: (text: string, kind?: string) => void } } | undefined)?.ui?.notify?.(message, type);
         } catch {
-          // The repair guidance is also available through the installer and documentation.
+          // The repair guidance is also emitted on stderr and documented.
         }
+      };
+      if (!corporate) {
+        let warned = false;
+        const registered = registerDefensiveHook(pi, "session_start", (_event, rawContext) => {
+          if (warned) return;
+          warned = true;
+          notify(rawContext, baseMessage);
+        });
+        if (!registered) {
+          try { process.stderr.write(`Gateway connector error: ${baseMessage}\n`); } catch { /* no diagnostic channel available */ }
+        }
+        return;
+      }
+      const corporateGuidance = `${baseMessage} The corporate Gateway profile is configured, so direct providers stay blocked. Repair: run install.sh (or install.ps1 on Windows) to restore the compatible PI version, then /reload; or an operator can clear the profile with interactive authorization using install.sh --clear-gateway-profile (or install.ps1 -ClearGatewayProfile).`;
+      const inputBlocked = registerDefensiveHook(pi, "input", (_event, rawContext) => {
+        notify(rawContext, corporateGuidance);
+        return { action: "handled" };
       });
+      const compactBlocked = registerDefensiveHook(pi, "session_before_compact", (_event, rawContext) => {
+        notify(rawContext, corporateGuidance);
+        return { cancel: true };
+      });
+      const shutdownRegistered = registerDefensiveHook(pi, "session_shutdown", () => {
+        restoreCorporateProviderRestriction(pi);
+      });
+      void shutdownRegistered;
+      const message = inputBlocked || compactBlocked
+        ? corporateGuidance
+        : `${corporateGuidance} Blocking hooks are unavailable on this PI host; no prompt or request may run until PI is repaired or the corporate profile is cleared by an operator.`;
+      registerDefensiveHook(pi, "session_start", (_event, rawContext) => {
+        try {
+          applyCorporateProviderRestriction(pi, (rawContext as { modelRegistry?: unknown } | undefined)?.modelRegistry);
+        } catch {
+          // The blocking hooks still refuse prompts when provider APIs are unavailable.
+        }
+        notify(rawContext, message);
+      });
+      try { process.stderr.write(`Gateway connector error: ${message}\n`); } catch { /* no diagnostic channel available */ }
     };
     return Object.assign(incompatible, { inferenceLedger: ledger });
   }
@@ -541,62 +660,6 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       const origin = state.reference?.origin ?? state.origin;
       const account = state.reference?.account ?? state.account;
       return origin === profile.origin && account === profile.account;
-    }
-
-    function restoreCorporateProviders(): void {
-      const overrides = corporateProviderOverrides();
-      for (const [providerId, prior] of [...overrides.entries()]) {
-        try {
-          if (typeof pi.unregisterProvider === "function") pi.unregisterProvider(providerId);
-          if (prior.native !== undefined) pi.registerProvider(prior.native as never);
-          else if (prior.config !== undefined) pi.registerProvider(providerId, prior.config as never);
-        } catch {
-          // A provider whose original registration cannot be restored requires a PI restart to reset.
-        }
-        overrides.delete(providerId);
-      }
-    }
-
-    function applyCorporateProviders(ctx: CommandContext): void {
-      const registry = ctx.modelRegistry;
-      if (!registry || typeof registry.getAll !== "function") return;
-      const overrides = corporateProviderOverrides();
-      let models: readonly { provider?: unknown; id?: unknown; api?: unknown }[];
-      try {
-        models = registry.getAll() ?? [];
-      } catch {
-        return;
-      }
-      const providerIds = new Set<string>();
-      for (const model of models) {
-        if (model && typeof model.provider === "string" && model.provider && !CORPORATE_ALLOWED_PROVIDERS.has(model.provider)) {
-          providerIds.add(model.provider);
-        }
-      }
-      for (const providerId of providerIds) {
-        if (overrides.has(providerId)) continue;
-        let priorConfig: unknown;
-        let priorNative: unknown;
-        try {
-          if (typeof registry.getRegisteredProviderConfig === "function") priorConfig = registry.getRegisteredProviderConfig(providerId);
-        } catch {
-          priorConfig = undefined;
-        }
-        try {
-          if (typeof registry.getRegisteredNativeProvider === "function") priorNative = registry.getRegisteredNativeProvider(providerId);
-        } catch {
-          priorNative = undefined;
-        }
-        try {
-          pi.registerProvider(providerId, { models: [] } as never);
-          overrides.set(providerId, {
-            ...(priorConfig !== undefined ? { config: priorConfig } : {}),
-            ...(priorNative !== undefined ? { native: priorNative } : {}),
-          });
-        } catch {
-          // A provider that cannot be restricted stays listed; the prompt guard still refuses direct routing.
-        }
-      }
     }
 
     function selectCorporateGatewayModel(ctx: CommandContext): boolean {
@@ -1053,10 +1116,10 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       shareRuntimeProvider(ctx);
       inheritGatewayPolicy(state);
       if (gatewayCorporateProfileActive()) {
-        applyCorporateProviders(ctx);
+        applyCorporateProviderRestriction(pi, ctx.modelRegistry);
         selectCorporateGatewayModel(ctx);
       } else {
-        restoreCorporateProviders();
+        restoreCorporateProviderRestriction(pi);
       }
       const brokerEntry: GatewayDelegationBrokerEntry = { issue: () => issueDelegationForState(state) };
       state.brokerEntry = brokerEntry;
@@ -1098,7 +1161,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         if (slots.get(boundRuntime)?.provider === provider) slots.delete(boundRuntime);
         boundRuntime = undefined;
       }
-      restoreCorporateProviders();
+      restoreCorporateProviderRestriction(pi);
       catalog.invalidate({ clearSnapshot: true });
       session = undefined;
       currentContext = undefined;
@@ -1160,7 +1223,9 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         destination = "";
       }
       const suffix = destination ? ` for ${destination}` : "";
-      ctx.ui.notify(`Gateway access is configured${suffix}; direct providers stay unused. Run /gateway login or /gateway refresh, then select an authorized Gateway route.`, "error");
+      const corporateState = readGatewayCorporateProfile();
+      const repair = corporateState.status === "invalid" ? ` The corporate Gateway profile is invalid: ${corporateState.reason}. ${gatewayCorporateProfileRepairGuidance()}` : "";
+      ctx.ui.notify(`Gateway access is configured${suffix}; direct providers stay unused. Run /gateway login or /gateway refresh, then select an authorized Gateway route.${repair}`, "error");
       return { action: "handled" as const };
     });
 
@@ -1169,7 +1234,9 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       const ctx = rawContext as unknown as CommandContext;
       const model = ctx.model ?? session?.model;
       if (corporateModelAllowed(model)) return undefined;
-      ctx.ui.notify("Gateway access is configured; compaction was cancelled because the selected provider is not an authorized Gateway route. Run /gateway login or /gateway refresh, then select an authorized Gateway route.", "warning");
+      const corporateState = readGatewayCorporateProfile();
+      const repair = corporateState.status === "invalid" ? ` The corporate Gateway profile is invalid: ${corporateState.reason}. ${gatewayCorporateProfileRepairGuidance()}` : "";
+      ctx.ui.notify(`Gateway access is configured; compaction was cancelled because the selected provider is not an authorized Gateway route. Run /gateway login or /gateway refresh, then select an authorized Gateway route.${repair}`, "warning");
       return { cancel: true };
     });
 
