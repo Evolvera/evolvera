@@ -21,6 +21,7 @@ const jiti = createJiti(import.meta.url, {
     "@earendil-works/pi-coding-agent": path.join(sdkRoot, "dist/index.js"),
     "@earendil-works/pi-ai/models": path.join(sdkRoot, "node_modules/@earendil-works/pi-ai/dist/models.js"),
     "@earendil-works/pi-ai": path.join(sdkRoot, "node_modules/@earendil-works/pi-ai/dist/compat.js"),
+    "@earendil-works/pi-tui": path.join(sdkRoot, "node_modules/@earendil-works/pi-tui/dist/index.js"),
   },
 });
 const {
@@ -802,6 +803,102 @@ console.log("gateway subagents smoke: point-of-use revalidation blocks the reque
   assert.equal(record?.status, "error");
   assert.equal(record?.diagnostic?.code, "authentication");
   assert.equal(record?.diagnostic?.phase, "pre-stream");
+}
+
+console.log("gateway subagents smoke: delegated status and usage revalidate the credential per request");
+{
+  const { createGatewaySimulator } = await jiti.import(path.join(repoRoot, "extensions/gateway/simulator.ts"));
+  const { GATEWAY_USAGE_STATUS_KEY } = await jiti.import(path.join(repoRoot, "extensions/gateway/usage.ts"));
+  const savedToken = process.env[GATEWAY_DELEGATION_ENV];
+  delete process.env[GATEWAY_DELEGATION_ENV];
+  const route = {
+    route_id: "route-deleg-usage", provider: "openai", model: "gpt-6.3-astra", operation: "responses",
+    context: 128000, max_output: 8192, input: ["text"], efforts: ["low"], fast: false, persistent: false,
+  };
+  const simulator = createGatewaySimulator({
+    accounts: [{
+      credential: TOKEN, profile: IDENTITY, revision: "rev-deleg",
+      providers: [{ id: "openai", health: "healthy", operations: ["responses"] }], routes: [route],
+    }],
+  });
+  const parentId = "deleg-parent-usage";
+  const parentRaw = JSON.stringify({ origin: ORIGIN, account: ACCOUNT });
+  const generation = gatewayProfileReferenceGeneration(parentRaw);
+  const entries = new Map([
+    [`pi.gateway.device.v1:${gatewayProfileAccount(parentId)}`, parentRaw],
+    [`pi.gateway.device.v1:credential:${ACCOUNT}`, TOKEN],
+  ]);
+  const vault = {
+    async read(service, account) { return entries.get(`${service}:${account}`); },
+    async write(service, account, value) { entries.set(`${service}:${account}`, value); },
+    async remove(service, account) { entries.delete(`${service}:${account}`); },
+  };
+  const handlers = new Map();
+  const providers = new Map();
+  process.env[GATEWAY_DELEGATION_ENV] = issueDelegationGrant({ parentSessionId: parentId, reference: { origin: ORIGIN, account: ACCOUNT }, parentGeneration: generation }).token;
+  createGatewayExtension({ vault, fetchImpl: simulator.fetch })({
+    registerCommand(name, command) { handlers.set(name, command); },
+    on(name, handler) { handlers.set(`event:${name}`, handler); },
+    registerProvider(nameOrProvider) {
+      const provider = typeof nameOrProvider === "string" ? { id: nameOrProvider } : nameOrProvider;
+      providers.set(provider.id, provider);
+    },
+  });
+  const footers = [];
+  const childContext = () => {
+    const notices = [];
+    return {
+      notices, hasUI: true, mode: "tui",
+      sessionManager: { getSessionId: () => "deleg-child-usage", getHeader: () => ({}) },
+      ui: {
+        notify(message, type) { notices.push({ message, type }); },
+        setStatus(key, text) { footers.push([key, text]); },
+      },
+    };
+  };
+  try {
+    handlers.get("event:session_start")({}, childContext());
+    const provider = providers.get("gateway");
+    await provider.refreshModels({
+      credential: { type: "api_key", key: TOKEN, env: { PI_GATEWAY_PROFILE: ACCOUNT, PI_GATEWAY_ORIGIN: ORIGIN } },
+      allowNetwork: true, force: true, signal: new AbortController().signal,
+      publish: async (publication) => { publication.update?.(); return true; },
+    });
+    assert.equal(provider.getModels().length, 1, "the delegated catalog did not publish the authorized route");
+
+    const statusMark = simulator.requests().length;
+    const statusContext = childContext();
+    await handlers.get("gateway").handler("status", statusContext);
+    const statusRequests = simulator.requests().slice(statusMark);
+    assert.equal(statusRequests.some((request) => request.path === "/v1/me" && request.authorization === `Bearer ${TOKEN}`), true, "delegated status did not read the profile with the delegated credential");
+    assert.equal(statusRequests.some((request) => request.path.startsWith("/v1/providers") && request.authorization === `Bearer ${TOKEN}`), true, "delegated status did not list providers with the delegated credential");
+    assert.equal(statusContext.notices.some((notice) => notice.type === "info" && /Connected to/.test(notice.message)), true, "delegated status did not report the connected profile");
+
+    const usageMark = simulator.requests().length;
+    const usageContext = childContext();
+    await handlers.get("gateway").handler("usage route-deleg-usage", usageContext);
+    const usageRequests = simulator.requests().slice(usageMark);
+    assert.equal(usageRequests.some((request) => request.path.startsWith("/v1/me/usage?") && request.authorization === `Bearer ${TOKEN}`), true, "delegated usage did not read usage with the delegated credential");
+    assert.equal(footers.some(([key, text]) => key === GATEWAY_USAGE_STATUS_KEY && typeof text === "string" && text.startsWith("GW ")), true, "delegated usage did not publish the footer");
+    assert.equal(usageContext.notices.some((notice) => notice.type === "info" && /effective balance/.test(notice.message)), true, "delegated usage did not report the detail");
+
+    revokeDelegationGrantsForParent(parentId);
+    const revokedUsageMark = simulator.requests().length;
+    const revokedUsageContext = childContext();
+    await handlers.get("gateway").handler("usage route-deleg-usage", revokedUsageContext);
+    assert.equal(simulator.requests().slice(revokedUsageMark).length, 0, "a revoked delegation still reached the Gateway on usage");
+    assert.equal(revokedUsageContext.notices.some((notice) => notice.type === "error" && /Gateway delegation for this session is no longer valid/.test(notice.message)), true, "revoked delegated usage did not fail closed with the delegation message");
+    assert.deepEqual(footers.at(-1), [GATEWAY_USAGE_STATUS_KEY, undefined], "revoked delegated usage left a stale footer");
+
+    const revokedStatusMark = simulator.requests().length;
+    const revokedStatusContext = childContext();
+    await handlers.get("gateway").handler("status", revokedStatusContext);
+    assert.equal(simulator.requests().slice(revokedStatusMark).length, 0, "a revoked delegation still reached the Gateway on status");
+    assert.equal(revokedStatusContext.notices.some((notice) => notice.type === "error" && /Gateway delegation for this session is no longer valid/.test(notice.message)), true, "revoked delegated status did not fail closed with the delegation message");
+  } finally {
+    if (savedToken === undefined) delete process.env[GATEWAY_DELEGATION_ENV];
+    else process.env[GATEWAY_DELEGATION_ENV] = savedToken;
+  }
 }
 
 console.log("gateway subagents smoke: PASS");

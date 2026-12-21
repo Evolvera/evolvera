@@ -687,6 +687,7 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
       reason = "The Gateway budget is exhausted; automatic retry is disabled and retrying cannot succeed until quota changes.";
       raw = `Gateway budget exhausted: out of budget [budget_exhausted${statusSuffix}].`
         + (error.bindingRule ? ` Binding rule: ${error.bindingRule}.` : "")
+        + (error.nextRelease ? ` Next release: ${error.nextRelease}.` : "")
         + `${cause}${requestSuffix(context)}`;
       break;
     case "unauthorized":
@@ -704,6 +705,7 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
       reason = "The Gateway rejected the request before generation; automatic retry is disabled. A manual retry of the same step with the same Idempotency-Key is safe.";
       raw = `Gateway rate limit reached [rate_limited${statusSuffix}].`
         + (error.retryAfter ? ` Retry after ${error.retryAfter}.` : "")
+        + (error.nextRelease ? ` Next release: ${error.nextRelease}.` : "")
         + `${cause}${requestSuffix(context)}`;
       break;
     case "unavailable":
@@ -751,6 +753,7 @@ export function describeGatewayHttpError(error: GatewayError, context: GatewayFa
       ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
       ...(sanitizeGatewayText(error.nativeMessage) ? { nativeMessage: sanitizeGatewayText(error.nativeMessage) } : {}),
       ...(error.bindingRule ? { bindingRule: error.bindingRule } : {}),
+      ...(error.nextRelease ? { nextRelease: error.nextRelease } : {}),
       ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}),
       retryable: false,
       ambiguous,

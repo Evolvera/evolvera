@@ -46,6 +46,16 @@ import {
   type GatewayRecoveryReplayPlan,
   type GatewayRecoveryTiming,
 } from "./recovery.js";
+import {
+  GATEWAY_USAGE_STATUS_KEY,
+  GatewayUsageController,
+  resolveGatewayRouteIdFromModel,
+} from "./usage.js";
+import {
+  describeGatewayOfflineError,
+  describeGatewayRevokedStatus,
+  describeGatewayStatus,
+} from "./status.js";
 
 interface ProfileReference {
   origin: string;
@@ -82,6 +92,11 @@ interface SessionState {
   notify?: (message: string, type?: "info" | "warning" | "error") => void;
   pendingRefresh?: Promise<void>;
   catalogError?: GatewayError;
+  setStatus?: (key: string, text: string | undefined) => void;
+  lastAuthFailure?: "revoked";
+  model?: unknown;
+  profileGeneration: number;
+  onDelegationInvalidated?: () => void;
 }
 
 interface CommandContext {
@@ -110,6 +125,7 @@ export interface GatewayDependencies {
   vault: GatewayVault;
   fetchImpl?: typeof fetch;
   allowLoopback?: boolean;
+  now?: () => number;
   inference?: { ledger?: GatewayInferenceLedger; limits?: Partial<GatewayInferenceLimits>; timeoutMs?: number };
   recovery?: Partial<GatewayRecoveryTiming>;
 }
@@ -174,6 +190,7 @@ function createClient(origin: string, credential: string, fetchImpl: typeof fetc
 function invalidateRequests(state: SessionState): void {
   state.controller.abort();
   state.controller = new AbortController();
+  state.profileGeneration += 1;
 }
 
 function clearSession(state: SessionState): void {
@@ -230,6 +247,7 @@ function clearDelegatedCredential(state: SessionState): void {
   delete state.ephemeral;
   delete state.parentSessionId;
   delete state.delegated;
+  state.onDelegationInvalidated?.();
 }
 
 function parseProfileReference(raw: string | undefined): ProfileReference | undefined {
@@ -382,7 +400,8 @@ function helpText(): string {
     "/gateway login --ephemeral — opt in to a session-only credential if native storage is unavailable.",
     "/gateway logout — remove the local credential for this device without revoking the device.",
     "/gateway refresh — refresh the authorized Gateway model catalog and publish it to PI's model selector.",
-    "/gateway status — read the authenticated profile and provider catalog.",
+    "/gateway status — read the authenticated profile, provider catalog state, revision, model count and catalog date.",
+    "/gateway usage [route_id] — read effective balance, limits and official quota for an authorized route.",
     "/gateway profile — read the authenticated device profile.",
     "/gateway test — read the bundled synthetic profile fixture without network access.",
     "/gateway fast on|off|status — request the route's priority tier only when the authorized route confirms Fast.",
@@ -491,11 +510,34 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       });
     }
 
+    const usageController = new GatewayUsageController({
+      catalog,
+      ledger: inferenceLedger,
+      activeProfile: async () => {
+        const state = session;
+        return state ? activeProfileFor(state) : undefined;
+      },
+      isProfileActive: (profile) => isProfileActive(profile),
+      clientFor: (profile) => clientForProfile(profile),
+      onUnauthorized: async (error, profile) => { await handleCatalogUnauthorized(error, profile); },
+      authenticationError: () => session?.delegationToken && session.delegationError ? session.delegationError : undefined,
+      setFooter: (text) => { session?.setStatus?.(GATEWAY_USAGE_STATUS_KEY, text); },
+      notify: (message, type) => { session?.notify?.(message, type); },
+      signal: () => session?.controller.signal,
+      profileGeneration: () => session?.profileGeneration ?? 0,
+      activeRouteId: () => resolveGatewayRouteIdFromModel(session?.model, catalog),
+      ...(dependencies.now ? { now: dependencies.now } : {}),
+    });
+
     async function handleCatalogUnauthorized(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
       if (!isProfileActive(profile)) return;
       catalog.invalidateForProfile(profile);
       const state = session;
-      if (state) state.catalogError = error;
+      if (state) {
+        state.catalogError = error;
+        state.lastAuthFailure = "revoked";
+      }
+      usageController.reset();
       if (state) {
         controls.clear(state.sessionId);
         try {
@@ -505,7 +547,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
           state.notify?.("Gateway local credential cleanup failed; inspect the native credential store.", "error");
         }
       }
-      state?.notify?.("Gateway credential rejected; gateway models were removed. Run /gateway login to choose an authorized profile.", "error");
+      if (!state || session !== state || state.credential !== undefined) return;
+      state.notify?.("Gateway credential rejected; gateway models were removed. Run /gateway login to choose an authorized profile.", "error");
     }
 
     async function handleCatalogForbidden(error: GatewayError, profile: GatewayCatalogProfile): Promise<void> {
@@ -515,6 +558,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         session.catalogError = error;
         controls.clear(session.sessionId);
       }
+      usageController.reset();
       session?.notify?.("Gateway catalog permission denied; gateway models were removed. Review Gateway access and run /gateway refresh or /gateway login.", "warning");
     }
 
@@ -538,6 +582,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       const refreshError = result?.errors?.get(GATEWAY_PROVIDER_ID) ?? state.catalogError;
       if (refreshError) throw refreshError;
       pruneGatewayControls();
+      await usageController.onCatalogRefresh();
       return {
         updated: catalog.outcome?.status === "updated",
         revision: catalog.current?.revision ?? catalog.outcome?.revision,
@@ -758,6 +803,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       if (error instanceof GatewayError && error.code === "unauthorized") {
         const account = state.reference?.account ?? state.account;
         const origin = state.reference?.origin ?? state.origin;
+        state.lastAuthFailure = "revoked";
+        usageController.reset();
         controls.clear(state.sessionId);
         catalog.invalidate({ clearSnapshot: true, account, origin });
         try {
@@ -833,7 +880,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
     }
 
     function sessionInitialState(ctx: CommandContext): SessionState {
-      const state: SessionState = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId() };
+      const state: SessionState = { controller: new AbortController(), sessionId: ctx.sessionManager.getSessionId(), profileGeneration: 0 };
       let header: { parentSession?: unknown } | null | undefined;
       try {
         header = ctx.sessionManager.getHeader?.();
@@ -842,10 +889,12 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       }
       if (typeof header?.parentSession === "string" && header.parentSession) state.parentSessionFile = header.parentSession;
       if (factoryDelegationToken) state.delegationToken = factoryDelegationToken;
+      state.onDelegationInvalidated = () => usageController.reset();
       return state;
     }
 
     pi.on("session_start", (_event, rawContext) => {
+      usageController.reset();
       session?.controller.abort();
       if (session) controls.clear(session.sessionId);
       catalog.invalidate({ clearSnapshot: true });
@@ -854,6 +903,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       recoveryController.discardPreparedReplay();
       const state = sessionInitialState(ctx);
       state.notify = (message, type) => ctx.ui.notify(message, type);
+      if (typeof ctx.ui.setStatus === "function") state.setStatus = (key, text) => ctx.ui.setStatus!(key, text);
+      state.model = ctx.model;
       session = state;
       shareRuntimeProvider(ctx);
       inheritGatewayPolicy(state);
@@ -876,6 +927,7 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
     });
 
     pi.on("session_shutdown", () => {
+      usageController.reset();
       recoveryController.prepareForShutdown();
       const state = session;
       state?.controller.abort();
@@ -932,6 +984,12 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
       return { messages: filtered as never };
     });
 
+    pi.on("model_select", async (event) => {
+      const state = session;
+      if (state) state.model = event.model;
+      await usageController.onModelSelect(event.model);
+    });
+
     const host = {
       catalog,
       activeProfile: async (): Promise<GatewayCatalogProfile | undefined> => {
@@ -983,6 +1041,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         currentContext = ctx;
         const state = session ?? sessionInitialState(ctx);
         state.notify = (message, type) => ctx.ui.notify(message, type);
+        if (typeof ctx.ui.setStatus === "function") state.setStatus = (key, text) => ctx.ui.setStatus!(key, text);
+        state.model = ctx.model;
         session = state;
         const [command, option] = args.trim().split(/\s+/, 2);
         if (!command || command === "help") {
@@ -1068,6 +1128,8 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
                 }
               }
             }
+            usageController.reset();
+            state.lastAuthFailure = undefined;
             revokeDelegationGrantsForParent(state.sessionId);
             writeGatewaySessionPolicy(state.sessionId);
             ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)}.`, "info");
@@ -1085,6 +1147,9 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
         }
         if (command === "logout") {
           try {
+            usageController.reset();
+            state.lastAuthFailure = undefined;
+            invalidateRequests(state);
             if (!state.credential && !state.ephemeral) await restoreProfile(state, dependencies.vault);
             controls.clear(state.sessionId);
             const previousAccount = state.reference?.account ?? state.account;
@@ -1132,31 +1197,113 @@ export function createGatewayExtension(dependencies: GatewayDependencies) {
           }
           return;
         }
-        if (command === "status" || command === "profile") {
+        if (command === "usage") {
+          const usageTokens = args.trim().split(/\s+/).slice(1);
+          if (usageTokens.length > 1) {
+            ctx.ui.notify("Usage: /gateway usage [route_id].", "warning");
+            return;
+          }
+          const requestedRoute = usageTokens[0];
           try {
             await awaitPendingRefresh(state);
+            await usageController.requestUsage(requestedRoute ? { routeId: requestedRoute } : {});
+          } catch (error) {
+            if (error instanceof GatewayError && error.code === "cancelled") return;
+            const unauthorized = error instanceof GatewayError && error.code === "unauthorized";
+            if (unauthorized) {
+              if (!await cleanupUnauthorized(ctx, state, error)) return;
+              if (session !== state || state.credential !== undefined) return;
+              ctx.ui.notify(`${describeGatewayRevokedStatus()} [unauthorized]`, "error");
+              return;
+            }
+            if (error instanceof GatewayError && (error.code === "network" || error.code === "timeout" || error.code === "unavailable")) {
+              ctx.ui.notify(`Gateway usage offline: ${error.message} [${error.code}]`, "error");
+              return;
+            }
+            if (error instanceof GatewayError && error.code === "forbidden") {
+              ctx.ui.notify(`Gateway usage access denied: ${error.message} [${error.code}]`, "error");
+              return;
+            }
+            reportError(ctx, error);
+          }
+          return;
+        }
+        if (command === "status" || command === "profile") {
+          let startGeneration = state.profileGeneration;
+          let current: (() => boolean) | undefined;
+          try {
+            await awaitPendingRefresh(state);
+            if (session !== state) return;
+            startGeneration = state.profileGeneration;
             if (!await restoreProfile(state, dependencies.vault)) {
+              const delegationDenied = Boolean(state.delegationToken && state.delegationError);
+              if (session !== state || (state.profileGeneration !== startGeneration && !delegationDenied)) return;
               if (state.ephemeral && state.credential) {
                 state.origin = state.origin ?? configuredOrigin(allowLoopback);
               } else {
+                if (state.delegationError) throw new GatewayError(state.delegationError, { code: "authentication" });
+                const revoked = state.lastAuthFailure === "revoked";
+                if (revoked) throw new GatewayError(describeGatewayRevokedStatus(), { code: "unauthorized" });
                 throw new GatewayError("Configure a Gateway device credential with /gateway login.", { code: "authentication" });
               }
             }
-            const origin = state.reference?.origin ?? state.origin ?? configuredOrigin(allowLoopback);
-            const client = createClient(origin, state.credential!, dependencies.fetchImpl, allowLoopback);
-            const profile = await client.readProfile(state.controller.signal);
+            if (session !== state || state.profileGeneration !== startGeneration) return;
+            const active = await activeProfileFor(state);
+            if (session !== state || state.profileGeneration !== startGeneration) return;
+            if (!active) throw new GatewayError(state.delegationError ?? "Configure a Gateway device credential with /gateway login.", { code: "authentication" });
+            const generation = startGeneration;
+            const signal = state.controller.signal;
+            current = () => session === state && state.profileGeneration === generation && isProfileActive(active);
+            if (!current()) return;
+            const profileResult = await clientForProfile(active).readProfile(signal);
+            if (!current()) return;
             if (command === "profile") {
-              state.profile = profile.value;
+              state.profile = profileResult.value;
               ctx.ui.notify("Authenticated profile read completed.", "info");
               return;
             }
-            const providers = await client.listProviders({ signal: state.controller.signal });
-            state.profile = profile.value;
-            state.providers = providers.value;
-            const identity = readGatewayIdentity(profile.value);
-            ctx.ui.notify(`Connected to ${origin} as ${maskGatewayIdentity(identity)} (${identity.organization}); providers: ${providers.value.map((provider) => provider.id).join(", ")}.`, "info");
+            const providersResult = await clientForProfile(active).listProviders({ signal });
+            if (!current()) return;
+            state.profile = profileResult.value;
+            state.providers = providersResult.value;
+            state.lastAuthFailure = undefined;
+            const identity = readGatewayIdentity(profileResult.value);
+            const released = catalog.current;
+            const catalogSnapshot = released && released.profile.origin === active.origin && released.profile.account === active.account
+              ? { revision: released.revision, fetchedAt: released.fetchedAt, modelCount: released.models.length }
+              : undefined;
+            const description = describeGatewayStatus({
+              origin: active.origin,
+              identity,
+              providers: providersResult.value,
+              providerRevision: providersResult.revision,
+              ...(catalogSnapshot ? { catalog: catalogSnapshot } : {}),
+              now: dependencies.now ? dependencies.now() : Date.now(),
+            });
+            ctx.ui.notify(description.text, description.state === "connected" ? "info" : "warning");
           } catch (error) {
+            if (current) {
+              if (!current()) return;
+            } else if (session !== state || (state.profileGeneration !== startGeneration && !(state.delegationToken && state.delegationError))) {
+              return;
+            }
+            const gatewayError = error instanceof GatewayError ? error : undefined;
+            const unauthorized = gatewayError?.code === "unauthorized";
+            const offline = gatewayError !== undefined
+              && (gatewayError.code === "network" || gatewayError.code === "timeout" || gatewayError.code === "unavailable");
+            if (unauthorized) {
+              const wasRevoked = state.lastAuthFailure === "revoked";
+              if (!await cleanupUnauthorized(ctx, state, error)) return;
+              if (session !== state || state.credential !== undefined) return;
+              if (wasRevoked) ctx.ui.notify(`${describeGatewayRevokedStatus()} [unauthorized]`, "error");
+              else reportError(ctx, error);
+              return;
+            }
             if (!await cleanupUnauthorized(ctx, state, error)) return;
+            if (offline && gatewayError) {
+              ctx.ui.notify(describeGatewayOfflineError({ message: gatewayError.message, code: gatewayError.code }), "error");
+              return;
+            }
             reportError(ctx, error);
           }
           return;

@@ -10,6 +10,7 @@ import {
   type GatewayJobEventsResult,
   type GatewayJobState,
   type GatewayModels,
+  type GatewayOfficialQuota,
   type GatewayOperation,
   type GatewayProfile,
   type GatewayProvider,
@@ -18,6 +19,7 @@ import {
   type GatewayRequestStatus,
   type GatewayRoute,
   type GatewayUsage,
+  type GatewayUsageWindowState,
 } from "./contract.js";
 import { GATEWAY_ORIGIN_ERROR, parseGatewayOrigin } from "./origin.js";
 
@@ -28,6 +30,13 @@ export const GATEWAY_CATALOG_MAX_ITEMS = 20_000;
 export const GATEWAY_CATALOG_MAX_PAGE_ITEMS = 2_000;
 /** Maximum encoded catalog response size read for /v1/providers and /v1/models pages (8 MiB). */
 export const GATEWAY_CATALOG_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+export const GATEWAY_USAGE_MAX_RESPONSE_BYTES = 256 * 1024;
+export const GATEWAY_ERROR_MAX_RESPONSE_BYTES = 64 * 1024;
+const GATEWAY_USAGE_MAX_FIELD = 256;
+const GATEWAY_USAGE_MAX_RULE = 200;
+const GATEWAY_USAGE_MAX_TIMESTAMP = 64;
+const GATEWAY_DECIMAL_TEXT = /^-?(?:0|[1-9]\d{0,29})(?:\.\d{1,30})?$/;
+const GATEWAY_ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export type GatewayErrorCode =
   | "configuration"
@@ -55,6 +64,7 @@ export class GatewayError extends Error {
   readonly retryAfter?: string;
   readonly retryable?: boolean;
   readonly bindingRule?: string;
+  readonly nextRelease?: string;
   readonly nativeCode?: string;
   readonly nativeMessage?: string;
 
@@ -65,6 +75,7 @@ export class GatewayError extends Error {
     retryAfter?: string;
     retryable?: boolean;
     bindingRule?: string;
+    nextRelease?: string;
     nativeCode?: string;
     nativeMessage?: string;
     cause?: unknown;
@@ -77,6 +88,7 @@ export class GatewayError extends Error {
     this.retryAfter = options.retryAfter;
     this.retryable = options.retryable;
     this.bindingRule = options.bindingRule;
+    this.nextRelease = options.nextRelease;
     this.nativeCode = options.nativeCode;
     this.nativeMessage = options.nativeMessage;
   }
@@ -222,6 +234,10 @@ function parseModelsPage(value: unknown): GatewayModels {
   return { revision, items: value.items.map(parseRoute), next_cursor: value.next_cursor };
 }
 
+function usageFieldError(field: string): never {
+  throw contractError(`Gateway usage response has an invalid "${field}" field.`);
+}
+
 /** Maximum encoded recovery metadata body accepted from the Gateway (256 KiB). */
 export const GATEWAY_RECOVERY_MAX_BODY_BYTES = 256 * 1024;
 
@@ -309,25 +325,155 @@ function parseJobEventsEnvelope(value: unknown): { status: string; resumeSupport
   return { status, resumeSupported: value.resume_supported, pending: value.pending === true, events: parseJobEvents(value.events) };
 }
 
-function parseUsage(value: unknown): GatewayUsage {
-  if (!isRecord(value) || !["available_usd", "binding_rule", "pending_usd", "official_quota"].every((key) => asNonemptyString(value[key]))) {
-    throw contractError("Gateway usage response is incompatible with API /v1.");
-  }
-  return {
-    available_usd: value.available_usd as string,
-    binding_rule: value.binding_rule as string,
-    pending_usd: value.pending_usd as string,
-    official_quota: value.official_quota as string,
-  };
+function usageText(value: unknown, field: string, max: number): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > max || /[\x00-\x1f\x7f]/.test(value)) usageFieldError(field);
+  return value;
 }
 
-function nativeError(value: unknown): { message?: string; code?: string; bindingRule?: string; retryable?: boolean; requestId?: string } {
+function optionalUsageText(value: unknown, field: string, max = GATEWAY_USAGE_MAX_FIELD): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  return usageText(value, field, max);
+}
+
+function nullableUsageText(value: unknown, field: string, max = GATEWAY_USAGE_MAX_FIELD): string | null {
+  if (value === null) return null;
+  return usageText(value, field, max);
+}
+
+function optionalDecimalText(value: unknown, field: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 64 || !GATEWAY_DECIMAL_TEXT.test(value)) usageFieldError(field);
+  return value;
+}
+
+function nullableDecimalText(value: unknown, field: string): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 64 || !GATEWAY_DECIMAL_TEXT.test(value)) usageFieldError(field);
+  return value;
+}
+
+function optionalTimestamp(value: unknown, field: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > GATEWAY_USAGE_MAX_TIMESTAMP || !GATEWAY_ISO_TIMESTAMP.test(value) || !Number.isFinite(Date.parse(value))) {
+    usageFieldError(field);
+  }
+  return value;
+}
+
+function quotaNumber(value: unknown, field: string): string | number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) usageFieldError(field);
+    return value;
+  }
+  if (typeof value === "string" && value.length <= 64 && (GATEWAY_DECIMAL_TEXT.test(value) || /^\d{1,30}(?:\.\d{1,30})?%$/.test(value))) return value;
+  return usageFieldError(field);
+}
+
+function parseOfficialQuota(value: unknown): GatewayOfficialQuota | string | null {
+  if (value === null) return null;
+  if (typeof value === "string") return usageText(value, "official_quota", 128);
+  if (!isRecord(value)) return usageFieldError("official_quota");
+  const quota: GatewayOfficialQuota = {};
+  const source = optionalUsageText(value.source, "official_quota.source", 128);
+  if (source !== undefined) quota.source = source;
+  const unit = optionalUsageText(value.unit, "official_quota.unit", 64);
+  if (unit !== undefined) quota.unit = unit;
+  const group = optionalUsageText(value.group, "official_quota.group", 128);
+  if (group !== undefined) quota.group = group;
+  const used = quotaNumber(value.used, "official_quota.used");
+  if (used !== undefined) quota.used = used;
+  const remaining = quotaNumber(value.remaining, "official_quota.remaining");
+  if (remaining !== undefined) quota.remaining = remaining;
+  const resetAt = optionalTimestamp(value.reset_at, "official_quota.reset_at");
+  if (resetAt !== undefined) quota.reset_at = resetAt;
+  const observedAt = optionalTimestamp(value.observed_at, "official_quota.observed_at");
+  if (observedAt !== undefined) quota.observed_at = observedAt;
+  const validUntil = optionalTimestamp(value.valid_until, "official_quota.valid_until");
+  if (validUntil !== undefined) quota.valid_until = validUntil;
+  const status = optionalUsageText(value.status, "official_quota.status", 32);
+  if (status !== undefined) quota.status = status;
+  const quality = optionalUsageText(value.quality, "official_quota.quality", 32);
+  if (quality !== undefined) quota.quality = quality;
+  return quota;
+}
+
+function parseUsageWindow(value: unknown, field: string): GatewayUsageWindowState | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) return usageFieldError(field);
+  const window: GatewayUsageWindowState = {};
+  const used = optionalDecimalText(value.used, `${field}.used`);
+  if (used !== undefined) window.used = used;
+  const reserved = optionalDecimalText(value.reserved, `${field}.reserved`);
+  if (reserved !== undefined) window.reserved = reserved;
+  const free = optionalDecimalText(value.free, `${field}.free`);
+  if (free !== undefined) window.free = free;
+  const limitingRule = optionalUsageText(value.limitingRule, `${field}.limitingRule`, GATEWAY_USAGE_MAX_RULE);
+  if (limitingRule !== undefined) window.limitingRule = limitingRule;
+  const resetsAt = optionalTimestamp(value.resetsAt, `${field}.resetsAt`);
+  if (resetsAt !== undefined) window.resetsAt = resetsAt;
+  const quality = optionalUsageText(value.quality, `${field}.quality`, 32);
+  if (quality !== undefined) window.quality = quality;
+  return window;
+}
+
+function parseUnavailable(value: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 32) return usageFieldError("unavailable");
+  return value.map((entry, index) => usageText(entry, `unavailable[${index}]`, 64));
+}
+
+function parseUsage(value: unknown): GatewayUsage {
+  if (!isRecord(value) || !("available_usd" in value) || !("binding_rule" in value) || !("pending_usd" in value) || !("official_quota" in value)) {
+    throw contractError("Gateway usage response is incompatible with API /v1.");
+  }
+  const usage: GatewayUsage = {
+    available_usd: nullableDecimalText(value.available_usd, "available_usd"),
+    binding_rule: nullableUsageText(value.binding_rule, "binding_rule", GATEWAY_USAGE_MAX_RULE),
+    pending_usd: nullableDecimalText(value.pending_usd, "pending_usd"),
+    official_quota: parseOfficialQuota(value.official_quota),
+  };
+  const routeId = optionalUsageText(value.route_id, "route_id", GATEWAY_USAGE_MAX_RULE);
+  if (routeId !== undefined) { if (routeId === null) usageFieldError("route_id"); usage.route_id = routeId; }
+  const reason = optionalUsageText(value.official_quota_reason, "official_quota_reason", 128);
+  if (reason !== undefined) usage.official_quota_reason = reason;
+  for (const key of ["used_usd", "reserved_usd", "monthly_used_usd", "monthly_cap_usd", "weekly_used_usd", "weekly_cap_usd"] as const) {
+    const parsed = optionalDecimalText(value[key], key);
+    if (parsed !== undefined) usage[key] = parsed;
+  }
+  for (const key of ["next_release", "reset_at", "as_of"] as const) {
+    const parsed = optionalTimestamp(value[key], key);
+    if (parsed !== undefined) usage[key] = parsed;
+  }
+  const timezone = optionalUsageText(value.timezone, "timezone", 64);
+  if (timezone !== undefined) usage.timezone = timezone;
+  const quality = optionalUsageText(value.quality, "quality", 32);
+  if (quality !== undefined) usage.quality = quality;
+  const unavailable = parseUnavailable(value.unavailable);
+  if (unavailable !== undefined) usage.unavailable = unavailable;
+  for (const key of ["usage", "tokens", "concurrency"] as const) {
+    const parsed = parseUsageWindow(value[key], key);
+    if (parsed !== undefined) usage[key] = parsed;
+  }
+  return usage;
+}
+
+function nativeError(value: unknown): { message?: string; code?: string; bindingRule?: string; nextRelease?: string; retryable?: boolean; requestId?: string } {
   if (!isRecord(value) || !isRecord(value.error)) return {};
   const error = value.error;
+  const nextRelease = asNonemptyString(error.next_release) && error.next_release.length <= 64 && !/[\x00-\x1f\x7f]/.test(error.next_release)
+    ? error.next_release
+    : undefined;
   return {
     message: asNonemptyString(error.message) ? error.message : undefined,
     code: asNonemptyString(error.code) ? error.code : undefined,
     bindingRule: asNonemptyString(error.binding_rule) ? error.binding_rule : undefined,
+    nextRelease,
     retryable: typeof error.retryable === "boolean" ? error.retryable : undefined,
     requestId: asNonemptyString(error.request_id) ? error.request_id : undefined,
   };
@@ -368,9 +514,58 @@ export function gatewayErrorFromHttp(status: number, parsed: unknown, headers: H
     retryAfter: headers.get("retry-after") ?? undefined,
     retryable: native.retryable,
     bindingRule: native.bindingRule,
+    nextRelease: native.nextRelease,
     nativeCode: native.code,
     nativeMessage: native.message,
   });
+}
+
+async function readJsonResponse(
+  response: Response,
+  options: { cap?: number; label: string; timeout: AbortSignal; signal?: AbortSignal; requestId: string },
+): Promise<unknown> {
+  const { cap } = options;
+  try {
+    if (cap !== undefined) {
+      const declared = response.headers.get("content-length");
+      if (declared !== null && declared.trim() !== "") {
+        const declaredBytes = Number(declared);
+        if (Number.isFinite(declaredBytes) && declaredBytes > cap) {
+          await response.body?.cancel().catch(() => undefined);
+          throw contractError(`Gateway ${options.label} response exceeded the maximum of ${cap} bytes.`);
+        }
+      }
+      const parts: string[] = [];
+      const decoder = new TextDecoder();
+      if (response.body) {
+        const reader = response.body.getReader();
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > cap) {
+              await reader.cancel().catch(() => undefined);
+              throw contractError(`Gateway ${options.label} response exceeded the maximum of ${cap} bytes.`);
+            }
+            parts.push(decoder.decode(value, { stream: true }));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      parts.push(decoder.decode());
+      return JSON.parse(parts.join("")) as unknown;
+    }
+    return await response.json();
+  } catch (cause) {
+    if (cause instanceof GatewayError) throw cause;
+    if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId: options.requestId, cause });
+    if (options.timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId: options.requestId, cause });
+    throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
+  }
 }
 
 function sameProviderScope(left: GatewayProvider, right: GatewayProvider): boolean {
@@ -594,7 +789,7 @@ export class GatewayClient {
   async readUsage(routeId: string, signal?: AbortSignal): Promise<GatewayHttpResult<GatewayUsage>> {
     if (!asNonemptyString(routeId)) throw new GatewayError("A Gateway route ID is required.", { code: "invalid_request" });
     const query = new URLSearchParams({ route_id: routeId });
-    return this.get(`/me/usage?${query}`, parseUsage, { signal });
+    return this.get(`/me/usage?${query}`, parseUsage, { signal, maxResponseBytes: GATEWAY_USAGE_MAX_RESPONSE_BYTES, responseLabel: "usage" });
   }
 
   async readRequest(requestId: string, options: { signal?: AbortSignal } = {}): Promise<GatewayHttpResult<GatewayRequestStatus>> {
@@ -696,7 +891,7 @@ export class GatewayClient {
       (value) => value as T, { ...options, headers });
   }
 
-  private get<T>(path: string, decode: (value: unknown) => T, options: { signal?: AbortSignal; etag?: string }): Promise<GatewayHttpResult<T>> {
+  private get<T>(path: string, decode: (value: unknown) => T, options: { signal?: AbortSignal; etag?: string; maxResponseBytes?: number; responseLabel?: string }): Promise<GatewayHttpResult<T>> {
     return this.request(path, "GET", undefined, decode, { ...options, headers: options.etag ? { "If-None-Match": options.etag } : undefined });
   }
 
@@ -755,16 +950,21 @@ export class GatewayClient {
     method: "GET" | "POST",
     body: unknown,
     decode: (value: unknown) => T,
-    options: { signal?: AbortSignal; etag?: string; headers?: Record<string, string>; stream?: boolean; maxResponseBytes?: number; acceptStatuses?: readonly number[] },
+    options: { signal?: AbortSignal; etag?: string; headers?: Record<string, string>; stream?: boolean; maxResponseBytes?: number; responseLabel?: string; acceptStatuses?: readonly number[] },
   ): Promise<GatewayHttpResult<T>> {
     const { response, requestId, timeout } = await this.send(path, method, body, options);
     if (response.status === 304) {
       return { value: undefined, requestId, etag: response.headers.get("etag") ?? options.etag, notModified: true };
     }
     if (!response.ok && !options.acceptStatuses?.includes(response.status)) {
-      const parsed = await response.json().catch((cause) => {
-        if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
-        if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
+      const parsed = await readJsonResponse(response, {
+        cap: GATEWAY_ERROR_MAX_RESPONSE_BYTES,
+        label: "error",
+        timeout,
+        signal: options.signal,
+        requestId,
+      }).catch((cause) => {
+        if (cause instanceof GatewayError && (cause.code === "cancelled" || cause.code === "timeout")) throw cause;
         return undefined;
       }) as unknown;
       throw gatewayErrorFromHttp(response.status, parsed, response.headers, requestId);
@@ -776,56 +976,13 @@ export class GatewayClient {
       }
       return { value: response.body as T, requestId: response.headers.get("x-request-id") ?? requestId, etag: response.headers.get("etag") ?? undefined };
     }
-    let parsed: unknown;
-    if (options.maxResponseBytes !== undefined) {
-      const cap = options.maxResponseBytes;
-      const declared = response.headers.get("content-length");
-      if (declared !== null && declared.trim() !== "") {
-        const declaredBytes = Number(declared);
-        if (Number.isFinite(declaredBytes) && declaredBytes > cap) {
-          await response.body?.cancel().catch(() => undefined);
-          throw contractError(`Gateway catalog response exceeded the maximum of ${cap} bytes.`);
-        }
-      }
-      const parts: string[] = [];
-      const decoder = new TextDecoder();
-      try {
-        if (response.body) {
-          const reader = response.body.getReader();
-          let total = 0;
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (!value) continue;
-              total += value.byteLength;
-              if (total > cap) {
-                await reader.cancel().catch(() => undefined);
-                throw contractError(`Gateway catalog response exceeded the maximum of ${cap} bytes.`);
-              }
-              parts.push(decoder.decode(value, { stream: true }));
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        }
-        parts.push(decoder.decode());
-        parsed = JSON.parse(parts.join(""));
-      } catch (cause) {
-        if (cause instanceof GatewayError) throw cause;
-        if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
-        if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
-        throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
-      }
-    } else {
-      try {
-        parsed = await response.json();
-      } catch (cause) {
-        if (options.signal?.aborted) throw new GatewayError("Gateway request was cancelled.", { code: "cancelled", requestId, cause });
-        if (timeout.aborted) throw new GatewayError("Gateway request timed out.", { code: "timeout", requestId, cause });
-        throw contractError("Gateway returned an invalid JSON response for API /v1.", cause);
-      }
-    }
+    const parsed = await readJsonResponse(response, {
+      ...(options.maxResponseBytes !== undefined ? { cap: options.maxResponseBytes } : {}),
+      label: options.responseLabel ?? "catalog",
+      timeout,
+      signal: options.signal,
+      requestId,
+    });
     return { value: decode(parsed), requestId: response.headers.get("x-request-id") ?? requestId, etag: response.headers.get("etag") ?? undefined };
   }
 }

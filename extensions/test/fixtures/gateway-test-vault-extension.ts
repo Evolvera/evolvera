@@ -120,7 +120,9 @@ export default function gatewayTestVaultExtension(pi: ExtensionAPI): void {
       return baseFetch(input, init);
     };
   }
-  const extension = createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}), ...recoveryOption });
+  const nowValue = Number(process.env.PI_GATEWAY_TEST_NOW);
+  const now = Number.isFinite(nowValue) && nowValue > 0 ? () => nowValue : undefined;
+  const extension = createGatewayExtension({ vault, allowLoopback: true, ...(fetchImpl ? { fetchImpl } : {}), ...(inference ? { inference } : {}), ...recoveryOption, ...(now ? { now } : {}) });
   const record = ledgerRecorder(process.env.PI_GATEWAY_TEST_LEDGER_FILE);
   if (record) extension.inferenceLedger.onChange(record);
   extension(pi);
