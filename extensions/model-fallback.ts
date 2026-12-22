@@ -52,13 +52,13 @@ export const FALLBACK_CHAINS: Readonly<Record<string, FallbackChain>> = {
   sol: [
     { provider: "openai-codex", model: "gpt-6.2-sol", level: "inherit" },
     { provider: "openai", model: "gpt-6.2-sol", level: "inherit" },
-    { provider: "anthropic", model: "claude-opus-5-5", level: "inherit" },
+    { provider: "anthropic", model: "claude-opus-5-6", level: "inherit" },
   ],
   terra: [
     { provider: "openai-codex", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "openai", model: "gpt-6.1-terra", level: "inherit" },
     { provider: "refuseless", model: "deepseek-v4.1-flash-1214", level: "high" },
-    { provider: "anthropic", model: "claude-sonnet-5-5", level: "inherit" },
+    { provider: "anthropic", model: "claude-sonnet-5-6", level: "inherit" },
   ],
   luna: [
     { provider: "openai-codex", model: "gpt-6-luna", level: "inherit" },

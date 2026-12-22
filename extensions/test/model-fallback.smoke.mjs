@@ -56,7 +56,7 @@ for (const chain of Object.values(FALLBACK_CHAINS)) {
     thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
   });
 }
-for (const id of ["claude-opus-5-5", "claude-sonnet-5-5"]) {
+for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
   models.set(`anthropic/${id}`, {
     provider: "anthropic", id, reasoning: true,
     thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
@@ -189,11 +189,11 @@ assert.deepEqual(Object.keys(published.at(-1).data).sort(), ["modelId", "provide
 const fallbackRoute = builder.route({ ...baseRequest, reason: "continuation", state: firstRoute.state }, { modelRegistry: registry });
 assert.equal(fallbackRoute.model.id, "deepseek/deepseek-v4.1-flash-ultrafast", "continuation stays on the cache-owning primary");
 const solFallback = virtualModels.get("fallback/sol").route({ ...baseRequest, model: { provider: "fallback", id: "sol" }, reason: "retry", state: { step: 1, runId: "u1" }, failed: { model: { provider: "openai", id: "gpt-6.2-sol" }, message: { stopReason: "error", errorMessage: "quota exceeded" } } }, { modelRegistry: registry });
-assert.equal(solFallback.model.id, "claude-opus-5-5");
+assert.equal(solFallback.model.id, "claude-opus-5-6");
 assert.equal(solFallback.thinkingLevel, "high", "SDK clamp preserves supported adaptive high effort");
-assert.deepEqual(published.at(-1).data, { provider: "anthropic", modelId: "claude-opus-5-5" }, "the advanced step publishes its own physical model");
+assert.deepEqual(published.at(-1).data, { provider: "anthropic", modelId: "claude-opus-5-6" }, "the advanced step publishes its own physical model");
 const terraFallback = virtualModels.get("fallback/terra").route({ ...baseRequest, model: { provider: "fallback", id: "terra" }, reason: "continuation", state: { step: 3, runId: "u1" } }, { modelRegistry: registry });
-assert.equal(terraFallback.model.id, "claude-sonnet-5-5");
+assert.equal(terraFallback.model.id, "claude-sonnet-5-6");
 assert.equal(terraFallback.thinkingLevel, "high", "missing level-map key uses Anthropic's native high effort");
 assert.equal(published.every(({ channel }) => channel === "model-fallback:routed"), true, "the router publishes on a single channel");
 
