@@ -33,7 +33,7 @@ const conductor = m.buildConductorPrompt(systemMd);
 assert.ok(conductor, "conductor prompt builds from the real SYSTEM.md");
 assert.ok(conductor.startsWith("# PI Coding Agent — Conductor mode"));
 for (const heading of m.KEPT_SECTIONS) assert.ok(conductor.includes(m.extractSection(systemMd, heading)), `${heading} kept verbatim`);
-for (const prefix of ["- **GitHub issues, Project/Kanban", "- **Orca worktree with an agent, outside `flow-orca`:**", "- **Settling child PIs you launched", "- **Tests serve the outcome:**"]) { const bullet = systemMd.split("\n").find((line) => line.startsWith(prefix)); assert.ok(bullet && conductor.includes(bullet), `${prefix} kept verbatim`); }
+for (const prefix of ["- **GitHub issues, Project/Kanban", "- **Orca worktree with an agent, outside `flow-orca`:**", "- **Orca child lifecycle", "- **Tests serve the outcome:**"]) { const bullet = systemMd.split("\n").find((line) => line.startsWith(prefix)); assert.ok(bullet && conductor.includes(bullet), `${prefix} kept verbatim`); }
 assert.match(conductor, /\*\*Consequential Action Gate:\*\*/);
 assert.equal(systemMd, configSystemMd, "SYSTEM source and installed mirror remain identical");
 for (const dropped of ["## Engineering and Architecture", "## Workflow Selection", "## Retrieval and Evidence"]) assert.ok(!conductor.includes(dropped), `${dropped} dropped`);
@@ -46,23 +46,26 @@ assert.match(conductor, /## Validation and Completion/);
 assert.match(conductor, /Only the hands change/);
 assert.match(conductor, /## Round close: refill from the board/); assert.match(conductor, /never a timer, poll, or watch loop/);
 assert.match(conductor, /## Stay free for the whole campaign/); assert.match(conductor, /Never let a single item absorb you/); assert.match(conductor, /sweep all children/);
-assert.match(conductor, /\*\*Settling child PIs you launched/, "conductor settles finished children");
+assert.match(conductor, /settle finished ones and reclaim eligible workspaces/, "conductor settles finished children");
 assert.match(conductor, /Engineering and architecture choices[^\n]*are yours/, "conductor keeps engineering judgment");
 assert.match(conductor, /Work you or a sub-PI can do is never "blocked"/, "status board reserves blocked");
 assert.match(conductor, /\*\*Tests serve the outcome:\*\*/, "conductor keeps proportional testing");
 assert.match(conductor, /\*\*Stay anchored to the final outcome:\*\*/, "conductor keeps outcome anchoring");
 assert.match(conductor, /Child PI sessions default to (?:the physical )?`[^`]+`[^`]{0,60}?with `[^`]+` thinking/, "conductor states a child PI model and effort default");
-assert.match(conductor, /settle every child as the Settling bullet says/, "worker events trigger settlement");
+assert.match(conductor, /settle every child under the Orca child lifecycle rule/, "worker events trigger settlement");
 assert.match(conductor, /handoffs ask for the smallest check that proves the change/, "handoffs do not demand test spirals");
 assert.match(conductor, /Include this exact rule in every handoff: unsolicited messages to the coordinator are only for completed acceptance or a concrete blocker\/decision that needs the coordinator\./, "worker handoff repeats the communication policy");
 assert.doesNotMatch(conductor.match(/## Waiting[\s\S]*?(?=^## |$)/m)?.[0] ?? "", /worker event \(finished, PR opened/);
 assert.match(conductor, /Never end a turn with a list of "pending items" you could act on/);
-assert.match(conductor, /\*\*Reclaim finished children \(standing user instruction\):\*\*/, "conductor keeps the reclaim rule");
-assert.match(conductor, /reclaim the merged ones as the Reclaim bullet says/, "sweep reclaims merged children");
+assert.match(conductor, /\*\*Orca child lifecycle \(standing user instruction\):\*\*/, "conductor keeps the reclaim rule");
+assert.match(conductor, /reclaim eligible workspaces under the Orca child lifecycle rule/, "sweep reclaims merged children");
 assert.match(conductor, /stop every process, container, emulator, and VM\/sandbox you started/, "handoffs require workers to stop what they started");
 
 // Goal reports arrive as a line typed into the coordinator terminal; no mailbox wake or long-poll.
-for (const [name, doc] of [["SYSTEM.md", systemMd], ["config/SYSTEM.md", configSystemMd], ["conductor prompt", conductor]]) {
+for (const [name, prompt] of [["SYSTEM.md", systemMd], ["config/SYSTEM.md", configSystemMd], ["conductor prompt", conductor]]) {
+  assert.match(prompt, /Verify the wake route back to this session before yielding.*no model polling.*bounded tool wait.*next authorized step/);
+  assert.match(prompt, /flow-orca\/references\/standalone\.md/);
+  const doc = name === "conductor prompt" ? prompt : fs.readFileSync(path.join(root, "skills/flow-orca/references/standalone.md"), "utf8");
   assert.match(doc, /\[child <worktree>\] goal finished\|blocked/, `${name}: harness types the report into the coordinator terminal`);
   assert.doesNotMatch(doc, /check --run <run-id> --wait/, `${name}: no long-poll fallback`);
 }
@@ -79,7 +82,8 @@ assert.match(waiting, /AVISO DE FILHOS \(evento automático\): \[child <worktree
 for (const kind of ["goal_finished", "goal_blocked", "idle", "prompt", "quit", "died", "job"]) assert.ok(waiting.includes(`\`${kind}\``) || waiting.includes(`/\`${kind}\``), `notice kind ${kind}`);
 assert.match(waiting, /explicitly check both the active slot count and the free RAM; \(3\) re-read the live board; \(4\) open a sub-PI for every granted ready issue that has none, up to the twelve-slot ceiling and the memory limit/, "every notice refills slots within RAM");
 assert.match(waiting, /report evidence only, never settlement, release, GitHub `Done`, merge authorization/, "notice is not settlement");
-assert.match(waiting, /notify-conductor "<job> finished: status \$status" "\$run_id"; exit "\$status"/, "background job example passes the Run and keeps status");
+assert.match(waiting, /notify-conductor "<job> finished: status \$status" "\$run_id" \|\| echo .*; exit "\$status"/, "background job example passes the Run and keeps status");
+assert.match(waiting, /verified live relay.*queue writes alone do not prove delivery.*never on worker terminals/);
 assert.doesNotMatch(waiting, /run_[A-Za-z0-9]{6,}/, "no hardcoded Run id");
 assert.match(waiting, /worker-report extension types the one-line goal report directly/, "direct fallback documented");
 assert.match(waiting, /no monitoring; this event model never turns such a transfer into supervision/, "standalone transfer is not monitored");

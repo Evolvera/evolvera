@@ -45,7 +45,7 @@ assert.deepEqual(m.shellSegments("a 'b c' > out.txt 2>/dev/null && d >> \"log f\
   { words: ["a", "b c"], writes: ["out.txt", "/dev/null"] }, { words: ["d"], writes: ["log f"] }, { words: ["e"], writes: [] }, { words: ["f"], writes: [] },
 ]);
 assert.deepEqual(m.shellSegments("dir C:\\Users &> x"), [{ words: ["dir", "C:\\Users"], writes: ["x"] }]);
-assert.match(m.guidanceNote(limits), /background.*log file.*poll the log/);
+assert.match(m.guidanceNote(limits), /background.*log file.*verified wake or a bounded tool wait/);
 assert.match(m.timeoutHint("900"), /killed after 900s.*background.*log file/s);
 
 {

@@ -867,7 +867,7 @@ async function detachGuardSection() {
   assert.match(timeout.guidanceNote(undefined, "win32"), /run-job\.ps1/);
   assert.doesNotMatch(timeout.guidanceNote(undefined, "win32"), /Start-Process/);
   assert.match(timeout.guidanceNote(undefined, "linux"), /nohup/);
-  assert.match(timeout.guidanceNote(undefined, "linux"), /background.*log file.*poll the log/);
+  assert.match(timeout.guidanceNote(undefined, "linux"), /background.*log file.*verified wake or a bounded tool wait/);
   console.log("ok detach-guard");
 }
 

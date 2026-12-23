@@ -174,11 +174,11 @@ export function guidanceNote(limits: Limits = timeoutLimits(), platform: string 
   const background = platform === "win32"
     ? "with the windows-jobs skill (run-job.ps1: outlives the run, commit-capped, output to a log file, stopped with stop-job.ps1)"
     : "with output to a log file (e.g. nohup cmd > run.log 2>&1 &)";
-  return `Bash timeouts: calls without a timeout get ${limits.defaultS}s (max ${limits.maxS}s). For work that may exceed ~10 minutes (training, long runners, big builds or suites), start it in the background ${background} and poll the log with short commands, instead of one blocking call that dies with its timeout.`;
+  return `Bash timeouts: calls without a timeout get ${limits.defaultS}s (max ${limits.maxS}s). For long jobs that may outlive a call, use the background ${background} with a verified wake or a bounded tool wait on job status. Keep Windows SSH foreground.`;
 }
 
 export function timeoutHint(seconds: string): string {
-  return `[bash-timeout] The command was killed after ${seconds}s without finishing. If it was hung (test runner kept alive by open handles, watch/dev-server mode, a prompt waiting for stdin), make it terminate (CI/non-interactive flags, --forceExit, run instead of watch) and do not rerun it unchanged. If it is genuinely long, do not rerun it as one blocking call: start it in the background with output to a log file and poll the log, resuming from any checkpoint it left.`;
+  return `[bash-timeout] The command was killed after ${seconds}s without finishing. If it was hung (test runner kept alive by open handles, watch/dev-server mode, a prompt waiting for stdin), make it terminate (CI/non-interactive flags, --forceExit, run instead of watch) and do not rerun it unchanged. If it is genuinely long, do not rerun it as one blocking call: start it in the background with output to a log file and a verified wake or bounded tool wait. Check for an existing run before resuming its checkpoint. Keep Windows SSH foreground.`;
 }
 
 type TextContent = { type: string; text?: string };
