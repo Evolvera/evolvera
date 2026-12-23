@@ -278,16 +278,9 @@ for (const [label, text] of [['shell', shellText], ['PowerShell', powershellText
   }
   assert.doesNotMatch(text, /patch-pi-083-/, `${label}: obsolete 0.83 patchers must not run`);
 }
-const antigravityPackage = 'npm:pi-antigravity@0.16.0';
-const settingsPackages = JSON.parse(fs.readFileSync(path.join(root, 'config/settings.json'), 'utf8')).packages;
-const antigravityEntries = settingsPackages.filter((entry) => (typeof entry === 'string' ? entry : entry?.source) === antigravityPackage);
-assert.equal(antigravityEntries.length, 1, 'config/settings.json must include pi-antigravity exactly once');
-assert.deepEqual(antigravityEntries[0].extensions, ['-src/features/google-search.ts', '-src/features/read-url-content.ts'],
-  'Antigravity web tools stay unregistered: research uses jina_read/MCP');
-assert.ok(shellText.includes(`install_pi_package "${antigravityPackage}" "pi-antigravity"`),
-  'install.sh must install pinned pi-antigravity');
-assert.ok(powershellText.includes(`Invoke-PiInstall ${antigravityPackage}`),
-  'install.ps1 must install pinned pi-antigravity');
+for (const text of [shellText, powershellText, fs.readFileSync(path.join(root, 'config/settings.json'), 'utf8')]) {
+  assert.doesNotMatch(text, /pi-antigravity/, 'never install third-party Antigravity OAuth');
+}
 const cursorPackage = 'npm:@rahularya01/pi-cursor@1.4.39';
 const cursorPatcher = 'patch-pi-cursor-reasoning-effort.mjs';
 const shellCursorInstall = shellText.indexOf(`if install_pi_package "${cursorPackage}"`);
@@ -324,8 +317,8 @@ try {
   const cleanOutput = runInstall(home);
   assertInstalled(home, fs.readFileSync(path.join(root, 'config/mcp.json')));
   assert.ok(cleanOutput.includes('Setup completo!'), 'clean install should still report full success');
-  assert.ok(fs.readFileSync(home.log, 'utf8').split(/\r?\n/).includes(`install ${antigravityPackage}`),
-    'shell installer must invoke the pinned pi-antigravity command');
+  assert.doesNotMatch(fs.readFileSync(home.log, 'utf8'), /pi-antigravity/);
+  assert.ok(fs.existsSync(path.join(home.home, '.pi/agent/extensions/agy.ts')));
   const installedCursor = path.join(home.home, '.pi/agent/npm/node_modules/@rahularya01/pi-cursor/dist/index.js');
   const installedCursorSource = fs.readFileSync(installedCursor, 'utf8');
   assert.ok(installedCursorSource.includes('return "reasoning_effort"'), 'shell installer did not patch synthetic Cursor package');
