@@ -18,6 +18,7 @@ export interface GatewayCatalogModel {
   reasoning: boolean;
   thinkingLevelMap?: Readonly<Record<string, string | null>>;
   input: readonly ("text" | "image")[];
+  compat?: { forceAdaptiveThinking: true };
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
   contextWindow: number;
   maxTokens: number;
@@ -147,6 +148,7 @@ export function projectGatewayCatalog(routes: readonly GatewayRoute[], options: 
       baseUrl: options.origin,
       reasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+      ...(api === "anthropic-messages" && route.limits?.thinking_adaptive === true ? { compat: { forceAdaptiveThinking: true as const } } : {}),
       input,
       // PI requires numeric cost rates; the Gateway catalog has no price, so these stay placeholders, not "free".
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
