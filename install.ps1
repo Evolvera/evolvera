@@ -362,10 +362,6 @@ if ($piCmd) {
     if ($LASTEXITCODE -ne 0) { throw "A compatibilidade de reasoning effort do Cursor recusou o patch." }
     Info "Compatibilidade de reasoning effort do Cursor verificada"
 
-    Info "pi-antigravity..."
-    Invoke-PiInstall npm:pi-antigravity@0.16.0
-    if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar pi-antigravity." }
-
     & node (Join-Path $SCRIPT_DIR "scripts\patch-openai-error-body.mjs")
     if ($LASTEXITCODE -ne 0) { throw "A normalização dos corpos de erro dos provedores recusou o patch." }
     Info "Normalização dos corpos de erro dos provedores verificada"

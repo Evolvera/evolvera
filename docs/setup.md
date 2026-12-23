@@ -175,13 +175,9 @@ node scripts/test/patch-rpiv-todo-hud.smoke.mjs
 node scripts/test/patch-pi-subagents-hud.smoke.mjs
 ```
 
-### Gemini Browser OAuth Login
+### Google Antigravity via official ACP
 
-The template installs `pi-antigravity@0.16.0`, an unofficial OAuth provider for Google browser login (no API key required). After installing or updating, use `/reload` and `/login antigravity`, complete browser consent, run `/antigravity.refresh`, and check `/antigravity.models` to choose a model announced by the server. Carbon, Hydrogen, and Oxygen appear when the account catalog advertises them. The update does not change the default model or grant access to models not enabled for the account. If already signed in, refresh before attempting to log in again.
-
-When the account lists `gemini-4-argon`, select `/model antigravity/gemini-4-argon`. The override in `config/models.json` adjusts this discovered model to a unified 1,048,576-token context and 65,536 synchronous output, as described in the [Argon documentation](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon). It does not create a model missing from the catalog, invent reasoning variants, or grant access on the Pro plan. Availability and the actual response must be verified after login.
-
-This flow uses third-party OAuth, not an official Google flow. Antigravity's terms, section 6, prohibit third-party OAuth, and use may result in account suspension: https://antigravity.google/terms. Credentials must not be committed to Git.
+Use [the bundled agy extension](antigravity-acp.md). Authenticate only in Google's `agy` CLI. **Do not use `pi-antigravity@0.16.0` or `/login antigravity`**: third-party OAuth risks account suspension under the [Antigravity terms](https://antigravity.google/terms). Remove old package registrations before use; updating the template does not revoke old grants.
 
 ### Claude Fable 5.2 OAuth Compatibility
 
